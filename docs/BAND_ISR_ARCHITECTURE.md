@@ -1,8 +1,10 @@
 # Band Interrupt & Event Architecture
 
-**Status:** draft v1.0
+**Status:** draft v1.1
 **Board:** ESP32-C3 Super Mini (ESP32-C3FN4, 4 MB flash, native USB)
 **Scope:** band firmware interrupt handling, event dispatch, task layout, and board-specific pin caveats.
+
+> **v1.1 decisions:** RPE follows Product Design §4.6; BNO055 is config-driven; deferred sensor I2C is the chosen path; a basic battery abstraction is used; the GPIO8 LED is kept; console/logging is over USB Serial/JTAG; the OLED is an SSD1306 on I2C; C++ is allowed for zero/low-cost abstractions with a constrained feature set.
 
 Companion documents:
 
@@ -75,7 +77,7 @@ Devices on the shared bus:
 | --- | --- | --- |
 | BNO055 | `0x28` or `0x29` | Address depends on the board's ADR jumper. |
 | MAX30102 | `0x57` | |
-| OLED | `0x3C` (typical) | Shares SDA/SCL; no separate reset pin in the current map. |
+| OLED (SSD1306) | `0x3C` or `0x3D` | 128×64 or 128×32; shares SDA/SCL; no separate reset line in the current map. |
 
 - The Super Mini has pull-ups on GPIO8/9. Sensor boards may add their own; check the combined value. Aim for roughly 2.2–4.7 kΩ.
 - GPIO8 drives the onboard LED. It is a load on SDA; see §3.1.
@@ -93,10 +95,9 @@ Devices on the shared bus:
 
 The Super Mini uses the C3's native USB (GPIO18/19), not a USB-UART bridge. There is no DTR/RTS auto-reset circuit on GPIO9. The only thing that pulls GPIO9 low is the physical BOOT button.
 
-Use either:
+Use the **USB Serial/JTAG console** (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`). Logging goes through `ESP_LOG*` or a thin logger wrapper over it; no external USB-UART adapter is needed. GPIO20/21 remain reserved and are not required for the console.
 
-- USB Serial/JTAG console (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`), or
-- UART0 on GPIO20/21 with an external USB-UART adapter.
+Logging is allowed in task context only. ISRs increment counters; they never call the logger.
 
 ---
 
@@ -120,7 +121,7 @@ esp_timer ──────────────────┘             
 ### 4.2 Layers
 
 1. **Platform / IRQ** — GPIO configuration, GPIO ISR service, `esp_timer` registration. Knows nothing about the band.
-2. **Drivers** — buttons, MAX30102, BNO055, OLED, LEDs, buzzer. Own their hardware details.
+2. **Drivers** — buttons, MAX30102, BNO055, SSD1306, LEDs, buzzer, battery. Own their hardware details.
 3. **IRQ bus** — registration table, ISR trampoline, event queue, dispatcher, re-arm.
 4. **App / domain** — button FSM, RPE, zone/exercise state, cue engine, window aggregation.
 5. **Transport** — WebSocket, BLE, upload queue, command receive.
@@ -145,6 +146,20 @@ Queues:
 | `i2c_q` | UI/OLED requests → `sensor_task` | small request | 8 |
 
 `irq_task` is the control plane. `sensor_task` is the data plane. `net_task` is the transport plane. This keeps I2C single-owner and the business state single-threaded.
+
+### 4.4 Language policy (C++ subset)
+
+C++ is allowed for zero/low-cost abstraction, but the firmware stays in a deliberately small subset:
+
+- Build with **C++17 or C++20**, `-fno-exceptions -fno-rtti`.
+- No `iostream`, no `std::string`/`std::vector`/`std::function` in hot paths or ISR paths, no exceptions across task boundaries.
+- Use `enum class`, `struct`, `constexpr`, `std::array`, and `std::optional` where they remove boilerplate without heap use; `std::span` only if the build is C++20.
+- Virtual dispatch is fine in the app/driver layer, not in an ISR or a per-sample path. Prefer templates/CRTP for compile-time polymorphism.
+- Keep IDF entry points and ISR trampolines `extern "C"` / `IRAM_ATTR`.
+- Errors use `esp_err_t` or a small `Result` type, not exceptions.
+- The current `main/MacroBand.c` becomes `main/MacroBand.cpp` (or a `.cpp` entry that calls C++ components); update `main/CMakeLists.txt` accordingly.
+
+This is the "limited feature" trade: enough abstraction to make the event bus and drivers readable, without pulling in the parts of C++ that cost flash, RAM, or determinism.
 
 ---
 
@@ -189,6 +204,11 @@ void irq_rearm(irq_id_t id);
 // ISR-shared state, accessed only through atomics.
 static atomic_uint s_pending;     // coalescing: one pending event per source
 static atomic_uint s_retry_mask;  // queue-full recovery for level sources
+
+// Battery abstraction: returns 0..100, or -1 when unknown.
+typedef struct {
+    int (*read_percent)(void);
+} battery_iface_t;
 ```
 
 **Ownership:** `ctx` belongs to the task that runs the handler (normally `irq_task` or `sensor_task`). The ISR never reads or writes it. The registration table is immutable after `irq_init()`.
@@ -323,7 +343,7 @@ Handler contract:
 - Debounce 20–30 ms in `irq_task`.
 - Long press ~800–1000 ms; repeat is optional.
 - Emit app-level events: `APP_BTN_DOWN`, `APP_BTN_UP`, `APP_BTN_LONG`.
-- RPE mapping is still open (see §14).
+- RPE follows Product Design §4.6 and Data Protocol v3: a button press logs an `activity.rpe` value on the 1–10 scale. The event layer emits `APP_BTN_*`; the RPE value-selection state machine belongs to the app layer.
 
 ### 8.2 MAX30102
 
@@ -334,14 +354,24 @@ Handler contract:
 - Configure the FIFO almost-full interrupt rather than a per-sample interrupt where possible.
 - If you use an edge trigger instead: drain the FIFO completely before returning; a latched low line can otherwise hide later edges.
 
-### 8.3 BNO055
+### 8.3 BNO055 (config-driven)
 
-- INT is push-pull, active-high by default.
-- Use high-level trigger with coalescing and mask/re-arm if the interrupt is latched.
-- If the BNO055 is configured for a pulsed interrupt instead, use a rising edge and ensure `sensor_task` keeps up. Do not mask a pulse.
+The IRQ core is sensor-agnostic. The BNO055 driver supplies an `irq_reg_t` and a config struct; nothing in the dispatcher knows it is a BNO055.
+
+Default configuration:
+
+- INT is push-pull, active-high.
+- Latched data-ready interrupt: `trigger = GPIO_INTR_HIGH_LEVEL`, `level_latched = true`, `coalesce = true`.
 - `irq_task` handler: notify `sensor_task` and return `IRQ_DEFERRED`.
-- `sensor_task`: read the interrupt status register, read the data, clear the interrupt, then call `irq_rearm(IRQ_IMU)`.
-- Check the configured output rate against the I2C read time.
+- `sensor_task`: read the interrupt status register, read the sample, clear the interrupt, then call `irq_rearm(IRQ_IMU)`.
+
+Configurable alternatives:
+
+- Pulsed interrupt: `trigger = GPIO_INTR_POSEDGE`, `level_latched = false`, `coalesce = true`. Do not mask a pulse; ensure `sensor_task` keeps up.
+- Different output rate or interrupt mask: change the driver config only, not the IRQ core.
+- If the read cannot keep up, lower the output rate or use the sensor's FIFO/interrupt threshold where available.
+
+The driver config owns the output rate, interrupt mask, and latched/pulsed choice. The IRQ registration owns the pin, trigger, coalescing, and handler.
 
 ---
 
@@ -357,7 +387,27 @@ Handler contract:
 
 ---
 
-## 10. Cue engine
+## 10. Battery abstraction
+
+The prototype runs from a power bank with no fuel gauge, so battery reporting is behind a small interface rather than hardcoded.
+
+```c
+// Returns 0..100, or -1 when the state of charge is unknown.
+typedef struct {
+    int (*read_percent)(void);
+} battery_iface_t;
+```
+
+- **Default implementation:** `battery_unknown()` returns `-1`. The frame omits `battery`, which the protocol explicitly allows. The dashboard shows no battery value rather than a fake 0%.
+- **Optional implementations:** an ADC divider on the 5 V rail (coarse presence/voltage only) or an INA219 on I2C (voltage + current). Neither is required for v1.
+- The read runs in `sensor_task` (or a small power task), not in an ISR. Cache the last value and attach it to the next frame.
+- When a value is known, `battery_low` means `<= 20` and is a badge/flag only; it is not part of the attention score (per `Server Backend Design` §2).
+- The cue engine may show a low-battery cue only when the value is known.
+- A power bank's voltage is flat until cutoff, so an ADC divider is a poor state-of-charge estimate. Treat it as "present/unknown" unless an INA219 is added.
+
+---
+
+## 11. Cue engine
 
 - Non-blocking pattern player, driven by `esp_timer` or a tick in `irq_task`.
 - Patterns are arrays of steps: LED mask, buzzer on/off, duration.
@@ -366,11 +416,11 @@ Handler contract:
 - A higher-priority cue preempts; a lower-priority cue is queued or dropped according to policy.
 - No `vTaskDelay` inside a handler. The pattern engine advances on timer ticks.
 - LEDs are active-low (LED1 on GPIO2, LED2 on GPIO3). The buzzer may be active or passive; use LEDC for a passive buzzer.
-- OLED text is sent to `sensor_task` through `i2c_q`; never write I2C from `irq_task`.
+- The OLED is an **SSD1306** at `0x3C` or `0x3D` on the shared I2C bus. Text updates are sent to `sensor_task` through `i2c_q`; never write I2C from `irq_task`.
 
 ---
 
-## 11. Concurrency and memory rules
+## 12. Concurrency and memory rules
 
 - No shared mutable data between an ISR and a task. The event queue is the only ISR output.
 - No FreeRTOS mutex in an ISR. Use C11 atomics (`atomic_uint`, `atomic_fetch_or`) or a short critical section.
@@ -380,11 +430,12 @@ Handler contract:
 - No `malloc`/`free` in an ISR. Allocate contexts at init and never free them.
 - Keep all ISR-visible data in internal RAM. The C3 has no PSRAM, but avoid external-memory assumptions in shared code.
 - Keep handlers short. If a handler needs more than a few hundred microseconds, move the work to a worker.
+- C++ objects follow the same ownership rules. No virtual calls, exceptions, or RTTI in an ISR or per-sample path.
 - Watchdog: subscribe `irq_task` and `sensor_task` to the task watchdog; feed only from the main loop, not from a stuck handler.
 
 ---
 
-## 12. Failure handling
+## 13. Failure handling
 
 | Situation | Behaviour |
 | --- | --- |
@@ -392,13 +443,15 @@ Handler contract:
 | Sensor ISR storm | Coalescing plus mask/re-arm limits the queue to one pending item. If the line is still asserted after re-arm, the handler retries. |
 | I2C read failure | Log in `sensor_task`, do not block, re-arm the sensor, and retry on the next interrupt. |
 | I2C bus stuck | Reset the bus / re-init the driver after a timeout. Do not spin in an ISR. |
+| SSD1306 not responding | Continue without the display; log once, do not block the sensor path. |
 | Button bounce | Debounce in `irq_task`; never in the ISR. |
+| Battery read failure | Treat as unknown (`-1`), omit `battery`, never report a fake 0%. |
 | Power bank auto-off | Keep a minimum load or use an always-on mode; test the actual bank. |
 | Brownout | Treat as a reboot; rely on `boot_id` and the server's dedupe key. |
 
 ---
 
-## 13. Testing
+## 14. Testing
 
 **Host tests**
 
@@ -406,13 +459,14 @@ Handler contract:
 - Inject `irq_evt_t` sequences: bounce, press/release, long press, sensor ready while a handler is running.
 - Assert app events and state transitions.
 - Test queue-full and pending-bit behaviour.
+- Test `battery_unknown()` and a fake battery returning 0–100.
 
 **On-target tests**
 
 - Toggle each button and verify debounce, short press, long press.
 - Drive each sensor INT and verify mask → read/clear → re-arm with a logic analyzer.
 - Stress: 100 Hz IMU INT plus button presses; confirm no queue overflow and no lost button edges.
-- Verify the I2C bus with the OLED active.
+- Verify the I2C bus with the SSD1306 active.
 - Verify the C3 boots with the final wiring (strapping pins high).
 - Run a 2-hour session on the power bank; confirm no auto-off and acceptable temperature.
 
@@ -421,24 +475,39 @@ Handler contract:
 - Fake device/server: frames, acks, resume, commands (`set_zone`, `set_exercise`, `cue`), `command_ack`.
 - Over-zone cue path: frame with `zone=above` → server `cue` → LED/buzzer.
 - RPE press → `activity.rpe` in the next frame.
+- Frame with known `battery` → low-battery badge; frame without `battery` → no badge.
 
 ---
 
-## 14. Open decisions
+## 15. Decisions
 
-1. **RPE interaction.** One press cannot select 1–10. Options: short press logs a default, long press enters adjust mode; or use the three buttons as up/down/confirm.
-2. **Sensor output rates and INT configuration.** BNO055 output rate, MAX30102 FIFO threshold, and whether the BNO055 INT is latched or pulsed.
-3. **Inline vs deferred sensor I2C.** This document recommends deferred (`IRQ_DEFERRED` → `sensor_task`). Inline is acceptable only if the read is short and `irq_task` can tolerate the delay.
-4. **Reboot persistence.** RAM-only vs LittleFS/NVS for unacked frames.
-5. **Battery reporting.** Omit `battery`, use an ADC divider, or add an INA219.
-6. **Cue patterns.** Exact LED/buzzer sequences and priorities.
-7. **GPIO8 LED.** Keep it and accept flicker, or remove it for a cleaner SDA line.
-8. **Console.** USB Serial/JTAG or UART0 on GPIO20/21.
-9. **OLED model/address.** Confirm the module and whether it needs a reset line.
+### 15.1 Resolved
+
+| Topic | Decision |
+| --- | --- |
+| RPE | Defined by `Product Design` §4.6 and `Data Protocol v3`: a button press logs `activity.rpe` on the 1–10 scale. The event layer emits `APP_BTN_*`; the app layer owns the value-selection UI. |
+| BNO055 | Config-driven. Default high-level/latched; pulsed/edge and output rate are driver config, not IRQ-core logic. |
+| Sensor I2C | Deferred: `IRQ_DEFERRED` → `sensor_task` reads/clears/re-arms. `irq_task` never touches I2C. |
+| Battery | Basic `battery_iface_t`; default returns unknown and the frame omits `battery`. ADC/INA219 is optional later. |
+| GPIO8 LED | Kept. The onboard LED may flicker with I2C traffic; accepted. |
+| Console / logging | USB Serial/JTAG console (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG`) with `ESP_LOG*` or a thin logger wrapper. No logging in ISRs. |
+| OLED | SSD1306 on I2C (`0x3C`/`0x3D`), owned by `sensor_task`. |
+| Language | C++17/20 subset with `-fno-exceptions -fno-rtti`; zero/low-cost abstraction only. |
+| Board | ESP32-C3 Super Mini. |
+
+### 15.2 Still open
+
+1. **BNO055 config values.** Output rate, interrupt mask, and latched vs pulsed choice (the abstraction is fixed; the values are tuning).
+2. **MAX30102 config values.** Sample rate, FIFO threshold, and interrupt mode.
+3. **Reboot persistence.** RAM-only vs LittleFS/NVS for unacked frames.
+4. **Battery sensing implementation.** Unknown-only for v1, ADC divider, or INA219.
+5. **Cue patterns.** Exact LED/buzzer sequences and priorities.
+6. **SSD1306 variant.** 128×64 vs 128×32 and the actual address on the module.
+7. **Power bank model.** Confirm auto-off behavior and whether an always-on mode is available.
 
 ---
 
-## 15. References
+## 16. References
 
 - `../../azrust/docs/Product Design.md` §4.6 (RPE), §6 (measurement), §8 (hardware), §4.10 (exceptions).
 - `../../azrust/docs/Server Client Data Protocol.md` §2 (frames), §3 (messages), §5 (BLE), §6 (delivery), §7 (validation).
@@ -446,3 +515,5 @@ Handler contract:
 - `../../azrust/docs/Server API Specification.md` §1–2 — device upload and commands.
 - ESP32-C3 datasheet — strapping pins, power-up glitches, GPIO restrictions.
 - ESP32-C3 Super Mini pinout — GPIO8 LED, GPIO9 BOOT, native USB.
+- SSD1306 datasheet — I2C address, 128×64/128×32 variants.
+- ESP-IDF build system — C++ support and component registration.
