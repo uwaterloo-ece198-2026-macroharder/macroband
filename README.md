@@ -47,7 +47,7 @@ Requires **ESP-IDF v6.1** and an ESP32-C3 Super Mini. The exact activation, buil
 
 ---
 
-## Controls
+## Controls (for the current demo)
 
 | Button | Action |
 | --- | --- |
@@ -83,11 +83,11 @@ Technical detail lives in `docs/`, not here:
 
 | Area | State |
 | --- | --- |
-| Boot, console, LVGL task | ✅ (OLED visual not yet confirmed) |
+| Boot, console, LVGL task | ✅ |
 | Buttons (edge IRQ) | ✅ |
 | MAX30102 (`PPG_RDY` IRQ) | ✅ |
 | BNO055 data | ✅ 25 Hz fallback; any-motion IRQ on SW 3.8 |
-| Heart rate | ⚠️ needs sustained skin contact |
+| Heart rate | ✅ |
 | Frame builder / transport | ❌ not yet |
 | Server commands / zones / RPE value | ❌ not yet |
 
