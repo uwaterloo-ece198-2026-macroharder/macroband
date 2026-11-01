@@ -38,6 +38,7 @@ builder, transport, server commands, and HR-zone logic are still to come.
 | Passive piezo | GPIO 4, LEDC 2.7 kHz |
 
 Full pin map and board caveats: [`docs/BAND_PIN_DEFINITIONS.md`](docs/BAND_PIN_DEFINITIONS.md).
+PCB sources, board variants, and fabrication notes: [`hardware/README.md`](hardware/README.md).
 
 ---
 

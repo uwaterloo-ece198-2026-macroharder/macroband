@@ -60,6 +60,11 @@ MacroBand/
 │   ├── IRQ_BUS_INVESTIGATION.md   # IRQ failure history + restoration record
 │   ├── CPP_GUIDELINES.md          # C++ subset and concurrency rules
 │   └── REPO_STATUS.md             # this file
+├── hardware/
+│   ├── README.md                  # board variants + fabrication notes
+│   ├── MacroBand_PCB_2026-11-01.epro
+│   ├── board1-top-2026-11-01.png      # Board1 top view
+│   └── board1-bottom-2026-11-01.png   # Board1 bottom view
 ├── main/
 │   ├── CMakeLists.txt
 │   ├── app_main.cpp               # boot order and task creation
