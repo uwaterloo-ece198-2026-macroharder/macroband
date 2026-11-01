@@ -63,7 +63,7 @@ The failure notes in §2 are historical.
 
 ---
 
-## 1. Current state (original, 2026-10-31)
+## 1. Initial state before restoration (historical, 2026-10-31)
 
 The deferred-interrupt/event bus is fully implemented in `main/irq/irq.cpp` and `main/irq/irq.hpp`:
 
@@ -71,7 +71,7 @@ The deferred-interrupt/event bus is fully implemented in `main/irq/irq.cpp` and 
 - `IRAM_ATTR` ISR trampoline
 - coalescing and per-source pending bits
 - mask/re-arm for level-latched sensor INTs
-- `IRQ_HANDLED` / `IRQ_DEFERRED` handler results
+- `IrqResult::Handled` / `IrqResult::Deferred` handler results
 - queue-full retry mask
 - dispatcher task
 
@@ -81,11 +81,13 @@ The drivers also retain their IRQ entry points:
 - `Bno055::irqHandler()` / `configureInterrupt()`
 - `Max30102::irqHandler()`
 
-**But `app_main` does not call `IrqBus::init()` or `startTask()`.** Buttons and sensors are polled instead:
+**At that point `app_main` did not call `IrqBus::init()` or `startTask()`.** Buttons and sensors were polled instead:
 
 - `ButtonManager::tick()` from `app_task` every 10 ms.
 - BNO055 + MAX30102 from `sensor_task` every 40 ms (~25 Hz).
-- This matches the working Arduino demo.
+- This matched the working Arduino demo.
+
+This is no longer the current state; see §0.
 
 ---
 
@@ -154,7 +156,7 @@ Possible root causes to investigate:
 
 ---
 
-## 3. What is currently working without IRQs
+## 3. What worked while IRQs were parked (historical)
 
 - Boot and USB Serial/JTAG console.
 - LVGL UI and SSD1306 rendering.
@@ -179,13 +181,13 @@ Do these in order, flashing after each step. Stop at the first failure and recor
    - Press it several times.
    - Expected: `APP` button logs, no watchdog.
 
-3. **Register the BNO055 level INT alone**
-   - `GPIO_INTR_HIGH_LEVEL`, coalesce, mask/re-arm.
-   - Expected: handler notifies `sensor_task`, task clears `INT_STA`, re-arms.
-   - This is the most likely trigger; test it in isolation.
+3. **Register the BNO055 INT alone**
+   - Originally tried `GPIO_INTR_HIGH_LEVEL` with coalesce/mask. The restored path uses `GPIO_INTR_POSEDGE`, `coalesce = true`, `level_latched = false`.
+   - Expected: handler sets the pending bit and notifies `sensor_task`; the task reads `INT_STA`, pulses `RST_INT`, re-arms.
+   - This was the most likely trigger; test it in isolation.
 
-4. **Register the MAX30102 level INT alone**
-   - `GPIO_INTR_LOW_LEVEL`, coalesce, mask/re-arm.
+4. **Register the MAX30102 INT alone**
+   - Originally tried `GPIO_INTR_LOW_LEVEL`. The restored path uses `GPIO_INTR_NEGEDGE`, `coalesce = true`, `level_latched = false`.
    - Clear status/FIFO, re-arm.
 
 5. **Try removing `portYIELD_FROM_ISR()`**
@@ -225,25 +227,19 @@ would satisfy the data-ready criterion without code changes.
 
 ---
 
-## 5. Decision
+## 5. Decision (updated 2026-10-31)
 
-**Keep polling for the demo and the frame-builder work.** Revisit the IRQ path after:
-
-1. 5 s frame builder and serialized frames.
-2. WebSocket/HTTP transport and buffer/ack.
-3. Commands and zone logic.
-
-The IRQ bus is not deleted, and the drivers still carry their IRQ entry points, so restoring it should be a matter of re-enabling registration and fixing the scheduler interaction.
+The IRQ path was restored and verified; see §0. Polling remains only as the 25 Hz fallback for IMU data and for any sensor whose INT is unavailable. The frame builder, transport, commands, and zone logic are still the next product milestones.
 
 ---
 
 ## 6. Related files
 
 - `main/irq/irq.hpp` / `main/irq/irq.cpp` — IRQ bus implementation.
-- `main/drivers/button.cpp` — `irqHandler`/`onEdge` retained; `init` currently uses `GPIO_INTR_DISABLE`.
-- `main/drivers/bno055.cpp` — `irqHandler`/`configureInterrupt` retained; `init` currently does not register.
-- `main/drivers/max30102.cpp` — `irqHandler` retained; `init` currently does not register.
-- `main/app_main.cpp` — currently omits `IrqBus::init/startTask`.
+- `main/drivers/button.cpp` — `irqHandler`/`onEdge`; `init` configures the pins and `registerIrq()` adds them (`ANYEDGE`).
+- `main/drivers/bno055.cpp` — `irqHandler`/`configureInterrupt`; `registerIrq()` adds the INT (`POSEDGE`).
+- `main/drivers/max30102.cpp` — `irqHandler`; `registerIrq()` adds the INT (`NEGEDGE`).
+- `main/app_main.cpp` — calls `IrqBus::init()`, registers the drivers, and calls `startTask()` last.
 - `docs/BAND_ISR_ARCHITECTURE.md` — original IRQ design and bring-up note.
 - `docs/REPO_STATUS.md` — current build/demo status.
 

@@ -2,7 +2,7 @@
 
 **As of:** 2026-10-31
 **Branch:** `main`
-**HEAD:** `7d70e4a docs: update design docs` (plus uncommitted work)
+**HEAD:** `65c924e docs: add readme` (plus uncommitted work)
 **Target:** ESP32-C3 Super Mini (ESP32-C3FN4, 4 MB flash, native USB)
 **Framework:** ESP-IDF v6.1
 
@@ -41,7 +41,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Reps / quality / intensity | ❌ | Not implemented |
 | Frame persistence | ❌ | Design note only |
 | Host/unit tests | ❌ | Build + boot verification only |
-| Hardware bring-up | ⚠️ partial | Sensors init; buttons/OLED/HR still to confirm |
+| Hardware bring-up | ⚠️ partial | Sensors init and buttons verified; OLED visual and HR contact still to confirm |
 
 ---
 
@@ -262,7 +262,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 
 ### Firmware / integration
 
-- **IRQ path is active** for buttons and verified. Sensor INTs are registered but unavailable on the current hardware; the 25 Hz fallback keeps telemetry intact.
+- **IRQ path is active** and verified for buttons, MAX30102 `PPG_RDY`, and BNO055 any-motion. IMU data still uses the 25 Hz fallback because any-motion is not a per-sample source.
 - The BNO055 is read in separate I2C transactions (Euler, accel, gyro), so a sample is not one atomic burst.
 - LVGL adds substantial flash/RAM; currently ~505 KB image and ~32% DRAM. Watch memory when Wi-Fi/BLE is added.
 - The LVGL flush and sensor reads share the I2C bus; an `I2cBus` mutex serializes them.
@@ -343,30 +343,11 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
 
 ## 13. Git status
 
-**HEAD:** `7d70e4a docs: update design docs`
+Run `git log -1 --oneline` and `git status` for the live state; this section is not a mirror of the index.
 
-**Modified (uncommitted):**
+At the time of this revision the tree had uncommitted documentation updates (ISR/pin/status reconciliation) plus `AGENTS.md` and `docs/CPP_GUIDELINES.md`.
 
-- `.gitignore`
-- `docs/BAND_ISR_ARCHITECTURE.md`
-- `docs/BAND_PIN_DEFINITIONS.md`
-- `main/CMakeLists.txt`
-- `sdkconfig`
-- `main/MacroBand.c` (deleted)
-
-**Untracked:**
-
-- `dependencies.lock`
-- `docs/REPO_STATUS.md`
-- `docs/IRQ_BUS_INVESTIGATION.md`
-- `main/idf_component.yml`
-- `main/app_main.cpp`
-- `main/app/`
-- `main/config/`
-- `main/drivers/`
-- `main/irq/`
-
-`build/` and `managed_components/` are gitignored. `dependencies.lock` should be committed with `main/idf_component.yml`.
+`build/` and `managed_components/` are gitignored. `dependencies.lock` should be committed with `main/idf_component.yml` when dependencies change.
 
 ---
 

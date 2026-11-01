@@ -43,19 +43,7 @@ Full pin map and board caveats: [`docs/BAND_PIN_DEFINITIONS.md`](docs/BAND_PIN_D
 
 ## Build and flash
 
-Requires **ESP-IDF v6.1** and an ESP32-C3 Super Mini.
-
-```bash
-# ESP-IDF must be active (idf.py --version should report v6.1).
-idf.py build
-idf.py -p <port> flash monitor
-```
-
-On macOS the board usually enumerates as `/dev/cu.usbmodem*`.
-
-The first build resolves the component-manager dependencies into
-`managed_components/` (gitignored). `main/idf_component.yml` and
-`dependencies.lock` are the committed inputs.
+Requires **ESP-IDF v6.1** and an ESP32-C3 Super Mini. The exact activation, build, flash, and monitor commands live in [`AGENTS.md`](AGENTS.md#2-environment-and-commands).
 
 ---
 
@@ -76,6 +64,10 @@ Each mode switch gives one short LED/buzzer pulse.
 
 Technical detail lives in `docs/`, not here:
 
+- [`AGENTS.md`](AGENTS.md) — environment, build, flash, monitor, and working
+  rules for LLM coding agents.
+- [`docs/CPP_GUIDELINES.md`](docs/CPP_GUIDELINES.md) — the C++ subset, naming,
+  error handling, ISR, memory, and logging rules used in `main/`.
 - [`docs/REPO_STATUS.md`](docs/REPO_STATUS.md) — what works today, build status,
   known risks, and next steps.
 - [`docs/BAND_ISR_ARCHITECTURE.md`](docs/BAND_ISR_ARCHITECTURE.md) — IRQ/event

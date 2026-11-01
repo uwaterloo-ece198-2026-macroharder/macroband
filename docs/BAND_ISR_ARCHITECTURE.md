@@ -1,8 +1,10 @@
 # Band Interrupt & Event Architecture
 
-**Status:** draft v1.1
+**Status:** draft v1.2
 **Board:** ESP32-C3 Super Mini (ESP32-C3FN4, 4 MB flash, native USB)
 **Scope:** band firmware interrupt handling, event dispatch, task layout, and board-specific pin caveats.
+
+> **v1.2 reconciliation (2026-11-01):** this document now matches the implemented firmware. Sensor INTs are edge-triggered (no level masking on the current hardware), the GPIO ISR takes no FreeRTOS critical section, sensor I2C and the LVGL OLED flush are serialized by the `I2cBus` mutex, only the queues that exist are listed, and the type/API sections show the C++ interfaces in `main/irq/irq.hpp`. Unbuilt pieces are marked explicitly.
 
 > **v1.1 decisions:** RPE follows Product Design §4.6; BNO055 is config-driven; deferred sensor I2C is the chosen path; a basic battery abstraction is used; the GPIO8 LED is kept; console/logging is over USB Serial/JTAG; the OLED is an SSD1306 on I2C; C++ is allowed for zero/low-cost abstractions with a constrained feature set.
 
@@ -10,7 +12,7 @@ Companion documents:
 
 - `docs/BAND_PIN_DEFINITIONS.md` — physical pin map.
 - `docs/REPO_STATUS.md` — current implementation and verification status.
-- `docs/IRQ_BUS_INVESTIGATION.md` — parked IRQ-bus failure and restoration checklist.
+- `docs/IRQ_BUS_INVESTIGATION.md` — IRQ-bus failure history, restoration record, and verification checklist.
 - `../../azrust/docs/Product Design.md` — product requirements (§4.6 RPE, §6 measurement, §8 hardware).
 - `../../azrust/docs/Server Client Data Protocol.md` — frame format, transports, BLE, delivery rules.
 - `../../azrust/docs/Data Protocol v3 Delta.md` — `battery` and `activity.rpe`.
@@ -24,7 +26,7 @@ Sensor algorithms (rep counting, quality, intensity) and the network protocol im
 - Keep every ISR minimal and deterministic.
 - Decouple hardware events from business logic.
 - Preserve every button edge; coalesce high-rate sensor interrupts.
-- Handle level-latched sensor INTs without missing events or flooding the queue.
+- Handle edge-triggered sensors without dropping samples; support level-latched INTs as an optional config without flooding the queue.
 - Keep business state single-threaded, with no locks on ISR paths.
 - Make the event layer testable without hardware.
 
@@ -34,10 +36,10 @@ Sensor algorithms (rep counting, quality, intensity) and the network protocol im
 2. **Copy event payloads by value.** No shared mutable data between an ISR and a task.
 3. **Context is task-owned.** The registration context (`ctx`) is never written by an ISR.
 4. **Per-source policy.** Buttons queue every edge; sensors coalesce to one pending work item.
-5. **Mask and re-arm level-latched sensors.** The ISR masks the pin; the worker re-arms it after clearing the sensor.
+5. **Edge by default; masking is optional.** The current hardware uses edge-triggered sensor INTs. Level triggering is supported by config (`level_latched = true`): the ISR masks the pin and the worker re-arms it after clearing the source.
 6. **Handlers are short.** Heavy work goes to a worker task.
-7. **No FreeRTOS mutex in an ISR.** Use a short `portENTER_CRITICAL_ISR` section. The C3 has no atomic extension, so avoid `std::atomic` in ISR paths.
-8. **The I2C bus has a single owner task.** No I2C from any ISR or from the dispatcher.
+7. **No FreeRTOS locking in an ISR.** On the single-core C3, `portENTER_CRITICAL_ISR` aliases the task critical-section API and shares the port nesting counter; taking it from the GPIO ISR contributed to a `vPortYield`/crosscore hang. The ISR does plain read-modify-writes on ISR-visible words; task-side accesses sit inside `portENTER_CRITICAL`. Avoid `std::atomic` (the C3 has no atomic extension).
+8. **No I2C from an ISR or the dispatcher.** `sensor_task` owns the BNO055/MAX30102 transactions; `lvgl_task` flushes the SSD1306. Both serialize through the `I2cBus` mutex.
 
 ---
 
@@ -83,7 +85,7 @@ Devices on the shared bus:
 
 - The Super Mini has pull-ups on GPIO8/9. Sensor boards may add their own; check the combined value. Aim for roughly 2.2–4.7 kΩ.
 - GPIO8 drives the onboard LED. It is a load on SDA; see §3.1.
-- **One owner task** (`sensor_task`) performs all I2C transactions. OLED updates are queued to it. No I2C in an ISR or in `irq_task`.
+- **Two I2C users, one mutex.** `sensor_task` owns the BNO055 and MAX30102 transactions; `lvgl_task` flushes the SSD1306 through `esp_lcd`. `I2cBus` serializes both with a FreeRTOS mutex. There is no `i2c_q`: `sensor_task` updates the LVGL label, and the LVGL task performs the panel write. No I2C in an ISR or in `irq_task`.
 
 ### 3.4 Power
 
@@ -110,63 +112,67 @@ Logging is allowed in task context only. ISRs increment counters; they never cal
 ```
 Button edges ──> GPIO ISR ──┐
 Sensor INTs ───> GPIO ISR ──┼──> irq_q ──> irq_task (dispatcher)
-esp_timer ──────────────────┘                 ├─ button debounce/long-press
-                                              └─ sensor notify ──> sensor_task
-                                                                     ├─ I2C read/clear/re-arm
-                                                                     ├─ HR processing
-                                                                     ├─ window aggregation
-                                                                     └─ frame_q ──> net_task (future)
+                             │               ├─ button edge -> onEdge (raw sample)
+                             │               ├─ sensor edge -> pending bit + notify sensor_task
+                             │               └─ BNO055 app hook -> app_q
+                             │
+                             └─ no esp_timer producers; timestamps use esp_timer_get_time()
 
-irq_task ──> app_q ──> app_task
-                         ├─ button actions
-                         ├─ RPE hook
-                         └─ cue engine
+sensor_task (sensor I2C owner)
+  ├─ read/clear BNO055 and MAX30102 (IRQ-driven, 30 ms fallback)
+  ├─ HR processing (10 s window, once per second)
+  └─ LVGL label update -> lvgl_task (SSD1306 flush over the shared I2C bus)
+
+app_task
+  ├─ button debounce/long-press tick
+  ├─ button actions, RPE hook
+  └─ cue engine tick
 ```
 
 ### 4.2 Layers
 
-1. **Platform / IRQ** — GPIO configuration, GPIO ISR service, `esp_timer` registration. Knows nothing about the band.
+1. **Platform / IRQ** — GPIO configuration, GPIO ISR service, `esp_timer` time source. Knows nothing about the band.
 2. **Drivers** — buttons, MAX30102, BNO055, SSD1306, LEDs, buzzer, battery. Own their hardware details.
 3. **IRQ bus** — registration table, ISR trampoline, event queue, dispatcher, re-arm.
-4. **App / domain** — button FSM, RPE, zone/exercise state, cue engine, window aggregation.
-5. **Transport** — WebSocket, BLE, upload queue, command receive.
+4. **App / domain** — button FSM, RPE, cue engine; zone/exercise state and window aggregation are planned.
+5. **Transport** — WebSocket, BLE, upload queue, command receive (future).
 
 ### 4.3 Tasks and queues
 
 | Task | Priority | Responsibility | Notes |
 | --- | --- | --- | --- |
-| `irq_task` | 5 | IRQ dispatcher; button edge capture; sensor notify | **Active**; blocks on the IRQ queue with a 100 ms timeout |
-| `sensor_task` | 6 | I2C owner; reads BNO055/MAX30102; HR; display update | 25 Hz loop; sensor INTs preempt the fallback |
-| `app_task` | 5 | Debounce/long-press tick, actions, RPE hook, cue engine | 10 ms loop |
-| `lvgl_task` | 4 | LVGL timer handler + SSD1306 flush | 10–20 ms loop |
-| `net_task` | — | Future WebSocket/BLE upload and command receive | Not part of this driver layer yet |
-| `esp_timer` | — | Window tick, debounce one-shots, cue pattern tick, queue-full retry | Callbacks are short; post events |
+| `irq_task` | 5 | IRQ dispatcher; records button edges; sets per-sensor pending bits and notifies `sensor_task` | **Active**; blocks on `irq_q` with a 100 ms timeout and runs `tickIdle()` after every event |
+| `sensor_task` | 6 | Sensor I2C owner; reads BNO055/MAX30102; HR; LVGL label update | 40 ms notification timeout (~25 Hz); 30 ms per-sensor fallback |
+| `app_task` | 5 | Button debounce/long-press tick, actions, RPE hook, cue engine | Blocks on `app_q` with a 10 ms timeout |
+| `lvgl_task` | 4 | LVGL timer handler + SSD1306 flush | 10–20 ms loop; panel I2C under the bus mutex |
+| `net_task` | — | Future WebSocket/BLE upload and command receive | Not implemented |
+| `esp_timer` | — | Timestamps only (`esp_timer_get_time()`) | No timer callbacks are registered |
 
 Queues:
 
 | Queue | Producer → consumer | Item | Depth |
 | --- | --- | --- | --- |
-| `irq_q` | ISRs, `esp_timer` → `irq_task` | `irq_evt_t` | 32 |
-| `app_q` | `irq_task`, `net_task` → app state | `app_evt_t` | 16 |
-| `sample_ring` | sensor read → sensor processing | sample batch | SPSC ring |
-| `frame_q` | `sensor_task` → `net_task` | `frame_t` | 8–16 |
-| `i2c_q` | UI/OLED requests → `sensor_task` | small request | 8 |
+| `irq_q` | GPIO ISRs → `irq_task` | `IrqEvent` | 32 |
+| `app_q` | `irq_task` (`SensorIrq`), `app_task` (button events) → `app_task` | `AppEvent` | 16 |
 
-**Bring-up status (2026-10-31, restored):** `irq_task` is active at priority 5. Buttons are edge-triggered and verified on-target (`isr=13 dispatch=13` across a press sequence). The MAX30102 falling-edge `PPG_RDY` interrupt is verified at ~25 Hz (`isr=224 dispatch=224` over a 20 s soak, no drops). The dispatcher no longer calls `portYIELD_FROM_ISR()` from the GPIO ISR and does not take a FreeRTOS critical section there; that removed the RISC-V `vPortYield` / crosscore-yield hang. The BNO055 on this board reports SW 3.8, which does not support the data-ready interrupt (needs 3.14+). The driver enables the **any-motion** interrupt instead and it was verified on-target (`isr=245 dispatch=245` while moving, no drops). `sensor_task` still polls IMU data at 25 Hz because any-motion is not a per-sample source; a 3.14+ module would switch back to `ACC_BSX_DRDY` automatically. Full notes are in `docs/IRQ_BUS_INVESTIGATION.md`.
+**Planned, not implemented:** `sample_ring` (SPSC sensor samples), `frame_q` (`sensor_task` → `net_task`), and `i2c_q` (there is no display request queue; the LVGL task flushes directly under the bus mutex).
 
-`irq_task` is the control plane. `sensor_task` is the data plane. `net_task` is the transport plane. This keeps I2C single-owner and the business state single-threaded.
+**Bring-up status (2026-10-31, restored):** `irq_task` is active at priority 5. Buttons are edge-triggered and verified on-target (`isr=13 dispatch=13` across a press sequence). The MAX30102 falling-edge `PPG_RDY` interrupt is verified at ~25 Hz (`isr=224 dispatch=224` over a 20 s soak, no drops). The GPIO ISR no longer calls `portYIELD_FROM_ISR()` and does not take a FreeRTOS critical section; that removed the RISC-V `vPortYield` / crosscore-yield hang. The BNO055 on this board reports SW 3.8, which does not support the data-ready interrupt (needs 3.14+). The driver enables the **any-motion** interrupt instead and it was verified on-target (`isr=245 dispatch=245` while moving, no drops). `sensor_task` still polls IMU data at 25 Hz because any-motion is not a per-sample source; a 3.14+ module would switch back to `ACC_BSX_DRDY` automatically. Both sensor registrations use `GPIO_INTR_NEGEDGE`/`GPIO_INTR_POSEDGE` with `level_latched = false`; the bus retains the level-mask/re-arm path for configs that need it, but it is unused on this hardware. Full notes are in `docs/IRQ_BUS_INVESTIGATION.md`.
+
+`irq_task` is the control plane. `sensor_task` is the data plane. `net_task` is the transport plane (future). Sensor I2C is single-owner; the LVGL flush is the only other bus user and is serialized by the bus mutex. Business state stays single-threaded in `app_task`.
 
 ### 4.4 Language policy (C++ subset)
 
 C++ is allowed for zero/low-cost abstraction, but the firmware stays in a deliberately small subset:
 
-- Build with **C++17 or C++20**, `-fno-exceptions -fno-rtti`.
+- The IDF v6.1 toolchain (GCC 15.2) compiles with `-std=gnu++26`. The project restricts itself to C++17-and-earlier facilities plus `std::optional`/`std::array`; do not rely on newer library features.
+- Exceptions and RTTI are disabled in `sdkconfig` (`CONFIG_COMPILER_CXX_EXCEPTIONS` and `CONFIG_COMPILER_CXX_RTTI` unset).
 - No `iostream`, no `std::string`/`std::vector`/`std::function` in hot paths or ISR paths, no exceptions across task boundaries.
-- Use `enum class`, `struct`, `constexpr`, `std::array`, and `std::optional` where they remove boilerplate without heap use; `std::span` only if the build is C++20.
+- Use `enum class`, `struct`, `constexpr`, `std::array`, and `std::optional` where they remove boilerplate without heap use.
 - Virtual dispatch is fine in the app/driver layer, not in an ISR or a per-sample path. Prefer templates/CRTP for compile-time polymorphism.
 - Keep IDF entry points and ISR trampolines `extern "C"` / `IRAM_ATTR`.
 - Errors use `esp_err_t` or a small `Result` type, not exceptions.
-- The current `main/MacroBand.c` becomes `main/MacroBand.cpp` (or a `.cpp` entry that calls C++ components); update `main/CMakeLists.txt` accordingly.
+- The entry point is `main/app_main.cpp`; components are C++ classes under `main/`.
 
 This is the "limited feature" trade: enough abstraction to make the event bus and drivers readable, without pulling in the parts of C++ that cost flash, RAM, or determinism.
 
@@ -174,145 +180,196 @@ This is the "limited feature" trade: enough abstraction to make the event bus an
 
 ## 5. Types and interfaces
 
-```c
-typedef enum {
-    IRQ_BTN0,
-    IRQ_BTN1,
-    IRQ_BTN2,
-    IRQ_IMU,      // BNO055 INT
-    IRQ_HR,       // MAX30102 INT
-    IRQ_COUNT
-} irq_id_t;
+```cpp
+// main/irq/irq.hpp
+enum class IrqId : uint8_t {
+    Button0 = 0,
+    Button1,
+    Button2,
+    Imu,        // BNO055 INT
+    Hr,         // MAX30102 INT
+    Count,
+};
 
-typedef struct {
-    irq_id_t id;
-    uint8_t level;      // pin level at the edge / interrupt
-} irq_evt_t;
+struct IrqEvent {
+    IrqId id;
+    uint8_t level;      // pin level sampled at the edge
+};
 
-typedef enum {
-    IRQ_HANDLED,        // dispatcher may re-arm the pin
-    IRQ_DEFERRED        // a worker will call irq_rearm() after clearing the source
-} irq_result_t;
+struct IrqStats {
+    uint32_t isr_count;
+    uint32_t dispatch_count;
+    uint32_t queue_drop_count;
+    uint32_t retry_count;
+};
 
-typedef irq_result_t (*irq_handler_t)(void *ctx, const irq_evt_t *ev);
+enum class IrqResult : uint8_t {
+    Handled,    // dispatcher may re-enable a level-latched pin
+    Deferred,   // a worker calls rearm() after clearing the source
+};
 
-typedef struct {
-    irq_id_t id;
+using IrqHandler = IrqResult (*)(void *ctx, const IrqEvent &ev);
+
+struct IrqRegistration {
+    IrqId id;
     gpio_num_t pin;
     gpio_int_type_t trigger;
     bool level_latched;     // sensor: mask in ISR, re-arm after source is cleared
     bool coalesce;          // sensor: one pending work item per source
-    irq_handler_t handler;
-    void *ctx;              // owned by the dispatcher/worker task
-} irq_reg_t;
+    IrqHandler handler;
+    void *ctx;              // task-owned
+};
 
-esp_err_t irq_init(void);
-esp_err_t irq_register(const irq_reg_t *reg);
-void irq_rearm(irq_id_t id);
+class IrqBus {
+public:
+    static IrqBus &instance();
+    esp_err_t init(size_t queue_depth = 32);
+    esp_err_t add(const IrqRegistration &reg);
+    esp_err_t startTask(UBaseType_t priority = 5, uint32_t stack_bytes = 4096);
+    esp_err_t post(const IrqEvent &ev);   // task context; unused by the app today
+    void rearm(IrqId id);                 // after the worker clears the source
+    IrqStats stats() const;
 
-// ISR-shared state, accessed through short critical sections.
-static volatile uint32_t s_pending;     // coalescing: one pending event per source
-static volatile uint32_t s_retry_mask;  // queue-full recovery for level sources
-static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+    using IdleHook = void (*)(void *ctx);
+    void setIdleHook(IdleHook hook, void *ctx);  // no hook registered today
 
-// Battery abstraction: returns 0..100, or -1 when unknown.
-typedef struct {
-    int (*read_percent)(void);
-} battery_iface_t;
+private:
+    // ISR-shared state. The ISR side uses plain read-modify-writes; the task
+    // side wraps its accesses in portENTER_CRITICAL(&mux_). No
+    // portENTER_CRITICAL_ISR runs in the ISR (see §6).
+    volatile uint32_t pending_;     // coalescing: one pending event per source
+    volatile uint32_t retry_mask_;  // queue-full recovery
+    portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
+};
+
+// main/irq/app_event.hpp
+enum class AppEventType : uint8_t { ButtonDown, ButtonUp, ButtonLong, SensorIrq };
+struct AppEvent { AppEventType type; uint8_t source; uint32_t timestamp_ms; };
+
+// main/drivers/battery.hpp. Returns 0..100, or -1 when unknown.
+class Battery {
+public:
+    virtual ~Battery() = default;
+    virtual int readPercent() = 0;
+    virtual bool isLow() const { return false; }  // no threshold implemented yet
+};
+
+class UnknownBattery final : public Battery {
+public:
+    int readPercent() override { return -1; }
+};
 ```
 
-**Ownership:** `ctx` belongs to the task that runs the handler (normally `irq_task` or `sensor_task`). The ISR never reads or writes it. The registration table is immutable after `irq_init()`.
+**Ownership:** `ctx` belongs to the task that runs the handler (normally `irq_task` or a driver task). The ISR never reads or writes it. The registration table is append-only during boot: `add()` writes one slot and the dispatcher reads it; there is no runtime re-registration once tasks are running.
+
+`pending_` is set by the ISR, cleared by `irq_task` in `dispatch()`, and cleared again by whichever worker calls `rearm()` (normally `sensor_task`). The ISR-side helpers are plain read-modify-writes because on the single-core C3 an ISR cannot preempt a task critical section; every task-side access runs inside `portENTER_CRITICAL(&mux_)`.
 
 ---
 
 ## 6. ISR rules
 
-```c
-static void IRAM_ATTR irq_trampoline(void *arg)
+```cpp
+static void IRAM_ATTR irqTrampoline(void *arg)
 {
-    const irq_reg_t *r = arg;
+    if (s_active_bus != nullptr) {
+        s_active_bus->onIsr(arg);
+    }
+}
+
+void IRAM_ATTR IrqBus::onIsr(void *arg)   // called from irqTrampoline()
+{
+    auto *r = static_cast<const IrqRegistration *>(arg);
+    const uint32_t bit = 1u << static_cast<uint32_t>(r->id);
     BaseType_t hp = pdFALSE;
 
+    isr_count_ = isr_count_ + 1;      // plain RMW; tasks only read it
+
     if (r->level_latched) {
-        gpio_intr_disable(r->pin);   // stop a level IRQ from re-firing
+        gpio_intr_disable(r->pin);    // stop a level IRQ from re-firing
     }
 
     if (r->coalesce) {
-        unsigned bit = 1u << r->id;
-        if (pending_set_isr(bit)) {
-            return;                  // already pending; worker will re-arm
+        if (pendingSetIsr(bit)) {
+            return;                   // already pending; worker will re-arm
         }
     }
 
-    irq_evt_t ev = {
-        .id = r->id,
-        .level = (uint8_t)gpio_get_level(r->pin),
-    };
-
-    if (xQueueSendFromISR(s_irq_q, &ev, &hp) != pdTRUE) {
+    IrqEvent ev{r->id, static_cast<uint8_t>(gpio_get_level(r->pin))};
+    if (xQueueSendFromISR(queue_, &ev, &hp) != pdTRUE) {
         if (r->coalesce) {
-            pending_clear_isr(1u << r->id);
+            pendingClearIsr(bit);
         }
-        // Keep a level-latched pin masked; a retry timer re-arms it.
-        // Do not re-enable a still-asserted level line in a tight loop.
-        retry_set_isr(1u << r->id);
-        // increment a drop counter; never log from the ISR
+        // Keep a level-latched pin masked; tickIdle() retries when the queue
+        // drains. Never log from the ISR.
+        retrySetIsr(bit);
+        queue_drop_count_ = queue_drop_count_ + 1;
     }
 
-    // Do not call portYIELD_FROM_ISR() from the GPIO ISR on this C3/IDF v6.1
-    // build: it left the port spinning in vPortYield's crosscore wait loop.
-    // The next 100 Hz tick schedules the dispatcher instead.
+    // Deliberately no portYIELD_FROM_ISR() and no portENTER_CRITICAL_ISR().
+    // On this C3/IDF v6.1 build a yield requested from the GPIO ISR left the
+    // RISC-V port spinning in vPortYield's crosscore wait loop. The next
+    // 100 Hz tick schedules the dispatcher instead.
     (void)hp;
 }
 ```
 
-`pending_set_isr()`, `pending_clear_isr()`, and `retry_set_isr()` are short wrappers around `portENTER_CRITICAL_ISR(&s_mux)` / `portEXIT_CRITICAL_ISR(&s_mux)`. They are the implementation of the bitmask ops on the C3, which has no atomic extension.
+`pendingSetIsr()`, `pendingClearIsr()`, and `retrySetIsr()` are plain read-modify-writes on `pending_`/`retry_mask_`. They do **not** take a FreeRTOS critical section: on the single-core C3, `portENTER_CRITICAL_ISR` aliases the task critical-section API and shares the port nesting counter, which is what triggered the crosscore hang. The task-side helpers (`pendingTest()`, `pendingClear()`, `retrySet()`, `retryTake()`, `retryRestore()`) do use `portENTER_CRITICAL(&mux_)`, so an ISR cannot observe a half-updated word.
 
 Rules:
 
-- `IRAM_ATTR` on the trampoline.
-- Install the GPIO ISR service once with default flags: `gpio_install_isr_service(0)`. `ESP_INTR_FLAG_IRAM` is not needed because the ISR only touches a queue and ISR-visible words.
-- Register each pin with `gpio_isr_handler_add(pin, irq_trampoline, &reg)`.
+- `IRAM_ATTR` on both `irqTrampoline()` and `IrqBus::onIsr()`.
+- Install the GPIO ISR service once with default flags: `gpio_install_isr_service(0)`. `ESP_INTR_FLAG_IRAM` is not needed because the ISR only touches the queue and ISR-visible words; raising the interrupt threshold was also part of the crosscore investigation.
+- Register each pin with the stable table slot, not a temporary: `gpio_isr_handler_add(pin, irqTrampoline, &regs_[idx])`.
 - `gpio_get_level()` is a register read and is safe in an ISR.
-- Do **not** call `esp_timer_get_time()` in an ISR unless it is documented as IRAM-safe in the IDF version used. Stamp events in the dispatcher, or use `xTaskGetTickCountFromISR()`.
+- Do **not** call `esp_timer_get_time()` in an ISR unless it is documented as IRAM-safe in the IDF version used. Stamp events in the dispatcher, or use `xTaskGetTickCountFromISR()`. The current ISR only samples the GPIO level.
 - Do **not** call `ESP_LOGI`, `malloc`, `free`, I2C, NVS, or any blocking API.
 - `CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y` is enabled in this project, so `gpio_intr_disable()` and `gpio_get_level()` are callable from the IRAM ISR even while the flash cache is disabled.
-- If the queue is full, drop and count. For buttons, also set an overflow flag so the app can resync the button state. For level-latched sensors, leave the pin masked and set `s_retry_mask`; the dispatcher's 100 ms idle tick re-arms those sources after the queue drains. Never re-enable a still-asserted level line in a tight loop.
+- If the queue is full, drop and count, clear the coalescing bit, and set `retry_mask_`. `tickIdle()` re-arms a source only when a queue slot is free. Level-latched sources recover because the still-asserted line re-fires; edge-triggered sensors recover through the 30 ms fallback. **Buttons have no overflow flag or resync yet**: a dropped button edge is lost and is only visible in `queue_drop_count_` (tracked as a known gap in §13/§15.2).
+- Never re-enable a still-asserted level line in a tight loop.
+- Do not request a context switch from the GPIO ISR. The dispatcher is woken by the next 100 Hz tick, so worst-case wake latency is ~10 ms, inside the 25 ms debounce budget.
 
 ---
 
 ## 7. Dispatcher
 
-```c
-static void irq_task(void *arg)
+```cpp
+void IrqBus::taskEntry(void *arg)
 {
-    irq_evt_t ev;
+    auto *self = static_cast<IrqBus *>(arg);
+    IrqEvent ev;
+
     for (;;) {
-        // 100 ms idle timeout drives retry-mask housekeeping and stats.
-        if (xQueueReceive(s_irq_q, &ev, pdMS_TO_TICKS(kIrqIdleTickMs)) != pdTRUE) {
-            irq_tick_idle();
-            continue;
+        // Events wake the task immediately; the timeout only drives retry-mask
+        // housekeeping, the optional idle hook, and periodic stats.
+        if (xQueueReceive(self->queue_, &ev, pdMS_TO_TICKS(kIrqIdleTickMs)) == pdTRUE) {
+            self->dispatch(ev);
         }
+        self->tickIdle();   // runs after every event, not only on timeout
+    }
+}
 
-        const irq_reg_t *r = &s_regs[ev.id];
+void IrqBus::dispatch(const IrqEvent &ev)
+{
+    const IrqRegistration &r = regs_[(size_t)ev.id];
+    const uint32_t bit = 1u << (uint32_t)ev.id;
 
-        if (r->coalesce) {
-            pending_clear(1u << ev.id);
-        }
+    if (r.coalesce) {
+        pendingClear(bit);
+    }
 
-        irq_result_t res = r->handler(r->ctx, &ev);
+    IrqResult res = r.handler(r.ctx, ev);
+    dispatch_count_ = dispatch_count_ + 1;
 
-        if (r->level_latched && res == IRQ_HANDLED) {
-            gpio_intr_enable(r->pin);
-        }
-        // IRQ_DEFERRED: the worker calls irq_rearm() after clearing the source.
+    if (r.level_latched && res == IrqResult::Handled) {
+        gpio_intr_enable(r.pin);
+    }
+    // Deferred: the worker calls rearm() after clearing the source.
 
-        if (r->coalesce && pending_test(1u << ev.id)) {
-            irq_evt_t again = {
-                .id = ev.id,
-                .level = (uint8_t)gpio_get_level(r->pin),
-            };
-            xQueueSend(s_irq_q, &again, 0);
+    if (r.coalesce && pendingTest(bit)) {
+        IrqEvent again{ev.id, (uint8_t)gpio_get_level(r.pin)};
+        if (xQueueSend(queue_, &again, 0) != pdTRUE) {
+            retrySet(bit);
+            queue_drop_count_ = queue_drop_count_ + 1;
         }
     }
 }
@@ -320,29 +377,32 @@ static void irq_task(void *arg)
 
 Re-arm:
 
-```c
-void irq_rearm(irq_id_t id)
+```cpp
+void IrqBus::rearm(IrqId id)
 {
-    const irq_reg_t *r = &s_regs[id];
+    const IrqRegistration &r = regs_[(size_t)id];
 
-    if (r->coalesce) {
-        pending_clear(1u << id);
+    if (r.coalesce) {
+        pendingClear(1u << (uint32_t)id);
     }
-    if (r->level_latched) {
-        gpio_intr_enable(r->pin);
+    if (r.level_latched) {
+        gpio_intr_enable(r.pin);
     }
 }
 ```
 
-`pending_clear()`, `pending_test()`, and `pending_set_isr()` are the task/ISR wrappers around the shared bitmask and `s_mux`; keep the critical sections to a few instructions.
+For the current edge-triggered sensors, `rearm()` only clears the coalescing bit; it does not synthesize an event. `SensorHub` calls it after a read, and the 30 ms fallback covers a dropped edge.
+
+The task-side helpers (`pendingClear()`, `pendingTest()`, `retrySet()`, `retryTake()`, `retryRestore()`) use `portENTER_CRITICAL(&mux_)`; keep the critical sections to a few instructions. The ISR-side helpers do not (see §6).
 
 Handler contract:
 
 - Runs in `irq_task` or a worker task, never in the ISR.
 - Must not block, sleep, or wait on a mutex.
 - Must not perform network or flash I/O.
-- A short I2C transaction is acceptable only if the handler is allowed to own the bus. In this design, sensors are deferred to `sensor_task`; `irq_task` never touches I2C.
-- If it returns `IRQ_DEFERRED`, the worker is responsible for clearing the hardware source and calling `irq_rearm()`.
+- Sensors are deferred to `sensor_task`: the handler sets a per-sensor bit in `SensorHub` and calls `xTaskNotifyGive()`; it returns `IrqResult::Deferred`, and the task reads/clears the sensor and calls `rearm()`. `irq_task` never touches I2C.
+- The BNO055 handler also invokes the optional app hook (`Bno055::setIrqCallback()`), which posts `AppEventType::SensorIrq` to `app_q`; that hook must also be non-blocking.
+- If a handler returns `IrqResult::Deferred`, the worker is responsible for clearing the hardware source and calling `rearm()`.
 
 ---
 
@@ -350,41 +410,45 @@ Handler contract:
 
 | Source | Electrical | Trigger | Coalesce | Mask / re-arm | Handler |
 | --- | --- | --- | --- | --- | --- |
-| Buttons 0–2 | External pull-down, active-high | `GPIO_INTR_ANYEDGE` | No | No | Debounce FSM in `irq_task` |
-| MAX30102 INT | Open-drain, active-low | Low level | Yes | Yes | Notify `sensor_task`; it reads status/FIFO, clears, re-arms |
-| BNO055 INT | Push-pull, active-high | High level | Yes | Yes | Notify `sensor_task`; it reads INT status/data, clears, re-arms |
+| Buttons 0–2 | External pull-down, active-high | `GPIO_INTR_ANYEDGE` | No | No | Raw edge sample in `irq_task`; debounce FSM in `app_task` |
+| MAX30102 INT | Open-drain, active-low | `GPIO_INTR_NEGEDGE` | Yes | No (edge) | Set pending bit, notify `sensor_task`; it drains the FIFO, clears status, re-arms |
+| BNO055 INT | Push-pull, active-high | `GPIO_INTR_POSEDGE` | Yes | No (edge) | Set pending bit, notify `sensor_task`; it reads INT status/data, clears, pulses `RST_INT`, re-arms |
+
+Both sensor registrations use `level_latched = false`. Setting `level_latched = true` with `GPIO_INTR_LOW_LEVEL`/`GPIO_INTR_HIGH_LEVEL` enables the mask/re-arm path described in §6, but the current hardware does not use it.
 
 ### 8.1 Buttons
 
 - External pull-down; pressed = high.
 - **Edge IRQ is active:** `GPIO_INTR_ANYEDGE` on GPIO5/6/7, registered with `IrqBus`.
-- `ButtonManager::onEdge()` captures the level in `irq_task`; `app_task` calls `tick()` every ~10 ms only to advance the 25 ms debounce and 900 ms long-press timers. It does not read the pins in IRQ mode.
-- Emit app-level events: `APP_BTN_DOWN`, `APP_BTN_UP`, `APP_BTN_LONG`.
-- RPE follows Product Design §4.6 and Data Protocol v3: a button press logs an `activity.rpe` value on the 1–10 scale. The event layer emits `APP_BTN_*`; the RPE value-selection state machine belongs to the app layer.
+- `ButtonManager::onEdge()` runs in `irq_task` and records the raw level and its timestamp. `app_task` calls `tick()` every ~10 ms; that advances the 25 ms debounce and 900 ms long-press FSM and emits down/up/long. Because the debounce interval can elapse at the instant of an edge, `onEdge()` can also complete a transition and emit; either way the FSM is task context, never the ISR.
+- `tick()` only reads the pins when `ButtonManager` was initialized without an `IrqBus` (the legacy polling mode).
+- Emit app-level events: `AppEventType::ButtonDown`, `ButtonUp`, `ButtonLong`.
+- RPE follows Product Design §4.6 and Data Protocol v3: a button press logs an `activity.rpe` value on the 1–10 scale. The event layer emits the button events; the RPE value-selection state machine belongs to the app layer.
 
 ### 8.2 MAX30102
 
 > **Bring-up:** the INT is registered (`GPIO_INTR_NEGEDGE`, `A_FULL_EN | PPG_RDY_EN`, `FIFO_A_FULL=8`) and verified at ~25 Hz. `A_FULL` did not assert on this part even with 13 samples queued; `PPG_RDY` does, so it is the wake source. Add a 10 kΩ pull-up to 3V3 if the module does not have one.
 
-- INT is open-drain, active-low. Add a 10 kΩ pull-up to 3V3.
-- Use low-level trigger with coalescing and mask/re-arm.
-- `irq_task` handler: notify `sensor_task` and return `IRQ_DEFERRED`.
-- `sensor_task`: read the interrupt status register, drain the FIFO, clear the interrupt, then call `irq_rearm(IRQ_HR)`.
-- Configure the FIFO almost-full interrupt rather than a per-sample interrupt where possible.
-- If you use an edge trigger instead: drain the FIFO completely before returning; a latched low line can otherwise hide later edges.
+- INT is open-drain, active-low. Add a 10 kΩ pull-up to 3V3; the driver enables the internal pull-up as a fallback.
+- Registered as `GPIO_INTR_NEGEDGE` with `coalesce = true`, `level_latched = false`.
+- `INTR_ENABLE_1 = A_FULL_EN | PPG_RDY_EN (0xC0)` and `FIFO_A_FULL = 8`. `PPG_RDY` is the reliable wake source on this part; `A_FULL` did not assert even with 13 samples queued.
+- `irq_task` handler: set the sensor pending bit, notify `sensor_task`, and return `IrqResult::Deferred`.
+- `sensor_task`: read the interrupt status register, drain the FIFO, clear the interrupt, then call `rearm(IrqId::Hr)`.
+- Both interrupt sources are enabled. A level-triggered config (`GPIO_INTR_LOW_LEVEL`, `level_latched = true`) is supported by the bus but is not used here; if you switch to it, drain the FIFO before re-arming.
+- With the edge trigger, drain the FIFO completely before returning; a latched low line can otherwise hide later edges.
 
 ### 8.3 BNO055 (config-driven)
 
 > **Bring-up:** the INT is registered (`GPIO_INTR_POSEDGE`, `RST_INT` pulse after `INT_STA`). This module reports SW 3.8, so the driver enables **any-motion** (`INT_EN=INT_MSK=0x40`, `ACC_AM_THRES=0x14`, `ACC_INT_SETTINGS=0x1D`) instead of `ACC_BSX_DRDY`. Verified on-target while moving. IMU data is still read on a 25 Hz fallback; a 3.14+ module switches to data-ready automatically.
 
-The IRQ core is sensor-agnostic. The BNO055 driver supplies an `irq_reg_t` and a config struct; nothing in the dispatcher knows it is a BNO055.
+The IRQ core is sensor-agnostic. The BNO055 driver supplies an `IrqRegistration` and a config struct; nothing in the dispatcher knows it is a BNO055.
 
 Default configuration:
 
 - INT is push-pull, active-high and latched.
 - Edge trigger: `trigger = GPIO_INTR_POSEDGE`, `level_latched = false`, `coalesce = true`. The latched pin is released with `RST_INT` after `INT_STA` is read, so the next event produces a fresh rising edge.
-- `irq_task` handler: notify `sensor_task` and return `IRQ_DEFERRED`.
-- `sensor_task`: read the interrupt status register, read the sample, clear the interrupt (including `RST_INT`), then call `irq_rearm(IRQ_IMU)`.
+- `irq_task` handler: set the sensor pending bit, notify `sensor_task`, and return `IrqResult::Deferred`.
+- `sensor_task`: read the interrupt status register, read the sample, clear the interrupt (including `RST_INT`), then call `rearm(IrqId::Imu)`.
 - Source selection is automatic: `ACC_BSX_DRDY` on SW 3.14+, `ACC_AM` (any-motion) on older firmware.
 
 Configurable alternatives:
@@ -442,12 +506,12 @@ The driver config owns the output rate, interrupt mask, and latched/pulsed choic
 
 ## 9. Sensor processing path
 
-- `sensor_task` is the sole I2C owner. It reads BNO055 and MAX30102, clears their interrupts, re-arms the pins, and writes the OLED.
-- Samples are pushed into a single-producer/single-consumer ring buffer. The producer is the sensor read; the consumer is the window aggregator.
-- Window length: 5 s default. Align `ts` to multiples of `dur` using the synced clock.
+- `sensor_task` is the sensor I2C owner. It reads BNO055 and MAX30102, clears their interrupts, re-arms the pins, and updates the LVGL label. `lvgl_task` flushes the panel over the shared bus.
+- Each read produces samples; PPG samples feed `HeartRate` (10 s ring buffer with an 8 s minimum, processed once per second).
+- **Not implemented yet:** the 5 s window aggregator, compact frame struct, upload queue, and persistence. `kFrameWindowMs = 5000` is reserved in `main/config/band_config.hpp`.
+- Planned window design: align `ts` to multiples of `dur` using the synced clock.
 - Frame fields follow `Server Client Data Protocol` §2 and the v3 delta (`battery`, `activity.rpe`).
-- Buffer frames in a compact struct, not JSON. A 20–24 byte struct × 720 frames is ~15–17 KB; JSON would be ~180 KB.
-- Serialize to JSON only when uploading.
+- Planned buffering: compact struct, not JSON. A 20–24 byte struct × 720 frames is ~15–17 KB; JSON would be ~180 KB. Serialize to JSON only when uploading.
 - Reboot persistence is an open decision. A RAM-only ring buffer loses unacked frames on reboot; use LittleFS/NVS if the product requirement is in scope.
 
 ---
@@ -456,17 +520,20 @@ The driver config owns the output rate, interrupt mask, and latched/pulsed choic
 
 The prototype runs from a power bank with no fuel gauge, so battery reporting is behind a small interface rather than hardcoded.
 
-```c
+```cpp
 // Returns 0..100, or -1 when the state of charge is unknown.
-typedef struct {
-    int (*read_percent)(void);
-} battery_iface_t;
+class Battery {
+public:
+    virtual ~Battery() = default;
+    virtual int readPercent() = 0;
+    virtual bool isLow() const { return false; }
+};
 ```
 
-- **Default implementation:** `battery_unknown()` returns `-1`. The frame omits `battery`, which the protocol explicitly allows. The dashboard shows no battery value rather than a fake 0%.
+- **Default implementation:** `UnknownBattery::readPercent()` returns `-1`, and `isLow()` is always false. The frame omits `battery`, which the protocol explicitly allows. The dashboard shows no battery value rather than a fake 0%.
 - **Optional implementations:** an ADC divider on the 5 V rail (coarse presence/voltage only) or an INA219 on I2C (voltage + current). Neither is required for v1.
-- The read runs in `sensor_task` (or a small power task), not in an ISR. Cache the last value and attach it to the next frame.
-- When a value is known, `battery_low` means `<= 20` and is a badge/flag only; it is not part of the attention score (per `Server Backend Design` §2).
+- The read currently happens once in `BandApp::init()`; move it to `sensor_task` (or a small power task) when a real gauge is added. Cache the last value and attach it to the next frame. Never read it in an ISR.
+- The `<= 20` low-battery policy is planned, not implemented; `isLow()` is a stub. When implemented it is a badge/flag only, not part of the attention score (per `Server Backend Design` §2).
 - The cue engine may show a low-battery cue only when the value is known.
 - A power bank's voltage is flat until cutoff, so an ADC divider is a poor state-of-charge estimate. Treat it as "present/unknown" unless an INA219 is added.
 
@@ -474,29 +541,29 @@ typedef struct {
 
 ## 11. Cue engine
 
-- Non-blocking pattern player, driven by `esp_timer` or a tick in `irq_task`.
-- Patterns are arrays of steps: LED mask, buzzer on/off, duration.
+- Non-blocking pattern player, advanced by `CueEngine::tick()` from `app_task`.
+- Patterns are arrays of `Step { duration_ms, led_mask, buzzer }`; `apply()` sets the LEDs/buzzer and schedules the next step.
 - Cue kinds: `over_zone`, `assignment`, `ease_off`, plus local low-battery.
 - Priority: over-zone / ease-off > assignment > low battery.
-- A higher-priority cue preempts; a lower-priority cue is queued or dropped according to policy.
-- No `vTaskDelay` inside a handler. The pattern engine advances on timer ticks.
-- LEDs are active-low (LED1 on GPIO2, LED2 on GPIO3). The buzzer may be active or passive; use LEDC for a passive buzzer.
-- The OLED is an **SSD1306** at `0x3C` or `0x3D` on the shared I2C bus. Text updates are sent to `sensor_task` through `i2c_q`; never write I2C from `irq_task`.
+- A higher-priority cue preempts; a lower-priority cue is queued or dropped according to policy. `CueEngine::play()` currently replaces the active pattern, so this priority policy is not enforced yet.
+- No `vTaskDelay` inside a handler. The pattern engine advances on app-task ticks.
+- LEDs are **active-high** (LED1 GPIO2, LED2 GPIO3). The working buzzer is a passive piezo on GPIO4, driven by LEDC at 2.7 kHz.
+- The OLED is an **SSD1306** at `0x3C` or `0x3D` on the shared I2C bus. `sensor_task` calls `DisplayUi::setText()`; `lvgl_task` performs the panel I2C flush under the bus mutex. Never write I2C from `irq_task`.
 
 ---
 
 ## 12. Concurrency and memory rules
 
-- No shared mutable data between an ISR and a task. The event queue is the only ISR output.
-- No FreeRTOS mutex in an ISR. Use a short `portENTER_CRITICAL_ISR` section. The C3 has no atomic extension; `std::atomic` is not guaranteed lock-free and is avoided in ISR paths.
-- The registration table is immutable after init. If runtime registration is ever added, disable interrupts around the table update.
+- No shared mutable payload data between an ISR and a task. The event queue is the only ISR output channel; the bitmasks and counters in §5 are bookkeeping, not payload.
+- No FreeRTOS locking in an ISR. The ISR uses plain read-modify-writes on ISR-visible words; task-side access is wrapped in `portENTER_CRITICAL`. `portENTER_CRITICAL_ISR` is avoided because it aliases the task API on the single-core C3. `std::atomic` is not guaranteed lock-free and is avoided in ISR paths.
+- The registration table is append-only during boot. `add()` is not protected for concurrent registration after tasks start; add new sources before `startTask()`.
 - `ctx` is task-owned. Document which task owns each context.
 - Queue items are plain old data. Never queue a pointer to stack memory.
 - No `malloc`/`free` in an ISR. Allocate contexts at init and never free them.
 - Keep all ISR-visible data in internal RAM. The C3 has no PSRAM, but avoid external-memory assumptions in shared code.
 - Keep handlers short. If a handler needs more than a few hundred microseconds, move the work to a worker.
 - C++ objects follow the same ownership rules. No virtual calls, exceptions, or RTTI in an ISR or per-sample path.
-- Watchdog: subscribe `irq_task` and `sensor_task` to the task watchdog; feed only from the main loop, not from a stuck handler.
+- Watchdog: `irq_task` and `sensor_task` are **not** subscribed today. If added, feed only from the owning loop, never from a handler that may block.
 
 ---
 
@@ -504,12 +571,13 @@ typedef struct {
 
 | Situation | Behaviour |
 | --- | --- |
-| `irq_q` full | Drop the event, increment a counter, and set `s_retry_mask`. Level-latched sensors stay masked and are re-armed by the retry timer. For buttons, set an overflow flag and resync button state in the app. |
-| Sensor ISR storm | Coalescing plus mask/re-arm limits the queue to one pending item. If the line is still asserted after re-arm, the handler retries. |
-| I2C read failure | Log in `sensor_task`, do not block, re-arm the sensor, and retry on the next interrupt. |
+| `irq_q` full | Drop the event, increment `queue_drop_count_`, clear the coalescing bit, and set `retry_mask_`. `tickIdle()` re-arms a source only when a queue slot is free. Level-latched sources recover because the still-asserted line re-fires; edge sensors recover through the 30 ms fallback. **Buttons have no overflow flag/resync yet**, so a dropped edge is lost (known gap). |
+| Sensor ISR storm | Coalescing limits the queue to one pending item per source. Edge triggers avoid re-firing on a held line; the optional level mode masks the pin until the source is cleared. |
+| Sensor INT unusable / not wired | The firmware still reads that sensor on the 30 ms fallback; telemetry continues. This is how the IMU data path works with any-motion on SW 3.8. |
+| I2C read failure | Log in `sensor_task`, do not block, re-arm the sensor, and retry on the next interrupt or fallback. |
 | I2C bus stuck | Reset the bus / re-init the driver after a timeout. Do not spin in an ISR. |
-| SSD1306 not responding | Continue without the display; log once, do not block the sensor path. |
-| Button bounce | Debounce in `irq_task`; never in the ISR. |
+| SSD1306 not responding | Continue without the display; `SensorHub` logs a warning and keeps the sensor path running. |
+| Button bounce | Sampled on edges in `irq_task`; debounced by the FSM in `app_task`; never in the ISR. |
 | Battery read failure | Treat as unknown (`-1`), omit `battery`, never report a fake 0%. |
 | Power bank auto-off | Keep a minimum load or use an always-on mode; test the actual bank. |
 | Brownout | Treat as a reboot; rely on `boot_id` and the server's dedupe key. |
@@ -518,20 +586,20 @@ typedef struct {
 
 ## 14. Testing
 
-**Host tests**
+**Host tests (planned; none exist yet)**
 
 - Compile the IRQ bus and handlers with a fake platform.
-- Inject `irq_evt_t` sequences: bounce, press/release, long press, sensor ready while a handler is running.
+- Inject `IrqEvent` sequences: bounce, press/release, long press, sensor ready while a handler is running.
 - Assert app events and state transitions.
 - Test queue-full and pending-bit behaviour.
-- Test `battery_unknown()` and a fake battery returning 0–100.
+- Test `UnknownBattery` and a fake battery returning 0–100.
 
 **On-target tests**
 
-- Toggle each button and verify debounce, short press, long press.
-- Drive each sensor INT and verify mask → read/clear → re-arm with a logic analyzer.
-- Stress: 100 Hz IMU INT plus button presses; confirm no queue overflow and no lost button edges.
-- Verify the I2C bus with the SSD1306 active.
+- Toggle each button and verify debounce, short press, long press (verified: `isr=13 dispatch=13`).
+- Drive each sensor INT and verify read/clear/re-arm with a logic analyzer. Current targets are edge triggers, not mask/re-arm.
+- Stress: 100 Hz IMU INT plus button presses; confirm the drop counter stays at zero. If it does not, fix the button resync gap first.
+- Verify the I2C bus with the SSD1306 active; the LVGL flush shares it with sensor reads.
 - Verify the C3 boots with the final wiring (strapping pins high).
 - Run a 2-hour session on the power bank; confirm no auto-off and acceptable temperature.
 
@@ -550,21 +618,21 @@ typedef struct {
 
 | Topic | Decision |
 | --- | --- |
-| RPE | Defined by `Product Design` §4.6 and `Data Protocol v3`: a button press logs `activity.rpe` on the 1–10 scale. The event layer emits `APP_BTN_*`; the app layer owns the value-selection UI. |
-| BNO055 | Config-driven. `adithya-187326/bno055` v1.0.1 (MIT) for init/read; INT configured directly on page 1 (`INT_EN`/`INT_MSK`, data-ready bit) while in `CONFIG_MODE`, then NDOF. |
-| MAX30102 | In-tree register driver (based on Espressif's `esp-health` example): SpO2 mode, 400 sps, 4-sample average (~100 Hz), A_FULL interrupt at 15. |
-| Sensor I2C | Deferred: `IRQ_DEFERRED` → `sensor_task` reads/clears/re-arms. `irq_task` never touches I2C. |
-| HR algorithm | `espressif/esp_health` v0.1.0, fed with the red PPG stream; a 10 s sliding window is processed once per second. |
-| Battery | Basic `battery_iface_t`; default returns unknown and the frame omits `battery`. ADC/INA219 is optional later. |
+| RPE | Defined by `Product Design` §4.6 and `Data Protocol v3`: a button press logs `activity.rpe` on the 1–10 scale. The event layer emits `AppEventType::ButtonDown`/`ButtonUp`/`ButtonLong`; the app layer owns the value-selection UI. |
+| BNO055 | Config-driven. `adithya-187326/bno055` v1.0.1 (MIT) for init/read; INT configured directly on page 1 (`INT_EN`/`INT_MSK`, data-ready or any-motion bit) while in `CONFIG_MODE`, then NDOF. |
+| MAX30102 | In-tree register driver (based on Espressif's `esp-health` example): SpO2 mode, 100 sps, 4-sample average (~25 Hz), `FIFO_A_FULL=8`, `A_FULL_EN|PPG_RDY_EN`; `PPG_RDY` is the wake source. |
+| Sensor I2C | Deferred: `IrqResult::Deferred` → `sensor_task` reads/clears/re-arms. `irq_task` never touches I2C. `lvgl_task` flushes the SSD1306; the `I2cBus` mutex serializes it with sensor traffic. |
+| HR algorithm | `espressif/esp_health` v0.1.0, fed with the red PPG stream; a 10 s sliding window (8 s minimum) is processed once per second. |
+| Battery | Basic `Battery` interface; `UnknownBattery` returns `-1` and the frame omits `battery`. ADC/INA219 is optional later. |
 | GPIO8 LED | Kept. The onboard LED may flicker with I2C traffic; accepted. |
 | LED polarity | **Active-high** on the working hardware (GPIO → resistor → LED → GND). |
 | Buzzer | **Passive piezo** on GPIO4, driven by LEDC at 2.7 kHz. |
 | Console / logging | USB Serial/JTAG primary (`CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`, UART console disabled). Logging via `ESP_LOG*`; no logging in ISRs. |
 | OLED / UI | SSD1306 128×64 on I2C (`0x3C`) via the ESP-IDF `esp_lcd` panel driver; **LVGL 9.2** renders the mode screens. Panel is mirrored 180°, and the label uses the native 1-bit **UNSCII 8** font (Montserrat disabled) for crisp text. |
 | Bring-up I/O | Buttons, MAX30102 `PPG_RDY`, and BNO055 any-motion use edge IRQs (all verified). IMU data is polled at 25 Hz because this module reports SW 3.8 (no data-ready INT). |
-| Font | Public-domain `font8x8_basic` (Daniel Hepper) in `drivers/font8x8_basic.hpp`. |
-| IRQ safety | C3 has no atomic extension; ISR bitmasks use short `portENTER_CRITICAL_ISR` sections, not `std::atomic`. `CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y` so `gpio_intr_disable()`/`gpio_get_level()` are ISR-safe. |
-| Language | C++17/20 subset with `-fno-exceptions -fno-rtti`; zero/low-cost abstraction only. |
+| Font | Public-domain `font8x8_basic` (Daniel Hepper) in `drivers/font8x8_basic.hpp`, used by the raw `Ssd1306::drawText()` helper. The active LVGL path uses the native 1-bit UNSCII 8 font. |
+| IRQ safety | C3 has no atomic extension. The ISR uses plain read-modify-writes on ISR-visible words (no `portENTER_CRITICAL_ISR`); task-side accesses use `portENTER_CRITICAL`. `CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y` so `gpio_intr_disable()`/`gpio_get_level()` are ISR-safe. |
+| Language | IDF v6.1/GCC 15.2 compiles `-std=gnu++26`; the code uses C++17-and-earlier facilities only. Exceptions and RTTI are disabled in `sdkconfig`. |
 | Board | ESP32-C3 Super Mini. |
 
 ### 15.2 Still open
@@ -577,6 +645,9 @@ typedef struct {
 6. **Cue patterns.** Exact LED/buzzer sequences and priorities.
 7. **Display variant.** 128×64 vs 128×32 and the actual module address.
 8. **Power bank model.** Confirm auto-off behavior and whether an always-on mode is available.
+9. **Button drop resync.** Add an overflow flag and app-side resync when `irq_q` is full, or document that a dropped edge is acceptable.
+10. **Task-watchdog subscription.** Subscribe `irq_task` and `sensor_task` and feed from their loops.
+11. **Host tests.** Fake platform for the IRQ bus, button FSM, and queue-full paths.
 
 ---
 
@@ -588,20 +659,21 @@ typedef struct {
 | `main/config/band_config.hpp` | Pin map and constants. |
 | `main/irq/irq.hpp/.cpp` | Registration table, ISR trampoline, coalescing, mask/re-arm, dispatcher. |
 | `main/irq/app_event.hpp/.cpp` | Button/application event queue. |
-| `main/drivers/button.cpp` | Active-high buttons, debounce, short/long press. |
-| `main/drivers/led.cpp` | Active-low LED1/LED2. |
+| `main/drivers/button.cpp` | Active-high buttons; edge IRQ handler; debounce/long-press tick. |
+| `main/drivers/led.cpp` | Active-high LED1/LED2. |
 | `main/drivers/buzzer.cpp` | Active or LEDC passive buzzer. |
 | `main/drivers/cue.cpp` | Non-blocking LED/buzzer cue patterns. |
-| `main/drivers/i2c_bus.cpp` | IDF v6 I2C master wrapper; single-owner bus. |
+| `main/drivers/i2c_bus.cpp` | IDF v6 I2C master wrapper + mutex; shared by the sensor task and the display flush. |
 | `main/drivers/bno055.cpp` | BNO055 reset, NDOF config, INT config, sample read. |
 | `main/drivers/max30102.cpp` | MAX30102 reset/FIFO/SpO2 config, FIFO drain. |
-| `main/drivers/ssd1306.cpp` | `esp_lcd` SSD1306 panel + raw text helpers. |
-| `main/drivers/display_ui.cpp` | LVGL 9.2 display, I1 flush, label screens. |
+| `main/drivers/ssd1306.cpp` | `esp_lcd` SSD1306 panel + raw 8×8 text helpers. |
+| `main/drivers/display_ui.cpp` | LVGL 9.2 display, I1 flush, label screens; owns `lvgl_task` and the SSD1306 panel write. |
+| `main/drivers/font8x8_basic.hpp` | Public-domain 8×8 font used by the raw text helper. |
 | `main/drivers/heart_rate.cpp` | `esp_health` HR algorithm wrapper. |
 | `main/drivers/battery.hpp` | Battery abstraction; unknown default. |
 | `main/app/band_ui.hpp` | Shared mode/pattern state between app and sensor tasks. |
-| `main/app/sensor_hub.cpp` | Sensor task: polled reads, HR processing, LVGL updates. |
-| `main/app/band_app.cpp` | App task: polled buttons, mode switching, RPE hook, cue tick. |
+| `main/app/sensor_hub.cpp` | Sensor task: IRQ-driven reads with a 30 ms fallback, HR processing, LVGL label updates. |
+| `main/app/band_app.cpp` | App task: button debounce tick, mode switching, RPE hook, cue tick. |
 
 Dependencies (`main/idf_component.yml`):
 
@@ -616,18 +688,21 @@ Build-relevant `sdkconfig` settings:
 
 - `CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y` — ISR-safe `gpio_intr_disable()` / `gpio_get_level()`.
 - `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` with the UART console disabled — Super Mini native USB logging.
+- `CONFIG_ESP_SYSTEM_USE_FRAME_POINTER=y` — diagnostics.
+- `CONFIG_COMPILER_CXX_EXCEPTIONS` / `CONFIG_COMPILER_CXX_RTTI` unset — no exceptions/RTTI.
+- `CONFIG_LV_MEM_SIZE_KILOBYTES=32` — LVGL heap.
 
 Build and flash:
 
 ```bash
-idf-activate
+source ~/.espressif/tools/activate_idf_v6.1.sh
 idf.py build
 idf.py -p /dev/cu.usbmodem* flash monitor
 ```
 
 The first build resolves the component-manager dependencies into
 `managed_components/` (gitignored); `main/idf_component.yml` and
-`dependencies.lock` are the committed inputs.
+`dependencies.lock` are the versioned inputs (commit both when dependencies change).
 
 ---
 
