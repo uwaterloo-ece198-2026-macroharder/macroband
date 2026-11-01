@@ -1,0 +1,88 @@
+#pragma once
+
+#include <cstdint>
+
+#include "driver/gpio.h"
+
+namespace band {
+
+// Pin map: ESP32-C3 Super Mini. See docs/BAND_PIN_DEFINITIONS.md.
+inline constexpr gpio_num_t kPinBnoInt = GPIO_NUM_0;
+inline constexpr gpio_num_t kPinMaxInt = GPIO_NUM_1;
+inline constexpr gpio_num_t kPinLed1 = GPIO_NUM_2;
+inline constexpr gpio_num_t kPinLed2 = GPIO_NUM_3;
+inline constexpr gpio_num_t kPinBuzzer = GPIO_NUM_4;
+inline constexpr gpio_num_t kPinButton1 = GPIO_NUM_5;
+inline constexpr gpio_num_t kPinButton2 = GPIO_NUM_6;
+inline constexpr gpio_num_t kPinButton0 = GPIO_NUM_7;
+inline constexpr gpio_num_t kPinSda = GPIO_NUM_8;
+inline constexpr gpio_num_t kPinScl = GPIO_NUM_9;
+inline constexpr gpio_num_t kPinBnoReset = GPIO_NUM_10;
+
+// BNO055 INT source. Auto keeps the data-ready source on SW 3.14+ and falls
+// back to any-motion on older modules (this one reports 3.8). Set this to
+// HighG when you want shock/impact detection, or NoMotion for inactivity.
+enum class BnoIrqSource : uint8_t {
+    Auto = 0,      // data-ready on SW >= 3.14, otherwise any-motion
+    DataReady,     // ACC_BSX_DRDY: per-sample data available
+    AnyMotion,     // ACC_AM: slope above threshold
+    NoMotion,      // ACC_NM: below threshold for a duration
+    HighG,         // ACC_HIGH_G: shock / impact spike
+};
+
+inline constexpr BnoIrqSource kBnoIrqSource = BnoIrqSource::Auto;
+
+// Raw page-1 values for the selected source. Tune these when changing
+// kBnoIrqSource; the driver writes them as-is.
+// ACC_INT_SETTINGS: bits 4:2 = any/no-motion axes, bits 7:5 = high-G axes,
+// bits 1:0 = any-motion duration.
+inline constexpr uint8_t kBnoAnyMotionThres = 0x14;     // ACC_AM_THRES
+inline constexpr uint8_t kBnoAnyMotionSettings = 0x1D;  // all axes, 2 samples
+inline constexpr uint8_t kBnoNoMotionThres = 0x0A;      // ACC_NM_THRES
+inline constexpr uint8_t kBnoNoMotionSet = 0x07;        // no-motion, ~4 s
+inline constexpr uint8_t kBnoNoMotionSettings = 0x1C;   // all axes
+inline constexpr uint8_t kBnoHighGThres = 0x80;         // ~2 g at 4 g range
+inline constexpr uint8_t kBnoHighGDuration = 0x03;      // ~8 ms
+inline constexpr uint8_t kBnoHighGSettings = 0xE0;      // all axes
+
+inline constexpr uint32_t kI2cFreqHz = 400'000;
+inline constexpr uint8_t kBno055Addr = 0x28;
+inline constexpr uint8_t kBno055AltAddr = 0x29;
+inline constexpr uint8_t kMax30102Addr = 0x57;
+inline constexpr uint8_t kSsd1306Addr = 0x3C;
+
+inline constexpr uint16_t kDisplayWidth = 128;
+inline constexpr uint16_t kDisplayHeight = 64;
+
+inline constexpr uint32_t kFrameWindowMs = 5000;
+// Bicep contact runs lower than the finger demo (which used 12000).
+inline constexpr uint32_t kPpgFingerThreshold = 3000;
+inline constexpr uint32_t kPpgSampleRateHz = 25;        // 100 sps / 4-sample average
+inline constexpr uint32_t kButtonDebounceMs = 25;
+inline constexpr uint32_t kButtonLongPressMs = 900;
+
+// IRQ bus. The dispatcher must not outrank sensor_task (6) or it can starve
+// the sensor read path; it only debounces edges and forwards notifications.
+inline constexpr uint32_t kIrqTaskPriority = 5;
+inline constexpr uint32_t kIrqTaskStackBytes = 4096;
+// Dispatcher wake-up for retry-mask housekeeping and periodic stats. Events
+// wake it immediately; this is only the idle timeout.
+inline constexpr uint32_t kIrqIdleTickMs = 100;
+inline constexpr uint32_t kIrqStatsLogMs = 10000;
+
+// Sensor task cadence. In IRQ mode the loop is driven by sensor interrupts;
+// the timeout keeps display/HR housekeeping running. The fallback re-reads a
+// sensor if its INT line stays quiet.
+//
+// On the current hardware neither sensor INT is usable: the BNO055 reports
+// SW 3.8 (data-ready INT needs 3.14+) and the MAX30102 INT pad is not wired
+// to GPIO1. The fallback is therefore the primary sensor path at 25 Hz. If the
+// INT lines are wired later they preempt the fallback and reads happen on the
+// interrupt instead.
+inline constexpr uint32_t kSensorLoopTickMs = 40;
+// Slightly below the loop period so a 4-tick wake always satisfies it.
+inline constexpr uint32_t kSensorIrqFallbackMs = 30;
+inline constexpr bool kBuzzerPassive = true;  // working hardware uses a passive piezo + LEDC tone
+inline constexpr uint32_t kBuzzerFreqHz = 2700;
+
+}  // namespace band

@@ -1,0 +1,381 @@
+# Repository Status — MacroBand
+
+**As of:** 2026-10-31
+**Branch:** `main`
+**HEAD:** `7d70e4a docs: update design docs` (plus uncommitted work)
+**Target:** ESP32-C3 Super Mini (ESP32-C3FN4, 4 MB flash, native USB)
+**Framework:** ESP-IDF v6.1
+
+---
+
+## 1. Summary
+
+The repository contains a **working bring-up firmware** for the band subsystem. It boots on the connected ESP32-C3 Super Mini, initializes the SSD1306, BNO055, and MAX30102, runs an LVGL UI, reads three edge-triggered buttons, reads sensor data, and streams mode-specific telemetry over USB Serial/JTAG.
+
+The deferred-interrupt/event bus is **active**. Buttons use `GPIO_INTR_ANYEDGE` and were verified on-target (`isr=13 dispatch=13`, no watchdog). The MAX30102 uses a falling-edge `PPG_RDY` interrupt and was verified at ~25 Hz over a 20 s soak (`isr=224 dispatch=224`, no drops). The BNO055 on this board reports SW 3.8, which lacks the data-ready interrupt (needs 3.14+). The driver enables the **any-motion** interrupt instead (verified on-target); IMU data is still polled at 25 Hz because any-motion is not a per-sample source.
+
+The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, HR-zone logic, rep/quality metrics, and persistence are still to be built.
+
+---
+
+## 2. Status at a glance
+
+| Area | State | Notes |
+| --- | --- | --- |
+| ESP-IDF project / CMake | ✅ | Builds for `esp32c3` with IDF v6.1 |
+| Firmware boot | ✅ | Boots on the connected board |
+| USB Serial/JTAG console | ✅ | Telemetry visible |
+| SSD1306 + LVGL UI | ✅ boot / ⚠️ visual | Display init and LVGL task run |
+| Buttons | ✅ IRQ verified | 3 active-high buttons, `ANYEDGE`, 25 ms debounce, 900 ms long press |
+| LEDs / buzzer / cues | ✅ | Active-high LEDs; passive 2.7 kHz buzzer |
+| BNO055 | ✅ init / ✅ motion IRQ | Auto-detect 0x28/0x29, NDOF; SW 3.8 uses any-motion IRQ, IMU data polled at 25 Hz |
+| MAX30102 | ✅ init / ✅ data | SpO2 FIFO, raw red/IR visible; `PPG_RDY` IRQ verified at ~25 Hz |
+| Heart-rate algorithm | ⚠️ | Needs ~8–10 s of continuous skin contact |
+| Battery abstraction | ✅ | Unknown default for the power bank |
+| IRQ/event bus | ✅ active | Buttons verified; sensor INTs registered, 25 Hz fallback |
+| 5 s frame builder | ❌ | Not implemented |
+| WebSocket/BLE transport | ❌ | Not implemented |
+| Buffer / ack / resume | ❌ | Not implemented |
+| Server commands | ❌ | Not implemented |
+| HR zone / over-zone cue | ❌ | Not implemented |
+| Reps / quality / intensity | ❌ | Not implemented |
+| Frame persistence | ❌ | Design note only |
+| Host/unit tests | ❌ | Build + boot verification only |
+| Hardware bring-up | ⚠️ partial | Sensors init; buttons/OLED/HR still to confirm |
+
+---
+
+## 3. Repository layout
+
+```text
+MacroBand/
+├── CMakeLists.txt                 # ESP-IDF project boilerplate
+├── sdkconfig                      # C3, USB Serial/JTAG, GPIO IRAM, LVGL
+├── dependencies.lock              # component-manager lock (untracked)
+├── docs/
+│   ├── BAND_PIN_DEFINITIONS.md    # pin map + Super Mini board notes
+│   ├── BAND_ISR_ARCHITECTURE.md   # interrupt/event design + implementation map
+│   └── REPO_STATUS.md             # this file
+├── main/
+│   ├── CMakeLists.txt
+│   ├── app_main.cpp               # boot order and task creation
+│   ├── idf_component.yml          # BNO055, esp_health, LVGL dependencies
+│   ├── config/band_config.hpp     # pins, addresses, timings, thresholds
+│   ├── irq/
+│   │   ├── irq.hpp/.cpp           # deferred IRQ bus (active)
+│   │   └── app_event.hpp/.cpp     # button-to-app event queue
+│   ├── drivers/
+│   │   ├── button.*               # edge-IRQ 3-button debounce/long-press
+│   │   ├── led.*                  # active-high LED1/LED2
+│   │   ├── buzzer.*               # passive LEDC buzzer
+│   │   ├── cue.*                  # non-blocking cue patterns
+│   │   ├── i2c_bus.*              # IDF v6 I2C master + mutex
+│   │   ├── bno055.*               # reset/config/read, INT code retained
+│   │   ├── max30102.*             # reset/FIFO, INT code retained
+│   │   ├── ssd1306.*              # esp_lcd panel + raw text helpers
+│   │   ├── display_ui.*           # LVGL 9.2 display + I1 flush
+│   │   ├── heart_rate.*           # esp_health HR wrapper
+│   │   ├── battery.hpp            # battery interface + unknown default
+│   │   └── font8x8_basic.hpp      # public-domain 8×8 font
+│   └── app/
+│       ├── band_ui.hpp            # shared mode/pattern state
+│       ├── sensor_hub.*           # sensor task, HR, LVGL updates
+│       └── band_app.*             # app task, buttons, modes, cues
+└── managed_components/            # generated (gitignored)
+```
+
+---
+
+## 4. Build status
+
+**Command:**
+
+```bash
+idf-activate
+idf.py build
+```
+
+**Result:** success.
+
+**Image size (`idf.py size`):**
+
+| Region | Used | Notes |
+| --- | ---: | --- |
+| Total image | 517,307 bytes | ~505 KB |
+| Flash code (`.text`) | 384,666 bytes | LVGL adds most of this |
+| Flash data (`.rodata` + appdesc + init) | ~67,804 bytes | |
+| DRAM | 102,953 bytes (32.0%) | 218,343 bytes remain of 321,296 |
+| DRAM `.text` | 47,750 bytes | |
+| DRAM `.data` | 17,283 bytes | |
+| DRAM `.bss` | 37,920 bytes | includes LVGL heap |
+| RTC slow | 60 bytes | |
+
+The app partition is 1 MB; roughly **50% is free** after linking. The configured flash size is 2 MB (the Super Mini module has 4 MB).
+
+**Build configuration of note:**
+
+- `CONFIG_IDF_TARGET="esp32c3"`
+- `CONFIG_ESPTOOLPY_FLASHSIZE="2MB"`
+- `CONFIG_PARTITION_TABLE_SINGLE_APP=y`
+- `CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y`
+- `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` (UART console disabled)
+- `CONFIG_ESP_SYSTEM_USE_FRAME_POINTER=y` (diagnostics)
+- `CONFIG_LV_MEM_SIZE_KILOBYTES=32`
+- C++ exceptions and RTTI disabled
+
+---
+
+## 5. Dependencies
+
+`main/idf_component.yml`:
+
+| Dependency | Version | Source | Use |
+| --- | --- | --- | --- |
+| `adithya-187326/bno055` | 1.0.1 | ESP Component Registry | BNO055 init/read; MIT |
+| `espressif/esp_health` | 0.1.0 | ESP Component Registry | HR algorithm; prebuilt C3 library |
+| `lvgl/lvgl` | 9.2.0 | ESP Component Registry | UI rendering |
+| `esp_lcd` | IDF v6.1 built-in | ESP-IDF | SSD1306 panel driver |
+| `font8x8_basic` | in-tree | Public domain | 8×8 text helper (optional path) |
+
+The MAX30102 driver is in-tree, using the register configuration proven by the working Arduino demo. `managed_components/` is generated and gitignored; `main/idf_component.yml` and `dependencies.lock` are the dependency inputs.
+
+---
+
+## 6. Current behavior
+
+### 6.1 Boot
+
+- USB Serial/JTAG console at 115200.
+- Initializes event bus, LEDs, buzzer, buttons, I2C, SSD1306, LVGL, BNO055, MAX30102.
+- Starts `sensor_task`, `app_task`, and the LVGL task.
+- Bring-up log observed:
+
+```text
+MAIN: MacroBand boot
+IRQ: IRQ bus initialized (queue=32, idle=100 ms/10 ticks)
+IRQ: registered pin 7 as irq 0 (level=0 coalesce=0)
+IRQ: registered pin 5 as irq 1 (level=0 coalesce=0)
+IRQ: registered pin 6 as irq 2 (level=0 coalesce=0)
+BUTTON: 3 buttons initialized on GPIO 7/5/6 levels=0/0/0 (edge irq)
+LVGL_UI: LVGL display ready (128x64, I1)
+BNO055_WRAP: BNO055 SW rev 3.8 (raw 0x0308)
+BNO055_WRAP: BNO055 page1 INT_EN=0x40 INT_MSK=0x40 (any-motion)
+BNO055_WRAP: BNO055 ready at 0x28 (irq) INT=0
+MAX30102: MAX30102 ready at 0x57 (irq) INTR_EN1=0xC0 FIFO_CFG=0x58 INT=1
+IRQ: registered pin 0 as irq 3 (level=0 coalesce=1)
+IRQ: registered pin 1 as irq 4 (level=0 coalesce=1)
+SENSOR_HUB: sensor task started (irq)
+IRQ: dispatcher task started (priority=5 stack=4096)
+MAIN: MacroBand ready
+OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
+```
+
+### 6.2 I/O
+
+| Driver | Behavior |
+| --- | --- |
+| Buttons | GPIO 7/5/6 (Btn0/1/2), active-high, `ANYEDGE` IRQ, 25 ms debounce, 900 ms long press |
+| LEDs | GPIO 2/3, **active-high** |
+| Buzzer | GPIO 4, **passive piezo**, LEDC 2700 Hz |
+| Cue engine | Over-zone, assignment, ease-off, low-battery patterns |
+| BNO055 | GPIO 10 reset, NDOF, auto-detect `0x28`/`0x29`, external crystal left off; rising-edge INT on GPIO0 uses any-motion on SW 3.8; Euler/accel/gyro/temp/calibration are read at 25 Hz |
+| MAX30102 | `0x57`, SpO2 mode, 100 sps / 4-sample average (~25 Hz), LED drive `0x1F`; falling-edge `PPG_RDY` IRQ on GPIO1, verified at ~25 Hz |
+| SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled) |
+| Heart rate | `esp_health` over a 10 s red-PPG window at 25 Hz, processed once per second |
+| Battery | Unknown (`-1`); protocol `battery` can be omitted |
+
+### 6.3 UI modes
+
+The three buttons mirror the working Arduino demo:
+
+- **SW1 / GPIO7** → BNO055 mode.
+- **SW2 / GPIO5** → Oximeter mode.
+- **SW3 / GPIO6** → LED-test mode; repeated taps cycle alternating / strobe / solid / off.
+
+The OLED screens show the active mode, BPM, IR, finger state, IMU angles/calibration, or LED pattern. LVGL renders a single multi-line label on a 128×64 I1 display.
+
+### 6.4 Polling rates
+
+- `irq_task`: blocks on the IRQ queue with a 100 ms idle timeout; button edges wake it on the next tick.
+- `sensor_task`: 40 ms (~25 Hz) fallback for BNO055 and MAX30102; sensor INTs preempt the fallback when usable.
+- `app_task`: 10 ms loop for debounce/long-press, app events, and cues.
+- `lvgl_task`: 10–20 ms `lv_timer_handler` loop.
+- Serial telemetry: once per second.
+
+---
+
+## 7. Bring-up findings and the IRQ restoration
+
+The original IRQ bring-up caused a **task watchdog** once the GPIO ISR fired:
+
+- The RISC-V port entered `vPortYield` → `esp_crosscore_int_send_yield` and hung in its crosscore wait loop.
+- The IRQ path was parked and buttons/sensors were polled.
+
+The bus is now restored with three changes that removed the hang:
+
+1. The GPIO ISR no longer calls `portYIELD_FROM_ISR()`; the next 100 Hz tick schedules the dispatcher.
+2. The GPIO ISR no longer takes a FreeRTOS critical section (on the single-core C3 it aliases the task nesting counter). It only touches ISR-visible words.
+3. The dispatcher runs at priority 5 and blocks on the queue with a 100 ms timeout.
+
+On-target results:
+
+- **Buttons:** verified. A press sequence produced `IRQ: isr=13 dispatch=13` with correct down/up/long events and no watchdog.
+- **BNO055:** the module is **SW 3.8**, so `ACC_BSX_DRDY` (needs 3.14+) is unavailable. The driver enables **any-motion** (`INT_EN=INT_MSK=0x40`, `ACC_AM_THRES=0x14`, `ACC_INT_SETTINGS=0x1D`) and verified it on-target: `isr=245 dispatch=245` while moving, no drops. IMU data is read on the 25 Hz fallback; a 3.14+ module switches to data-ready automatically.
+- **BNO055 app hook:** `Bno055::setIrqCallback()` → `onImuIrq()` → `AppEventType::SensorIrq`. Moving the module produced `APP: sensor irq any-motion at …` with `isr=242 dispatch=242`, no drops. `BandApp::handle()` is the extension point for wake/activity/impact logic.
+- **MAX30102:** verified. `INTR_EN1=0xC0`, `FIFO_CFG=0x58` read back correctly; a 20 s soak showed `isr=224 dispatch=224 drop=0 retry=0` at ~25 Hz. `A_FULL` did not assert even with 13 samples queued, but `PPG_RDY` does and is the wake source.
+
+Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGATION.md`.
+
+---
+
+## 8. Not implemented yet
+
+1. **5 s window aggregation** — active time, intensity, reps, quality, zone state, `activity`/`location` sections.
+2. **Frame serialization and upload** — `frames`, `boot_id`, `seq`, `ts`, `dur`, `v`.
+3. **WebSocket `/ws/device`** — `hello`/`welcome`, `ack`, resume, keepalive, reconnect/backoff.
+4. **HTTP `POST /api/ingest` fallback** and BLE phone relay.
+5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer.
+6. **Server commands** — `set_zone`, `set_exercise`, `cue`, `command_ack`.
+7. **HR zone logic** — below/in/above, local over-zone cue.
+8. **Reps / quality / intensity** — per-exercise rep counting, consistency, ROM, smoothness, baseline.
+9. **RPE value path** — app-layer RPE state and `activity.rpe` emission.
+10. **Persistence** — LittleFS/NVS for unacked frames, if required.
+11. **Battery sensing** — unknown-only today; ADC divider or INA219 optional.
+12. **Tests** — no host tests or fake device yet.
+13. **Provisioning/OTA** — not implemented.
+
+---
+
+## 9. Known risks and caveats
+
+### Hardware / board
+
+- **GPIO8/SDA** is the onboard active-low LED and a strapping pin. The LED may flicker with I2C traffic; accepted.
+- **GPIO9/SCL** is the BOOT button and a strapping pin. Pressing BOOT during operation shorts SCL to GND.
+- **GPIO2/LED1** is a strapping pin; the working hardware drives LED1 active-high.
+- **MAX30102 INT** uses `PPG_RDY` at ~25 Hz; `A_FULL` did not assert on this part. Add a 10 kΩ pull-up to 3V3 if the module lacks one.
+- **BNO055 data-ready INT** is unavailable on this module (SW 3.8; needs 3.14+). The any-motion interrupt is enabled and verified; IMU data is still polled at 25 Hz.
+- **BNO055 RST** on GPIO10 needs a pull-up; the driver pulses it low for 30 ms and waits 700 ms.
+- **Buttons** must have external pull-downs; the firmware treats them as active-high.
+- **Buzzer** is passive on the working hardware; `kBuzzerPassive=true`.
+- **Power bank** has no fuel gauge; `battery` is unknown. Test for low-current auto-off.
+
+### Firmware / integration
+
+- **IRQ path is active** for buttons and verified. Sensor INTs are registered but unavailable on the current hardware; the 25 Hz fallback keeps telemetry intact.
+- The BNO055 is read in separate I2C transactions (Euler, accel, gyro), so a sample is not one atomic burst.
+- LVGL adds substantial flash/RAM; currently ~505 KB image and ~32% DRAM. Watch memory when Wi-Fi/BLE is added.
+- The LVGL flush and sensor reads share the I2C bus; an `I2cBus` mutex serializes them.
+- `esp_health` is a **static/low-motion** HR algorithm. It needs continuous contact and has no motion-artifact suppression.
+- The bicep contact threshold is currently `3000` (raw IR). The Arduino finger demo used `12000`; tune for the actual strap/site.
+- HR needs ~8–10 s of continuous contact before BPM appears.
+- The RPE long-press only logs a hook; no RPE value is emitted yet.
+- The cue/mode mapping is demo behavior, not final product behavior.
+- No frame builder means the protocol side is untouched.
+
+---
+
+## 10. Verification status
+
+| Check | Result |
+| --- | --- |
+| `idf.py build` for esp32c3 | ✅ pass, no warnings |
+| `idf.py size` | ✅ 517,307 bytes total; DRAM 32.0% |
+| Boot on connected C3 Super Mini | ✅ |
+| USB Serial/JTAG telemetry | ✅ |
+| SSD1306 init | ✅ `0x3C` |
+| LVGL task | ✅ starts, no watchdog |
+| BNO055 init | ✅ `0x28` |
+| MAX30102 init | ✅ `0x57` |
+| MAX30102 raw red/IR data | ✅ visible in telemetry |
+| MAX30102 skin-contact detection | ✅ observed (`FINGER:YES`, IR ~23,600) |
+| Buttons / mode switching | ✅ IRQ verified: `isr=13 dispatch=13`, down/up/long events |
+| OLED visual content | ❌ not yet confirmed |
+| BNO055 any-motion IRQ | ✅ `isr=245 dispatch=245` while moving, no drops |
+| BNO055 app hook | ✅ `APP: sensor irq any-motion` events, no drops |
+| BNO055 live data in IMU mode | ⚠️ polled at 25 Hz; data-ready INT unavailable (SW 3.8) |
+| MAX30102 INT | ✅ `PPG_RDY` at ~25 Hz (`isr=224` over 20 s, no drops) |
+| HR BPM | ⚠️ needs sustained contact |
+| IRQ path | ✅ active; buttons and PPG verified, no task watchdog |
+| Power bank runtime | ❌ not tested |
+| Server/protocol integration | ❌ not implemented |
+
+---
+
+## 11. How to build and flash
+
+```bash
+idf-activate
+idf.py build
+idf.py -p /dev/cu.usbmodem* flash monitor
+```
+
+The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machine.
+
+---
+
+## 12. Recommended next steps
+
+1. **Confirm the demo UI and inputs**
+   - Press SW1/SW2/SW3 and confirm mode switching and serial logs.
+   - Confirm the OLED shows the Oximeter / BNO055 / LED-test screens.
+2. **Confirm HR**
+   - Hold the MAX30102 on skin for 10–15 s; confirm `FINGER:YES` and a non-zero BPM.
+   - Tune `kPpgFingerThreshold` and LED current for the bicep strap.
+3. **Sensor INT follow-up**
+   - MAX30102: `PPG_RDY` is working at ~25 Hz. Add a 10 kΩ pull-up if the module lacks one; consider whether 25 Hz wakeups are worth the power.
+   - BNO055: any-motion is verified and available for activity/wake detection. The source is selectable via `kBnoIrqSource` in `main/config/band_config.hpp` (`Auto`, `DataReady`, `AnyMotion`, `NoMotion`, `HighG`). The data-ready INT needs SW 3.14+; this unit reports 3.8, so keep the 25 Hz IMU data fallback unless the module is replaced.
+4. **5 s frame builder**
+   - Aggregate the latest window into a compact `frame_t`.
+   - Serialize the protocol JSON and log it before adding transport.
+5. **Transport**
+   - WebSocket `/ws/device`, `hello`/`welcome`, `ack`, resume, keepalive, backoff.
+   - HTTP `POST /api/ingest` fallback; BLE relay later.
+6. **Buffer and commands**
+   - Compact ring buffer, ack-based drop, persistence decision.
+   - `set_zone`, `set_exercise`, `cue`, `command_ack`.
+7. **Measurement**
+   - HR zone, active/idle, intensity, reps, quality, baseline.
+8. **Tests**
+   - Host tests for event/button state machines; fake device/server integration; hardware soak.
+
+---
+
+## 13. Git status
+
+**HEAD:** `7d70e4a docs: update design docs`
+
+**Modified (uncommitted):**
+
+- `.gitignore`
+- `docs/BAND_ISR_ARCHITECTURE.md`
+- `docs/BAND_PIN_DEFINITIONS.md`
+- `main/CMakeLists.txt`
+- `sdkconfig`
+- `main/MacroBand.c` (deleted)
+
+**Untracked:**
+
+- `dependencies.lock`
+- `docs/REPO_STATUS.md`
+- `docs/IRQ_BUS_INVESTIGATION.md`
+- `main/idf_component.yml`
+- `main/app_main.cpp`
+- `main/app/`
+- `main/config/`
+- `main/drivers/`
+- `main/irq/`
+
+`build/` and `managed_components/` are gitignored. `dependencies.lock` should be committed with `main/idf_component.yml`.
+
+---
+
+## 14. References
+
+- `docs/BAND_PIN_DEFINITIONS.md` — pin map and Super Mini board notes.
+- `docs/BAND_ISR_ARCHITECTURE.md` — interrupt/event design, decisions, implementation map.
+- `docs/IRQ_BUS_INVESTIGATION.md` — parked IRQ-bus failure and restoration checklist.
+- `../azrust/docs/Product Design.md` — product requirements.
+- `../azrust/docs/Server Client Data Protocol.md` — frame/message/transport contract.
+- `../azrust/docs/Data Protocol v3 Delta.md` — `battery`, `activity.rpe`.
+- `../azrust/docs/Server API Specification.md` — device endpoints and commands.

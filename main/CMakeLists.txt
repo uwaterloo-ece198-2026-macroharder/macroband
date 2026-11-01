@@ -1,2 +1,29 @@
-idf_component_register(SRCS "MacroBand.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(
+    SRCS
+        "app_main.cpp"
+        "app/band_app.cpp"
+        "app/sensor_hub.cpp"
+        "irq/irq.cpp"
+        "irq/app_event.cpp"
+        "drivers/button.cpp"
+        "drivers/led.cpp"
+        "drivers/buzzer.cpp"
+        "drivers/cue.cpp"
+        "drivers/i2c_bus.cpp"
+        "drivers/bno055.cpp"
+        "drivers/max30102.cpp"
+        "drivers/ssd1306.cpp"
+        "drivers/display_ui.cpp"
+        "drivers/heart_rate.cpp"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_ledc
+        esp_timer
+        esp_lcd
+        lvgl__lvgl
+        adithya-187326__bno055
+        espressif__esp_health
+)
