@@ -184,7 +184,7 @@ void IrqBus::taskEntry(void *arg)
 
     for (;;) {
         // Block with a long timeout: events wake the task immediately, and the
-        // timeout only drives retry-mask housekeeping and stats.
+        // timeout only drives the idle hook, retry-mask housekeeping, and stats.
         if (xQueueReceive(self->queue_, &ev, pdMS_TO_TICKS(kIrqIdleTickMs)) == pdTRUE) {
             self->dispatch(ev);
         }

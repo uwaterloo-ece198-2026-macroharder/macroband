@@ -86,7 +86,7 @@ esp_err_t Max30102::configureIntPin()
     // 10 kOhm to 3V3 is recommended.
     io.pull_up_en = GPIO_PULLUP_ENABLE;
     io.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    io.intr_type = GPIO_INTR_DISABLE;  // IrqBus::add() sets LOW_LEVEL
+    io.intr_type = GPIO_INTR_DISABLE;  // IrqBus::add() sets NEGEDGE
     esp_err_t err = gpio_config(&io);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "gpio_config int: %s", esp_err_to_name(err));
@@ -136,9 +136,9 @@ esp_err_t Max30102::configure()
 {
     // Proven configuration from the working Arduino demo:
     // FIFO_CONFIG 0x58: SMP_AVE=4, rollover enabled, A_FULL=8.
-    // A_FULL=8 fires every ~320 ms at the ~25 Hz output rate, comfortably
-    // faster than the 500 ms sensor fallback. A_FULL=15 (~600 ms) never fired
-    // because the fallback drained the FIFO first.
+    // At ~25 Hz, A_FULL=8 needs ~320 ms with no read; the PPG_RDY interrupt
+    // and the 30 ms fallback drain the FIFO far sooner, so A_FULL rarely
+    // asserts. A_FULL=15 never fired for the same reason.
     // MODE 0x03: SpO2 (red + IR).
     // SPO2_CONFIG 0x27: 4096 nA range, 100 sps, 411 us pulse width.
     //   With SMP_AVE=4 the effective output is ~25 Hz.

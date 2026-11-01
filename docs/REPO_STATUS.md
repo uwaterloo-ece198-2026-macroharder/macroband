@@ -49,12 +49,16 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 
 ```text
 MacroBand/
+├── AGENTS.md                      # agent build/flash/monitor commands
+├── README.md                      # project overview
 ├── CMakeLists.txt                 # ESP-IDF project boilerplate
 ├── sdkconfig                      # C3, USB Serial/JTAG, GPIO IRAM, LVGL
-├── dependencies.lock              # component-manager lock (untracked)
+├── dependencies.lock              # component-manager lock
 ├── docs/
 │   ├── BAND_PIN_DEFINITIONS.md    # pin map + Super Mini board notes
 │   ├── BAND_ISR_ARCHITECTURE.md   # interrupt/event design + implementation map
+│   ├── IRQ_BUS_INVESTIGATION.md   # IRQ failure history + restoration record
+│   ├── CPP_GUIDELINES.md          # C++ subset and concurrency rules
 │   └── REPO_STATUS.md             # this file
 ├── main/
 │   ├── CMakeLists.txt
@@ -70,8 +74,8 @@ MacroBand/
 │   │   ├── buzzer.*               # passive LEDC buzzer
 │   │   ├── cue.*                  # non-blocking cue patterns
 │   │   ├── i2c_bus.*              # IDF v6 I2C master + mutex
-│   │   ├── bno055.*               # reset/config/read, INT code retained
-│   │   ├── max30102.*             # reset/FIFO, INT code retained
+│   │   ├── bno055.*               # reset/config/read + INT config
+│   │   ├── max30102.*             # reset/FIFO config + INT config
 │   │   ├── ssd1306.*              # esp_lcd panel + raw text helpers
 │   │   ├── display_ui.*           # LVGL 9.2 display + I1 flush
 │   │   ├── heart_rate.*           # esp_health HR wrapper
@@ -101,13 +105,13 @@ idf.py build
 
 | Region | Used | Notes |
 | --- | ---: | --- |
-| Total image | 517,307 bytes | ~505 KB |
-| Flash code (`.text`) | 384,666 bytes | LVGL adds most of this |
-| Flash data (`.rodata` + appdesc + init) | ~67,804 bytes | |
-| DRAM | 102,953 bytes (32.0%) | 218,343 bytes remain of 321,296 |
-| DRAM `.text` | 47,750 bytes | |
-| DRAM `.data` | 17,283 bytes | |
-| DRAM `.bss` | 37,920 bytes | includes LVGL heap |
+| Total image | 514,399 bytes | ~502 KB |
+| Flash code (`.text`) | 391,568 bytes | LVGL adds most of this |
+| Flash data (`.rodata` + appdesc + init) | 57,180 bytes | |
+| DRAM | 103,775 bytes (32.3%) | 217,521 bytes remain of 321,296 |
+| DRAM `.text` | 48,332 bytes | |
+| DRAM `.data` | 17,515 bytes | |
+| DRAM `.bss` | 37,928 bytes | includes LVGL heap |
 | RTC slow | 60 bytes | |
 
 The app partition is 1 MB; roughly **50% is free** after linking. The configured flash size is 2 MB (the Super Mini module has 4 MB).
@@ -197,7 +201,7 @@ The OLED screens show the active mode, BPM, IR, finger state, IMU angles/calibra
 ### 6.4 Polling rates
 
 - `irq_task`: blocks on the IRQ queue with a 100 ms idle timeout; button edges wake it on the next tick.
-- `sensor_task`: 40 ms (~25 Hz) fallback for BNO055 and MAX30102; sensor INTs preempt the fallback when usable.
+- `sensor_task`: 40 ms notification timeout with a 30 ms per-sensor fallback (~25 Hz effective); sensor INTs preempt the fallback when usable.
 - `app_task`: 10 ms loop for debounce/long-press, app events, and cues.
 - `lvgl_task`: 10–20 ms `lv_timer_handler` loop.
 - Serial telemetry: once per second.
@@ -264,7 +268,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 
 - **IRQ path is active** and verified for buttons, MAX30102 `PPG_RDY`, and BNO055 any-motion. IMU data still uses the 25 Hz fallback because any-motion is not a per-sample source.
 - The BNO055 is read in separate I2C transactions (Euler, accel, gyro), so a sample is not one atomic burst.
-- LVGL adds substantial flash/RAM; currently ~505 KB image and ~32% DRAM. Watch memory when Wi-Fi/BLE is added.
+- LVGL adds substantial flash/RAM; currently ~502 KB image and 32.3% DRAM. Watch memory when Wi-Fi/BLE is added.
 - The LVGL flush and sensor reads share the I2C bus; an `I2cBus` mutex serializes them.
 - `esp_health` is a **static/low-motion** HR algorithm. It needs continuous contact and has no motion-artifact suppression.
 - The bicep contact threshold is currently `3000` (raw IR). The Arduino finger demo used `12000`; tune for the actual strap/site.
@@ -280,7 +284,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Check | Result |
 | --- | --- |
 | `idf.py build` for esp32c3 | ✅ pass, no warnings |
-| `idf.py size` | ✅ 517,307 bytes total; DRAM 32.0% |
+| `idf.py size` | ✅ 514,399 bytes total; DRAM 32.3% |
 | Boot on connected C3 Super Mini | ✅ |
 | USB Serial/JTAG telemetry | ✅ |
 | SSD1306 init | ✅ `0x3C` |

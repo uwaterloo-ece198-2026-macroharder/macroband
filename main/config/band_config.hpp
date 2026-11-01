@@ -71,16 +71,16 @@ inline constexpr uint32_t kIrqIdleTickMs = 100;
 inline constexpr uint32_t kIrqStatsLogMs = 10000;
 
 // Sensor task cadence. In IRQ mode the loop is driven by sensor interrupts;
-// the timeout keeps display/HR housekeeping running. The fallback re-reads a
-// sensor if its INT line stays quiet.
+// the 40 ms notification timeout keeps display/HR housekeeping running. Each
+// sensor also has a 30 ms fallback so a missed or coalesced edge cannot stall
+// its data path.
 //
-// On the current hardware neither sensor INT is usable: the BNO055 reports
-// SW 3.8 (data-ready INT needs 3.14+) and the MAX30102 INT pad is not wired
-// to GPIO1. The fallback is therefore the primary sensor path at 25 Hz. If the
-// INT lines are wired later they preempt the fallback and reads happen on the
-// interrupt instead.
+// Both sensor INTs are registered on the current hardware: MAX30102 PPG_RDY
+// (falling edge) and BNO055 any-motion (rising edge; this module reports SW
+// 3.8, so data-ready is unavailable). Any-motion is not per-sample, so IMU
+// data is still read on the fallback at ~25 Hz. A 3.14+ module switches to
+// ACC_BSX_DRDY automatically.
 inline constexpr uint32_t kSensorLoopTickMs = 40;
-// Slightly below the loop period so a 4-tick wake always satisfies it.
 inline constexpr uint32_t kSensorIrqFallbackMs = 30;
 inline constexpr bool kBuzzerPassive = true;  // working hardware uses a passive piezo + LEDC tone
 inline constexpr uint32_t kBuzzerFreqHz = 2700;

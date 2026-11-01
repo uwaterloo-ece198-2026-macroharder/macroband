@@ -10,8 +10,9 @@
 
 namespace band {
 
-// Thin wrapper around the IDF v6 I2C master. It is not thread-safe by itself;
-// the sensor task is the single owner of the bus (sensors + SSD1306).
+// Thin wrapper around the IDF v6 I2C master. Individual transactions are not
+// thread-safe; lock()/unlock() serialize the sensor task (BNO055, MAX30102)
+// against the LVGL task's SSD1306 flush.
 class I2cBus {
 public:
     esp_err_t init(gpio_num_t sda, gpio_num_t scl, uint32_t speed_hz);

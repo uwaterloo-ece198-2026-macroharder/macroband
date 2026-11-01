@@ -50,7 +50,7 @@ Sensor algorithms (rep counting, quality, intensity) and the network protocol im
 | Pin | Function | Board note |
 | --- | --- | --- |
 | GPIO0 | BNO055 INT | Push-pull, active-high, latched. Rising-edge IRQ registered. This module reports SW 3.8, so the driver uses the **any-motion** interrupt; data-ready (3.14+) is used automatically on newer modules. IMU data is polled at 25 Hz. |
-| GPIO1 | MAX30102 INT | Open-drain, active-low. Falling-edge IRQ registered and verified with `PPG_RDY` at 25 Hz; add a 10 kΩ pull-up to 3V3. |
+| GPIO1 | MAX30102 INT | Open-drain, active-low. Falling-edge IRQ registered and verified with `PPG_RDY` at 25 Hz; add a 10 kΩ pull-up to 3V3 (internal pull-up enabled as fallback). |
 | GPIO2 | LED1 | Strapping pin. Working hardware drives LED1 **active-high** (GPIO → resistor → LED → GND). Some Super Mini variants have an onboard LED on GPIO2 — check the board. |
 | GPIO3 | LED2 | Free, active-high like LED1. |
 | GPIO4 | Buzzer | JTAG `MTMS`. Working hardware is a **passive piezo**; driven by LEDC at 2.7 kHz. Add a pull-down so it is off at boot. |

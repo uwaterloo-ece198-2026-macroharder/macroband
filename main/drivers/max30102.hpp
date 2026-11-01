@@ -18,8 +18,9 @@ struct PpgSample {
 
 class Max30102 {
 public:
-    // enable_irq enables the FIFO almost-full interrupt and configures the
-    // open-drain active-low INT pin. registerIrq() enables the pin.
+    // enable_irq enables A_FULL plus PPG_RDY and configures the open-drain
+    // active-low INT pin. PPG_RDY is the reliable wake source on this part.
+    // registerIrq() enables the pin.
     esp_err_t init(I2cBus &bus, TaskHandle_t *sensor_task, bool enable_irq);
     esp_err_t readFifo(uint32_t *red, uint32_t *ir, size_t max_samples, size_t *got);
     esp_err_t clearInterrupt();

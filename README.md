@@ -19,9 +19,9 @@ A small fitness band firmware for the **ESP32-C3 Super Mini**:
 - Deferred GPIO interrupt bus for buttons and sensors
 - USB Serial/JTAG console for logs and telemetry
 
-It currently boots, shows a live UI, reads the sensors, and runs the buttons on
-interrupts. The 5 s frame builder, transport, server commands, and HR-zone logic
-are still to come.
+It currently boots, starts the LVGL UI, reads the sensors, and runs the buttons
+on interrupts. OLED visual output is not fully confirmed yet. The 5 s frame
+builder, transport, server commands, and HR-zone logic are still to come.
 
 ---
 
@@ -83,10 +83,10 @@ Technical detail lives in `docs/`, not here:
 
 | Area | State |
 | --- | --- |
-| Boot, console, OLED/LVGL | ✅ |
+| Boot, console, LVGL task | ✅ (OLED visual not yet confirmed) |
 | Buttons (edge IRQ) | ✅ |
 | MAX30102 (`PPG_RDY` IRQ) | ✅ |
-| BNO055 data | ✅ polled; any-motion IRQ on SW 3.8 |
+| BNO055 data | ✅ 25 Hz fallback; any-motion IRQ on SW 3.8 |
 | Heart rate | ⚠️ needs sustained skin contact |
 | Frame builder / transport | ❌ not yet |
 | Server commands / zones / RPE value | ❌ not yet |
@@ -95,4 +95,4 @@ See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Oct. 31, 2026
+Last update: Nov. 1, 2026

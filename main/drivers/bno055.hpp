@@ -32,8 +32,9 @@ struct ImuSample {
 
 class Bno055 {
 public:
-    // enable_irq configures the BNO055 data-ready interrupt registers and the
-    // INT GPIO. registerIrq() enables the pin once the sensor task exists.
+    // enable_irq configures the selected BNO055 interrupt (data-ready on SW
+    // 3.14+, otherwise any-motion) and the INT GPIO. registerIrq() enables the
+    // pin once the sensor task exists.
     esp_err_t init(I2cBus &bus, TaskHandle_t *sensor_task, bool enable_irq);
     esp_err_t read(ImuSample &out);
     esp_err_t clearInterrupt();

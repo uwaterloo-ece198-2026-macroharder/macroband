@@ -174,7 +174,7 @@ void SensorHub::run()
         }
 
         if (use_irq_) {
-            // The dispatcher left these pins masked after IRQ_DEFERRED.
+            // Deferred sources are re-armed by the worker after the read.
             if (read_imu && imu_ready_) {
                 irq_->rearm(IrqId::Imu);
             }

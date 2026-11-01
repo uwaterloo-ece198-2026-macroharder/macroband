@@ -240,7 +240,7 @@ The IRQ path was restored and verified; see §0. Polling remains only as the 25 
 - `main/drivers/bno055.cpp` — `irqHandler`/`configureInterrupt`; `registerIrq()` adds the INT (`POSEDGE`).
 - `main/drivers/max30102.cpp` — `irqHandler`; `registerIrq()` adds the INT (`NEGEDGE`).
 - `main/app_main.cpp` — calls `IrqBus::init()`, registers the drivers, and calls `startTask()` last.
-- `docs/BAND_ISR_ARCHITECTURE.md` — original IRQ design and bring-up note.
+- `docs/BAND_ISR_ARCHITECTURE.md` — IRQ design, task layout, and bring-up note.
 - `docs/REPO_STATUS.md` — current build/demo status.
 
 ---

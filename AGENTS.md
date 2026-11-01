@@ -68,12 +68,13 @@ idf.py -p /dev/cu.usbmodemXXXX flash
 idf.py -p /dev/cu.usbmodemXXXX monitor
 ```
 
-- Baud rate is 115200.
+- The monitor uses 115200 baud; the USB Serial/JTAG console ignores the baud
+  setting.
 - Exit interactively with `Ctrl+]`.
 - In a non-interactive agent shell:
 
   ```bash
-  idf.py -p /dev/cu.usbmodemXXXX monitor > /tmp/macroband-monitor.log 2>&1 &
+  idf.py -p /dev/cu.usbmodemXXXX monitor > "${TMPDIR:-/tmp}/macroband-monitor.log" 2>&1 &
   ```
 
 - A monitor killed with `SIGTERM` exits `-15`; that is not a firmware crash.

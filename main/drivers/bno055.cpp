@@ -86,8 +86,9 @@ esp_err_t Bno055::init(I2cBus &bus, TaskHandle_t *sensor_task, bool enable_irq)
     imu_.config.reset.pin = static_cast<int>(kPinBnoReset);
     imu_.config.state.mode = CONFIG_MODE;
     imu_.config.state.units = 0;  // m/s^2, deg/s, degrees
-    // Match the working Arduino sketch: leave the external-crystal bit alone
-    // (SYS_TRIGGER = 0x00). The GY-BNO055 board already has its crystal.
+    // The driver enables the external crystal whenever this flag is false, so
+    // keep it true to suppress that write. SYS_TRIGGER is then explicitly set
+    // to 0x00 below, matching the working Arduino sketch (internal oscillator).
     imu_.config.state.external_crystal = 1;
     imu_.config.interrupt_pin = kPinBnoInt;
 
@@ -153,7 +154,7 @@ esp_err_t Bno055::configureIntPin()
     // sensor is held in reset.
     io.pull_up_en = GPIO_PULLUP_DISABLE;
     io.pull_down_en = GPIO_PULLDOWN_ENABLE;
-    io.intr_type = GPIO_INTR_DISABLE;  // IrqBus::add() sets HIGH_LEVEL
+    io.intr_type = GPIO_INTR_DISABLE;  // IrqBus::add() sets POSEDGE
     esp_err_t err = gpio_config(&io);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "gpio_config int: %s", esp_err_to_name(err));
