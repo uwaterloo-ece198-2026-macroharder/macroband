@@ -21,7 +21,8 @@ struct UiFrame {
     char main[96]{};    // body, up to three lines
     char task[24]{};    // current assignment
     char hint[24]{};    // button hints
-    bool inverted = false;  // full-screen alert style
+    bool inverted = false;      // full-screen alert style
+    uint8_t hold_percent = 0;   // held-button progress, 0 hides the bar
 };
 
 // LVGL-backed UI for the SSD1306. This class owns the LVGL task, the four
@@ -54,6 +55,7 @@ private:
     void composeIfDue();
     void applyFrame(const UiFrame &frame);
     lv_obj_t *createLabel(lv_obj_t *parent, int16_t y, int16_t line_space);
+    lv_obj_t *createHoldBar(lv_obj_t *parent);
     void lock();
     void unlock();
 
@@ -63,6 +65,7 @@ private:
     lv_obj_t *label_main_ = nullptr;
     lv_obj_t *label_task_ = nullptr;
     lv_obj_t *label_hint_ = nullptr;
+    lv_obj_t *bar_hold_ = nullptr;
     SemaphoreHandle_t lock_ = nullptr;
     TaskHandle_t task_ = nullptr;
     ComposeFn compose_ = nullptr;

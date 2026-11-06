@@ -156,7 +156,7 @@ New modules:
 
 | File | Responsibility |
 | --- | --- |
-| `main/app/ui_model.hpp/.cpp` | Pure state machine, no ESP headers: screen stack, pager/list selection and scroll, RPE, call/resting/alert state, lock/sleep, undo window. `uiHandle(state, input, nowMs) -> UiAction`. Host-testable. |
+| `main/core/ui_model.hpp/.cpp` | Pure state machine, no ESP headers: screen stack, pager/list selection and scroll, RPE, call/resting/alert state, lock/sleep, undo window. `uiHandle(state, input, nowMs) -> UiAction`. Lives in `main/core` so the host test links it without ESP-IDF. M1 implements the Home pager, lock/unlock, long/combo mapping and sleep. |
 | `main/app/ui_status.hpp/.cpp` | `UiStatus` (bt/wifi now; band, participant, assignment, zone added when producers exist) behind a spinlock; written by `ble_service`/`net_task`, read by the composer. Battery stays in `SensorStore`. |
 | `main/app/ui_icons.hpp` | 8×8 1-bit BT, Wi-Fi, heart, warning bitmaps. |
 | `main/config/ui_config.hpp` | Layout rows, timings (1.5 s long press, sleep/undo/alert dwell), button indices, hint copy, placeholder tokens. |
@@ -168,10 +168,10 @@ Modified modules:
 
 | File | Change |
 | --- | --- |
-| `main/drivers/display_ui.*` | Composer fills `UiFrame`; four positioned labels; invert style; only changed regions are pushed; contrast for dim/off. |
-| `main/app/app_event.hpp`, `main/drivers/button.*` | `Combo` + `Wake` events, button bitmask, hold progress, 1.5 s threshold, chord precedence. |
-| `main/app/band_app.cpp` | Event router: `UiModel` transitions, timers, `UiAction` dispatch. |
-| `main/app/band_ui.hpp` | Retire `BandMode`/`BandUiState`; UI state moves to `ui_model`. |
+| `main/drivers/display_ui.*` | Composer fills `UiFrame`; four positioned labels; hold bar; invert style; only changed regions are pushed; contrast for dim/off. |
+| `main/irq/app_event.hpp`, `main/drivers/button.*` | `Combo` event with a button bitmask, hold progress, 1.5 s threshold, 250 ms chord window. There is no `Wake` event: the button driver cannot see sleep, so wake is a UI-model state. |
+| `main/app/band_app.cpp` | Event router: `AppEvent -> UiInput -> UiModel`, sleep tick, `UiAction` dispatch, `BandUiState` mirror, threshold tick cue. |
+| `main/app/band_ui.hpp` | `BandUiState` stays as the one-way mirror the composer reads (`home_page`, `hold_percent`, `asleep`, `locked`); the authoritative state is `UiState` in `main/core`. |
 | `main/app/screen.cpp` | Compose the four regions per screen; keep it a pure formatter. |
 | `main/drivers/cue.*` | Tick, call sent/failed, assignment (2 beeps), over-zone with 30 s limit, ~2 kHz pitch. |
 | `main/app_main.cpp` | Construct and wire `UiModel`, `UiStatus`, new `BandApp` inputs. |
@@ -213,15 +213,23 @@ sensor and UI paths stay decoupled as today.
 
 ## 7. Input engine
 
-- `kButtonLongPressMs` becomes 1500 (replacing 900).
-- `ButtonManager` keeps debounce and emits `Down`/`Up`/`Long` plus new `Combo`
-  (button bitmask) and `Wake`; it exposes hold progress so the composer can draw
-  the progress bar without duplicating timers.
-- Chord handling: on `Down`, start a chord window (~200 ms). If a second button
+- `kButtonLongPressMs` is 1500 (replacing 900); `kButtonChordWindowMs` is
+  250.
+- `ButtonManager` keeps debounce and emits `Down`/`Up`/`Long` plus `Combo`
+  (button bitmask). It does **not** emit `Wake`: sleep is UI state, so the
+  wake-only press is handled in `ui_model`. Hold progress is exposed as
+  `holdPermille(i)` for the composer.
+- Chord handling: on `Down`, start a chord window (250 ms). If a second button
   goes down inside it, suppress the single-long candidate and wait for the
   chord's 1.5 s threshold. Otherwise the single-long fires at 1.5 s.
+- Short presses resolve on release (`pending_mask` in `UiState`), not on press,
+  so a `V`+`<` chord cannot page before it locks. A `Long` or `Combo` consumes
+  the pending short press.
 - Wake behavior: the first press while asleep only wakes the screen; if the same
-  button is still held, its long press still counts.
+  button is still held, its long press (or chord) still counts, and a second
+  button of that hold does not also turn the page.
+- Sleep: `uiTick` blanks the frame after 30 s without input. M1 clears the frame
+  only; dim and panel-off stay in M4.
 - Threshold tick: one very short buzzer tick when a 1.5 s threshold is reached.
 - Lock: navigation keys are ignored while locked; `<`+`V` held unlocks.
 
@@ -248,7 +256,7 @@ Settings exposes on/off only.
 | # | Scope | Acceptance |
 | --- | --- | --- |
 | M0 | `UiFrame` + 4 regions + status bar + hint line + Home pages 1–4 with placeholders + `V`/`<` paging; dev-mode buttons removed | screen matches the spec layout; `V` and `<` page through Home; static frame does not re-flush |
-| M1 | Input engine: combos, 1.5 s, wake-only press, progress + tick | long/chord/tick behave; `ui_model_test` passes |
+| M1 | Input engine: combos, 1.5 s, wake-only press, hold bar + tick, lock/unlock, sleep blanking (dim/off stays in M4) | long/chord/tick behave; `ui_model_test` passes |
 | M2 | Menu, About, Connection, Settings; Diagnostics pager with 3 list pages; band/identity fields in `UiStatus` | navigation loops correctly, placeholders visible |
 | M3 | RPE, resting, call/urgent state machines with undo window and placeholder senders | states and copy match the spec table |
 | M4 | Alerts (inverted), sleep/dim/lock, cue rate limits | alerts render; screen sleeps and wakes |

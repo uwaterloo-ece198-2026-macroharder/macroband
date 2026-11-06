@@ -14,6 +14,7 @@ enum class CueKind : uint8_t {
     Assignment,
     EaseOff,
     LowBattery,
+    Tick,  // hold threshold reached; buzzer only, no LEDs
 };
 
 class CueEngine {

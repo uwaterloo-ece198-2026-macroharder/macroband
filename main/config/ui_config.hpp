@@ -13,6 +13,10 @@ inline constexpr uint8_t kButtonOk = 2;      // O
 
 inline constexpr uint8_t kHomePageCount = 4;
 
+// Idle time before the frame blanks. M1 only clears the frame; real dim/panel
+// off is M4.
+inline constexpr uint32_t kSleepTimeoutMs = 30000;
+
 // 128 px / 8 px per UNSCII glyph. Every line, including hint copy, stays inside
 // this so LVGL never clips a value away from its label.
 inline constexpr size_t kLineChars = 16;

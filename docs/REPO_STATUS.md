@@ -26,7 +26,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Firmware boot | ✅ | Boots on the connected board |
 | USB Serial/JTAG console | ✅ | Telemetry visible |
 | SSD1306 + LVGL UI | ✅ boot / ⚠️ visual | Four-region frame (status/body/task/hint) composed from `SensorStore`; the new Home pager is not yet confirmed on the panel |
-| Buttons | ✅ IRQ verified | 3 active-high buttons, `ANYEDGE`, 25 ms debounce, 900 ms long press |
+| Buttons | ✅ IRQ verified | 3 active-high buttons, `ANYEDGE`, 25 ms debounce, 1.5 s long press, 250 ms chord window |
 | LEDs / buzzer / cues | ✅ | Active-high LEDs; passive 2.7 kHz buzzer |
 | BNO055 | ✅ init / ✅ motion IRQ | Auto-detect 0x28/0x29, NDOF; SW 3.8 uses any-motion IRQ, IMU data polled at 25 Hz |
 | MAX30102 | ✅ init / ✅ data | SpO2 FIFO, raw red/IR visible; `PPG_RDY` IRQ verified at ~25 Hz |
@@ -44,7 +44,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | HR zone / over-zone cue | ❌ | Not implemented |
 | Reps / quality / intensity | ❌ | Not implemented |
 | Frame persistence | ❌ | Design note only |
-| Host tests | ⚠️ clock only | `test/clock_test.cpp` runs on the host |
+| Host tests | ✅ clock + ui_model | `test/clock_test.cpp`, `test/ui_model_test.cpp` run on the host |
 | Hardware bring-up | ⚠️ partial | Sensors init and buttons verified; OLED visual and HR contact still to confirm |
 
 ---
@@ -78,12 +78,13 @@ MacroBand/
 │   ├── config/net_config.hpp      # Wi-Fi/HTTP time-sync settings
 │   ├── config/secrets.hpp.example # template; secrets.hpp is gitignored
 │   ├── core/
-│   │   └── clock.*                # monotonic→epoch mapping, boot_id, slew/step
+│   │   ├── clock.*                # monotonic→epoch mapping, boot_id, slew/step
+│   │   └── ui_model.*             # pure UI state machine (pager, lock, sleep)
 │   ├── irq/
 │   │   ├── irq.hpp/.cpp           # deferred IRQ bus (active)
 │   │   └── app_event.hpp/.cpp     # button-to-app event queue
 │   ├── drivers/
-│   │   ├── button.*               # edge-IRQ 3-button debounce/long-press
+│   │   ├── button.*               # edge-IRQ 3-button debounce/chord/long-press
 │   │   ├── led.*                  # active-high LED1/LED2
 │   │   ├── buzzer.*               # passive LEDC buzzer
 │   │   ├── cue.*                  # non-blocking cue patterns
@@ -96,7 +97,7 @@ MacroBand/
 │   │   ├── battery.hpp            # battery interface + unknown default
 │   │   └── font8x8_basic.hpp      # public-domain 8×8 font
 │   └── app/
-│       ├── band_ui.hpp            # shared mode/pattern state
+│       ├── band_ui.hpp            # UI snapshot shared with the composer
 │       ├── band_app.*             # app task, buttons, modes, cues
 │       ├── ble_service.*          # BLE peripheral + GATT relay transport
 │       ├── boot_logo.hpp          # 64×64 1 bpp boot mark
@@ -107,7 +108,8 @@ MacroBand/
 │       └── time_base.*            # ESP glue: esp_timer, boot_id, system clock
 ├── partitions.csv                 # 4 MB layout: 24 KB NVS, 2 MB app factory
 ├── test/
-│   └── clock_test.cpp             # host test for core/clock (no board)
+│   ├── clock_test.cpp             # host test for core/clock (no board)
+│   └── ui_model_test.cpp          # host test for core/ui_model (no board)
 ├── tools/
 │   ├── README.md                  # host tool usage (uv)
 │   ├── pyproject.toml             # bleak dependency; own uv workspace root
@@ -211,10 +213,10 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 
 | Driver | Behavior |
 | --- | --- |
-| Buttons | GPIO 7/5/6 (Btn0/1/2), active-high, `ANYEDGE` IRQ, 25 ms debounce, 900 ms long press |
+| Buttons | GPIO 7/5/6 (Btn0/1/2), active-high, `ANYEDGE` IRQ, 25 ms debounce, 1.5 s long press, 250 ms chord window; exposes hold progress |
 | LEDs | GPIO 2/3, **active-high** |
 | Buzzer | GPIO 4, **passive piezo**, LEDC 2700 Hz |
-| Cue engine | Over-zone, assignment, ease-off, low-battery patterns |
+| Cue engine | Over-zone, assignment, ease-off, low-battery patterns, plus a 20 ms long-press/chord tick |
 | BNO055 | GPIO 10 reset, NDOF, auto-detect `0x28`/`0x29`, external crystal left off; rising-edge INT on GPIO0 uses any-motion on SW 3.8; Euler/accel/gyro/temp/calibration are read at 25 Hz |
 | MAX30102 | `0x57`, SpO2 mode, 100 sps / 4-sample average (~25 Hz), LED drive `0x1F`; falling-edge `PPG_RDY` IRQ on GPIO1, verified at ~25 Hz |
 | SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled). A 64×64 1 bpp boot mark is blitted at `(32, 0)` on a white background before LVGL starts. The LVGL task composes each screen from a `SensorStore` snapshot; the sensor task never formats text or touches LVGL. |
@@ -230,8 +232,35 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 - Layout is four regions: status bar (`BT+ Wi-` and battery), body, task line,
   and hint line, all on the UNSCII 8 font (16 characters per line).
 - Home has four pages: heart rate, assignment, reps, status. `V` and `<` both
-  advance the page because Home has nothing to scroll.
-- `O` logs only; the menu lands in M2. Long press and chords are not wired yet.
+  advance the page because Home has nothing to scroll. A short press resolves
+  on release; pressing both to form a chord therefore never pages on the way in.
+- `O` logs only; the menu lands in M2.
+- Input engine (M1): 25 ms debounce, **1.5 s** long press, 250 ms chord window.
+  A second button pressed inside the window joins the chord: one `Combo` event
+  is emitted at 1.5 s and the individual `Long` events are suppressed. A button
+  pressed after the window keeps its own 1.5 s long press. Short presses resolve
+  on release, so a `V`+`<` chord cannot turn a page before it locks.
+- Gestures, resolved by the pure state machine in `main/core/ui_model.cpp`:
+
+  | Gesture | Effect |
+  | --- | --- |
+  | Short `V` / `<` | Next Home page, wrapping 1→4 |
+  | Short `O` | Logs only until the Menu lands in M2 |
+  | Long `V` | Toggle "I'm resting" (local flag; upload is a placeholder) |
+  | Long `O` | Call instructor (log only, no link) |
+  | Long `<` | Cancel: return to Home page 1 |
+  | `V`+`<` | Toggle lock; navigation is ignored while locked |
+  | `O`+`<`, `O`+`V`, all three | Logged placeholders until M3/M5 |
+
+- Wake-only first press: after 30 s without input the frame blanks and the
+  first press only wakes the screen. A long press or a chord from that same
+  hold still acts, and a second button of the waking hold does not page.
+- Hold progress: the longest held button drives a 128×8 bar over the hint line
+  (0–100 %); the hint text returns on release. A 20 ms buzzer tick fires once
+  when a long-press or chord threshold is reached.
+- Blanking is frame-level only: the composer leaves the frame empty while
+  asleep, so the labels clear once and repaint on wake. Panel dim/off and
+  automatic locking are M4.
 - Pages 2–4, the band/participant identifiers, battery and the zone word are
   placeholders until their producers exist.
 - The previous debug screens (IMU, raw oximeter, LED test) are no longer bound to
@@ -327,7 +356,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 9. **RPE value path** — app-layer RPE state and `activity.rpe` emission.
 10. **Persistence** — LittleFS/NVS for unacked frames, if required.
 11. **Battery sensing** — unknown-only today; ADC divider or INA219 optional.
-12. **Tests** — only `test/clock_test.cpp` runs on the host; no fake device or server.
+12. **Tests** — `test/clock_test.cpp` and `test/ui_model_test.cpp` run on the host; no fake device, server, or button driver harness yet.
 13. **Provisioning/OTA** — not implemented; credentials are compiled from a gitignored header.
 14. **BLE security** — no bonding, no encrypted `info` characteristic, 16-bit bring-up UUIDs.
 

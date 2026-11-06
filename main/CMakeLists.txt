@@ -10,6 +10,7 @@ idf_component_register(
         "app/time_base.cpp"
         "app/ui_status.cpp"
         "core/clock.cpp"
+        "core/ui_model.cpp"
         "irq/irq.cpp"
         "irq/app_event.cpp"
         "drivers/button.cpp"

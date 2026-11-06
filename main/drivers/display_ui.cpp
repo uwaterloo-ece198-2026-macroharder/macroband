@@ -46,8 +46,10 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     label_main_ = createLabel(screen, ui_cfg::kMainY, 4);
     label_task_ = createLabel(screen, ui_cfg::kTaskY, 0);
     label_hint_ = createLabel(screen, ui_cfg::kHintY, 0);
+    // Created last so it draws over the hint line it replaces while held.
+    bar_hold_ = createHoldBar(screen);
     if (label_status_ == nullptr || label_main_ == nullptr || label_task_ == nullptr ||
-        label_hint_ == nullptr) {
+        label_hint_ == nullptr || bar_hold_ == nullptr) {
         return ESP_ERR_NO_MEM;
     }
     lv_label_set_text(label_main_, "MacroBand");
@@ -82,6 +84,30 @@ lv_obj_t *DisplayUi::createLabel(lv_obj_t *parent, int16_t y, int16_t line_space
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
     lv_label_set_text(label, "");
     return label;
+}
+
+lv_obj_t *DisplayUi::createHoldBar(lv_obj_t *parent)
+{
+    lv_obj_t *bar = lv_bar_create(parent);
+    if (bar == nullptr) {
+        return nullptr;
+    }
+    lv_obj_set_pos(bar, 0, ui_cfg::kHintY);
+    lv_obj_set_size(bar, display_->width(), 8);
+    lv_bar_set_range(bar, 0, 100);
+    lv_bar_set_value(bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(bar, 0, 0);
+    lv_obj_set_style_radius(bar, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_pad_all(bar, 0, 0);
+    lv_obj_set_style_border_width(bar, 0, 0);
+    // The I1 panel thresholds alpha, so both parts are drawn opaque and the
+    // colours are swapped for inverted frames in applyFrame().
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(bar, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(bar, lv_color_white(), LV_PART_INDICATOR);
+    lv_obj_add_flag(bar, LV_OBJ_FLAG_HIDDEN);
+    return bar;
 }
 
 void DisplayUi::setComposer(ComposeFn fn, void *ctx)
@@ -123,6 +149,10 @@ void DisplayUi::applyFrame(const UiFrame &frame)
         lv_obj_set_style_text_color(label_main_, fg, 0);
         lv_obj_set_style_text_color(label_task_, fg, 0);
         lv_obj_set_style_text_color(label_hint_, fg, 0);
+        if (bar_hold_ != nullptr) {
+            lv_obj_set_style_bg_color(bar_hold_, bg, 0);
+            lv_obj_set_style_bg_color(bar_hold_, fg, LV_PART_INDICATOR);
+        }
     }
 
     // Only touched regions are rewritten, so a static screen leaves LVGL
@@ -138,6 +168,22 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     }
     if (!has_frame_ || std::strcmp(frame.hint, last_frame_.hint) != 0) {
         lv_label_set_text(label_hint_, frame.hint);
+    }
+
+    // Hold progress replaces the hint line while a button is down. Both the
+    // value and the visibility are compared, so a static hold only redraws
+    // the bar when the percentage changes.
+    if (!has_frame_ || frame.hold_percent != last_frame_.hold_percent) {
+        if (frame.hold_percent > 0) {
+            lv_bar_set_value(bar_hold_, frame.hold_percent, LV_ANIM_OFF);
+            if (lv_obj_has_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_remove_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(label_hint_, LV_OBJ_FLAG_HIDDEN);
+            }
+        } else if (!lv_obj_has_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(label_hint_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     last_frame_ = frame;

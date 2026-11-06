@@ -19,8 +19,12 @@ public:
     // Called from the IRQ dispatcher when a button edge arrives.
     void onEdge(const IrqEvent &ev);
 
-    // Called periodically for debounce and long-press timing.
+    // Called periodically for debounce, long-press and chord timing.
     void tick();
+
+    // 0..1000 progress of a held button towards the long-press threshold, 0
+    // when it is not pressed. The composer draws this without owning a timer.
+    uint16_t holdPermille(size_t index) const;
 
 private:
     struct ButtonState {
@@ -35,11 +39,20 @@ private:
     static IrqResult irqHandler(void *ctx, const IrqEvent &ev);
     esp_err_t registerIrq(IrqBus &irq);
     void update(size_t index, uint32_t now_ms, bool have_raw, bool raw);
-    void emit(AppEventType type, size_t index, uint32_t now_ms);
+    void onStableDown(size_t index, uint32_t now_ms);
+    void updateChord(uint32_t now_ms);
+    void emit(AppEventType type, uint8_t source, uint32_t now_ms);
+    uint8_t heldMask() const;
 
     std::array<ButtonState, 3> buttons_{};
     AppEventBus *events_ = nullptr;
     bool use_irq_ = false;
+
+    // Chord candidate. `chord_mask_` is a bitmask of ButtonManager indices;
+    // the threshold is measured from the first button of the group.
+    uint8_t chord_mask_ = 0;
+    uint32_t chord_start_ms_ = 0;
+    bool chord_armed_ = false;
 };
 
 }  // namespace band

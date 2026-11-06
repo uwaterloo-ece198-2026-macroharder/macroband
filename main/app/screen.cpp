@@ -81,9 +81,19 @@ void composeScreen(void *ctx, UiFrame &frame)
         return;
     }
 
+    // Asleep: leave every region empty so the driver clears the labels once.
+    // Waking repaints because the composed content differs again. Real dim and
+    // panel-off are M4; M1 only blanks the frame.
+    if (screen->ui->asleep) {
+        return;
+    }
+
     const uint32_t now = nowMs();
     const SensorData data = screen->store->snapshot();
     const UiStatus status = uiStatusSnapshot();
+
+    // The driver draws the bar over the hint line while a button is held.
+    frame.hold_percent = screen->ui->hold_percent;
 
     composeStatusBar(frame.status, sizeof(frame.status), data, status);
     std::snprintf(frame.hint, sizeof(frame.hint), "O:Menu <:Next");

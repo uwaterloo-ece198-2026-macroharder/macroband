@@ -4,6 +4,7 @@
 
 #include "app/band_ui.hpp"
 #include "app/time_base.hpp"
+#include "core/ui_model.hpp"
 #include "drivers/battery.hpp"
 #include "drivers/button.hpp"
 #include "drivers/cue.hpp"
@@ -22,6 +23,8 @@ private:
     static void taskEntry(void *arg);
     void run();
     void handle(const AppEvent &ev);
+    void dispatch(UiAction action);
+    void syncUiState();
 
     AppEventBus *events_ = nullptr;
     CueEngine *cue_ = nullptr;
@@ -29,6 +32,7 @@ private:
     BandUiState *ui_state_ = nullptr;
     ButtonManager *buttons_ = nullptr;
     TimeBase *time_ = nullptr;
+    UiState ui_{};
 };
 
 }  // namespace band

@@ -14,10 +14,15 @@ enum class AppEventType : uint8_t {
     ButtonUp,
     ButtonLong,
     SensorIrq,  // source carries the sensor-specific source id (e.g. BnoIrqSource)
+    // Two or more buttons held past the long-press threshold. `source` is a
+    // bitmask of ButtonManager indices (bit0 = V, bit1 = <, bit2 = O).
+    Combo,
 };
 
 struct AppEvent {
     AppEventType type;
+    // Button index for Down/Up/Long, button bitmask for Combo, sensor source
+    // id for SensorIrq.
     uint8_t source;
     uint32_t timestamp_ms;
 };

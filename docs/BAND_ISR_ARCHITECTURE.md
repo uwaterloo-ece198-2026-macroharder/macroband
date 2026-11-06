@@ -243,7 +243,7 @@ private:
 };
 
 // main/irq/app_event.hpp
-enum class AppEventType : uint8_t { ButtonDown, ButtonUp, ButtonLong, SensorIrq };
+enum class AppEventType : uint8_t { ButtonDown, ButtonUp, ButtonLong, SensorIrq, Combo };
 struct AppEvent { AppEventType type; uint8_t source; uint32_t timestamp_ms; };
 
 // main/drivers/battery.hpp. Returns 0..100, or -1 when unknown.
@@ -420,9 +420,12 @@ Both sensor registrations use `level_latched = false`. Setting `level_latched = 
 
 - External pull-down; pressed = high.
 - **Edge IRQ is active:** `GPIO_INTR_ANYEDGE` on GPIO5/6/7, registered with `IrqBus`.
-- `ButtonManager::onEdge()` runs in `irq_task` and records the raw level and its timestamp. `app_task` calls `tick()` every ~10 ms; that advances the 25 ms debounce and 900 ms long-press FSM and emits down/up/long. Because the debounce interval can elapse at the instant of an edge, `onEdge()` can also complete a transition and emit; either way the FSM is task context, never the ISR.
+- `ButtonManager::onEdge()` runs in `irq_task` and records the raw level and its timestamp. `app_task` calls `tick()` every ~10 ms; that advances the 25 ms debounce and the button FSM and emits down/up/long/combo. Because the debounce interval can elapse at the instant of an edge, `onEdge()` can also complete a transition and emit; either way the FSM is task context, never the ISR.
 - `tick()` only reads the pins when `ButtonManager` was initialized without an `IrqBus` (the legacy polling mode).
-- Emit app-level events: `AppEventType::ButtonDown`, `ButtonUp`, `ButtonLong`.
+- Timing: 1.5 s long press (`kButtonLongPressMs`) and a 250 ms chord window (`kButtonChordWindowMs`). A press opens a chord candidate; a second button that goes down inside the window joins it, later ones start their own candidate. At 1.5 s from the first press of a group with two or more buttons still held, one `AppEventType::Combo` is emitted and the members' individual `Long` events are suppressed. A member released before the threshold drops out, so the surviving buttons keep their own long press.
+- Emit app-level events: `AppEventType::ButtonDown`, `ButtonUp`, `ButtonLong` (source = button index) and `Combo` (source = button bitmask, bit0 = V, bit1 = `<`, bit2 = O). There is no `Wake` event: the driver cannot know whether the screen is asleep, so the wake-only first press is UI state (`main/core/ui_model.cpp`).
+- `holdPermille(i)` exposes 0–1000 progress towards the threshold so the composer can draw the hold bar without owning a timer; it is read from `app_task`, not the ISR.
+- A 20 ms buzzer tick (`CueKind::Tick`) plays once per long-press or chord threshold, from `app_task`.
 - RPE follows Product Design §4.6 and Data Protocol v3: a button press logs an `activity.rpe` value on the 1–10 scale. The event layer emits the button events; the RPE value-selection state machine belongs to the app layer.
 
 ### 8.2 MAX30102

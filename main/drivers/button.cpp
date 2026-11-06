@@ -50,6 +50,9 @@ esp_err_t ButtonManager::init(AppEventBus &events, IrqBus *irq)
         state.pressed_ms = 0;
         state.long_sent = false;
     }
+    chord_mask_ = 0;
+    chord_start_ms_ = 0;
+    chord_armed_ = false;
 
     if (irq != nullptr) {
         esp_err_t err = registerIrq(*irq);
@@ -99,7 +102,11 @@ void ButtonManager::onEdge(const IrqEvent &ev)
 {
     const size_t index = static_cast<size_t>(ev.id) - static_cast<size_t>(IrqId::Button0);
     if (index < buttons_.size()) {
-        update(index, nowMs(), true, ev.level != 0);
+        const uint32_t now = nowMs();
+        update(index, now, true, ev.level != 0);
+        // A debounced transition can land exactly on an edge; run the chord and
+        // long-press resolution here too so nothing waits for the next tick.
+        updateChord(now);
     }
 }
 
@@ -115,6 +122,34 @@ void ButtonManager::tick()
             update(i, now, true, gpio_get_level(buttons_[i].pin) != 0);
         }
     }
+    updateChord(now);
+}
+
+uint16_t ButtonManager::holdPermille(size_t index) const
+{
+    if (index >= buttons_.size()) {
+        return 0;
+    }
+    const ButtonState &state = buttons_[index];
+    if (state.pin == GPIO_NUM_NC || !state.stable) {
+        return 0;
+    }
+    const uint32_t held_ms = nowMs() - state.pressed_ms;
+    if (held_ms >= kButtonLongPressMs) {
+        return 1000;
+    }
+    return static_cast<uint16_t>(held_ms * 1000u / kButtonLongPressMs);
+}
+
+uint8_t ButtonManager::heldMask() const
+{
+    uint8_t mask = 0;
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+        if (buttons_[i].stable) {
+            mask |= static_cast<uint8_t>(1u << i);
+        }
+    }
+    return mask;
 }
 
 void ButtonManager::update(size_t index, uint32_t now_ms, bool have_raw, bool raw)
@@ -134,28 +169,80 @@ void ButtonManager::update(size_t index, uint32_t now_ms, bool have_raw, bool ra
         if (state.raw) {
             state.pressed_ms = now_ms;
             state.long_sent = false;
-            emit(AppEventType::ButtonDown, index, now_ms);
+            onStableDown(index, now_ms);
+            emit(AppEventType::ButtonDown, static_cast<uint8_t>(index), now_ms);
         } else {
-            emit(AppEventType::ButtonUp, index, now_ms);
+            emit(AppEventType::ButtonUp, static_cast<uint8_t>(index), now_ms);
         }
-    }
-
-    if (state.stable && !state.long_sent &&
-        (now_ms - state.pressed_ms) >= kButtonLongPressMs) {
-        state.long_sent = true;
-        emit(AppEventType::ButtonLong, index, now_ms);
     }
 }
 
-void ButtonManager::emit(AppEventType type, size_t index, uint32_t now_ms)
+// A press opens a chord candidate. A second button that arrives inside the
+// chord window joins it; a later one starts a group of its own, so it stays an
+// independent long press.
+void ButtonManager::onStableDown(size_t index, uint32_t now_ms)
+{
+    const uint8_t bit = static_cast<uint8_t>(1u << index);
+
+    if (chord_armed_ && (now_ms - chord_start_ms_) <= kButtonChordWindowMs) {
+        // Keep only group members that are still held: a released button
+        // cannot be part of a chord.
+        const uint8_t held = static_cast<uint8_t>(heldMask() & chord_mask_);
+        chord_mask_ = static_cast<uint8_t>(held | bit);
+        if (chord_mask_ == bit) {
+            // Everyone else from the old group let go; restart the threshold
+            // from this press.
+            chord_start_ms_ = now_ms;
+        }
+        return;
+    }
+
+    chord_mask_ = bit;
+    chord_start_ms_ = now_ms;
+    chord_armed_ = true;
+}
+
+void ButtonManager::updateChord(uint32_t now_ms)
+{
+    if (chord_armed_) {
+        if ((heldMask() & chord_mask_) == 0) {
+            chord_armed_ = false;
+        } else if ((now_ms - chord_start_ms_) >= kButtonLongPressMs) {
+            const uint8_t mask = chord_mask_;
+            chord_armed_ = false;
+            const bool multiple = mask != 0 && (mask & static_cast<uint8_t>(mask - 1)) != 0;
+            // Every member must still be down; a chord that lost a button
+            // degrades to the surviving buttons' individual long presses.
+            if (multiple && (heldMask() & mask) == mask) {
+                for (size_t i = 0; i < buttons_.size(); ++i) {
+                    if ((mask & (1u << i)) != 0) {
+                        buttons_[i].long_sent = true;
+                    }
+                }
+                emit(AppEventType::Combo, mask, now_ms);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+        ButtonState &state = buttons_[i];
+        if (state.stable && !state.long_sent &&
+            (now_ms - state.pressed_ms) >= kButtonLongPressMs) {
+            state.long_sent = true;
+            emit(AppEventType::ButtonLong, static_cast<uint8_t>(i), now_ms);
+        }
+    }
+}
+
+void ButtonManager::emit(AppEventType type, uint8_t source, uint32_t now_ms)
 {
     if (events_ == nullptr) {
         return;
     }
-    AppEvent ev{type, static_cast<uint8_t>(index), now_ms};
+    AppEvent ev{type, source, now_ms};
     if (!events_->post(ev)) {
-        ESP_LOGW(TAG, "app event queue full, dropped button %u type %u",
-                 static_cast<unsigned>(index), static_cast<unsigned>(type));
+        ESP_LOGW(TAG, "app event queue full, dropped button type %u source 0x%02x",
+                 static_cast<unsigned>(type), static_cast<unsigned>(source));
     }
 }
 

@@ -77,7 +77,11 @@ inline constexpr uint32_t kImuMaxAgeMs = 500;
 inline constexpr uint32_t kPpgMaxAgeMs = 1000;
 inline constexpr uint32_t kHrMaxAgeMs = 10000;
 inline constexpr uint32_t kButtonDebounceMs = 25;
-inline constexpr uint32_t kButtonLongPressMs = 900;
+// Interaction spec §4: one 1.5 s threshold for every long action and chord.
+inline constexpr uint32_t kButtonLongPressMs = 1500;
+// A second button must go down inside this window of the first to form a
+// chord; later presses stay independent long presses.
+inline constexpr uint32_t kButtonChordWindowMs = 250;
 
 // IRQ bus. The dispatcher must not outrank sensor_task (6) or it can starve
 // the sensor read path; it only debounces edges and forwards notifications.

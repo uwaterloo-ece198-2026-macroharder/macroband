@@ -33,6 +33,13 @@ constexpr CueEngine::Step kLowBattery[] = {
     {900, 0b00, false},
 };
 
+// Long-press / chord threshold: one very short click, buzzer only. LEDs stay
+// untouched so a page-change cue cannot fight the state cues.
+constexpr CueEngine::Step kTick[] = {
+    {20, 0b00, true},
+    {20, 0b00, false},
+};
+
 uint32_t nowMs()
 {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -62,6 +69,9 @@ void CueEngine::play(CueKind kind)
             break;
         case CueKind::LowBattery:
             playPattern(kLowBattery, sizeof(kLowBattery) / sizeof(kLowBattery[0]));
+            break;
+        case CueKind::Tick:
+            playPattern(kTick, sizeof(kTick) / sizeof(kTick[0]));
             break;
     }
 }
