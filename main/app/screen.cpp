@@ -1,10 +1,12 @@
 #include "app/screen.hpp"
 
+#include <cstdarg>
 #include <cstdio>
 
 #include "app/ui_status.hpp"
 #include "config/band_config.hpp"
 #include "config/ui_config.hpp"
+#include "esp_app_desc.h"
 #include "esp_timer.h"
 
 namespace band {
@@ -15,17 +17,113 @@ uint32_t nowMs()
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
 }
 
+void formatBattery(char *out, size_t len, const BatteryState &battery)
+{
+    if (battery.percent >= 0) {
+        std::snprintf(out, len, "%d%%", static_cast<int>(battery.percent));
+        return;
+    }
+    std::snprintf(out, len, "%s", ui_cfg::kUnknownNumber);
+}
+
+void formatBand(char *out, size_t len, const UiStatus &status)
+{
+    if (!status.hasBandNumber()) {
+        std::snprintf(out, len, "Band %s", ui_cfg::kUnknownId);
+        return;
+    }
+    std::snprintf(out, len, "Band %04u", static_cast<unsigned>(status.band_number));
+}
+
+const char *contactName(ContactState contact)
+{
+    switch (contact) {
+        case ContactState::Good: return "Good";
+        case ContactState::Weak: return "Weak";
+        case ContactState::None: return "None";
+    }
+    return "None";
+}
+
 // 128 px / 8 px per glyph = 16 characters per line. Keep every line inside
 // that so LVGL does not clip a value away from its label.
 void composeStatusBar(char *out, size_t len, const SensorData &data, const UiStatus &status)
 {
-    char battery[8] = "--%";
-    if (data.battery.percent >= 0) {
-        std::snprintf(battery, sizeof(battery), "%d%%", static_cast<int>(data.battery.percent));
-    }
+    char battery[8]{};
+    formatBattery(battery, sizeof(battery), data.battery);
     std::snprintf(out, len, "BT%c Wi%c%9s", status.bt_up ? '+' : '-',
                   status.wifi_up ? '+' : '-', battery);
 }
+
+// Hint bar: one slot per physical button, V left, O centre, `<` right.
+void setHint(UiFrame &frame, const ui_cfg::HintSet &hint)
+{
+    std::snprintf(frame.hint_left, sizeof(frame.hint_left), "%s", hint.left);
+    std::snprintf(frame.hint_center, sizeof(frame.hint_center), "%s", hint.center);
+    std::snprintf(frame.hint_right, sizeof(frame.hint_right), "%s", hint.right);
+}
+
+// ---------------------------------------------------------------------------
+// Lists. The main region shows kListRows rows at a time, one label per row, so
+// the driver can invert the selected one instead of prefixing a marker.
+// ---------------------------------------------------------------------------
+
+struct RowList {
+    static constexpr uint8_t kMaxRows = kUiMenuRowCount;
+
+    // 15 characters: the arrow of the row labels stops at the 4 px scrollbar
+    // column, so a 16th glyph would be clipped mid-pixel.
+    char text[kMaxRows][ui_cfg::kLineChars]{};
+    uint8_t count = 0;
+
+    void addf(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+    {
+        if (count >= kMaxRows) {
+            return;
+        }
+        va_list args;
+        va_start(args, fmt);
+        std::vsnprintf(text[count], sizeof(text[count]), fmt, args);
+        va_end(args);
+        ++count;
+    }
+};
+
+void writeRows(UiFrame &frame, const RowList &rows, uint8_t index, uint8_t top)
+{
+    if (rows.count == 0) {
+        return;
+    }
+
+    // The app writes the mirror field by field, so a torn read can pair a new
+    // screen with the previous screen's cursor. Clamp instead of blanking.
+    if (index >= rows.count) {
+        index = static_cast<uint8_t>(rows.count - 1);
+    }
+    const uint8_t max_top =
+        rows.count > ui_cfg::kListRows ? static_cast<uint8_t>(rows.count - ui_cfg::kListRows) : 0;
+    if (top > max_top) {
+        top = max_top;
+    }
+
+    frame.selected_row = static_cast<int8_t>(index - top);
+    // Scrollbar input: total rows and first visible row. The driver hides the
+    // bar when everything fits.
+    frame.scroll_top = top;
+    frame.scroll_count = rows.count;
+
+    for (uint8_t row = 0; row < ui_cfg::kListRows; ++row) {
+        const uint16_t line = static_cast<uint16_t>(top) + row;
+        if (line >= rows.count) {
+            break;
+        }
+        std::snprintf(frame.rows[row], sizeof(frame.rows[row]), "%s", rows.text[line]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Home
+// ---------------------------------------------------------------------------
 
 void composeHeartRate(UiFrame &frame, const SensorData &data, uint32_t now_ms, bool ppg_ready)
 {
@@ -61,14 +159,228 @@ void composeReps(UiFrame &frame)
 
 void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &status)
 {
-    char battery[8] = "--%";
-    if (data.battery.percent >= 0) {
-        std::snprintf(battery, sizeof(battery), "%d%%", static_cast<int>(data.battery.percent));
-    }
+    char battery[8]{};
+    char band[12]{};
+    formatBattery(battery, sizeof(battery), data.battery);
+    formatBand(band, sizeof(band), status);
+
+    const char *participant = status.hasParticipant() ? status.participant : ui_cfg::kUnknownId;
     // Identity, participant code and signal quality have no producers yet.
-    std::snprintf(frame.main, sizeof(frame.main), "Band ----\nP ----  BT%c Wi%c\nBAT %s",
-                  status.bt_up ? '+' : '-', status.wifi_up ? '+' : '-', battery);
+    // %.5s keeps "P <code>  BT+ Wi-" inside 16 glyphs; longer codes are
+    // abbreviated rather than clipped.
+    std::snprintf(frame.main, sizeof(frame.main), "%s\nP %.5s  BT%c Wi%c\nBAT %s", band,
+                  participant, status.bt_up ? '+' : '-', status.wifi_up ? '+' : '-',
+                  battery);
     std::snprintf(frame.task, sizeof(frame.task), "HR signal: --");
+}
+
+void composeHome(UiFrame &frame, const SensorData &data, const UiStatus &status,
+                 uint32_t now_ms, bool ppg_ready, uint8_t page)
+{
+    setHint(frame, ui_cfg::kHintHome);
+
+    switch (page % ui_cfg::kHomePageCount) {
+        case 0:
+            composeHeartRate(frame, data, now_ms, ppg_ready);
+            break;
+        case 1:
+            composeAssignment(frame);
+            break;
+        case 2:
+            composeReps(frame);
+            break;
+        default:
+            composeStatusPage(frame, data, status);
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu and its sub-screens
+// ---------------------------------------------------------------------------
+
+void composeMenu(UiFrame &frame, const BandUiState &ui)
+{
+    static constexpr const char *kLabels[kUiMenuRowCount] = {
+        " Rate effort", " I'm resting", " Call instr.", " Connection",
+        " Settings",    " About",       " Diagnostics",
+    };
+
+    RowList rows;
+    for (const char *label : kLabels) {
+        rows.addf("%s", label);
+    }
+    writeRows(frame, rows, ui.list_index, ui.list_top);
+    std::snprintf(frame.task, sizeof(frame.task), "Menu");
+    setHint(frame, ui_cfg::kHintList);
+}
+
+void composeConnection(UiFrame &frame, const BandUiState &ui, const UiStatus &status)
+{
+    char band[12]{};
+    formatBand(band, sizeof(band), status);
+
+    RowList rows;
+    rows.addf("%s", band);
+    rows.addf("BT %c", status.bt_up ? '+' : '-');
+    // The peer and the pairing stack have no producer yet.
+    rows.addf("Peer %s", ui_cfg::kUnknownId);
+    rows.addf("Re-pair %s", ui_cfg::kNotAvailable);
+
+    writeRows(frame, rows, ui.list_index, ui.list_top);
+    std::snprintf(frame.task, sizeof(frame.task), "Connection");
+    setHint(frame, ui_cfg::kHintList);
+}
+
+void composeSettings(UiFrame &frame, const BandUiState &ui)
+{
+    RowList rows;
+    rows.addf("Buzzer %s", ui.buzzer_on ? "On" : "Off");
+    // The SSD1306 has no backlight control on this board.
+    rows.addf("Brightness %s", ui_cfg::kNotAvailable);
+
+    writeRows(frame, rows, ui.list_index, ui.list_top);
+    std::snprintf(frame.task, sizeof(frame.task), "Settings");
+    setHint(frame, ui_cfg::kHintList);
+}
+
+void composeAbout(UiFrame &frame, const UiStatus &status)
+{
+    char band[12]{};
+    formatBand(band, sizeof(band), status);
+
+    const esp_app_desc_t *app = esp_app_get_description();
+    const char *version = (app != nullptr && app->version[0] != '\0')
+                              ? app->version
+                              : ui_cfg::kUnknownNumber;
+
+    std::snprintf(frame.main, sizeof(frame.main), "MacroBand\n%s\n%s", version, band);
+    std::snprintf(frame.task, sizeof(frame.task), "About");
+    setHint(frame, ui_cfg::kHintAbout);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+void buildImuRows(RowList &rows, const SensorData &data, uint32_t now_ms, bool imu_ready)
+{
+    const bool ok = imu_ready && data.imu.sample.valid &&
+                    freshFor(data.imu.updated_ms, now_ms, kImuMaxAgeMs);
+    const ImuSample &sample = data.imu.sample;
+
+    char yaw[8]{};
+    char roll[8]{};
+    char pitch[8]{};
+    char temperature[8]{};
+    char calibration[12]{};
+
+    if (ok) {
+        std::snprintf(yaw, sizeof(yaw), "%.0f", static_cast<double>(sample.yaw));
+        std::snprintf(roll, sizeof(roll), "%.0f", static_cast<double>(sample.roll));
+        std::snprintf(pitch, sizeof(pitch), "%.0f", static_cast<double>(sample.pitch));
+        std::snprintf(temperature, sizeof(temperature), "%.0f",
+                      static_cast<double>(sample.temperature));
+        std::snprintf(calibration, sizeof(calibration), "%u/%u/%u",
+                      static_cast<unsigned>(sample.calib_sys),
+                      static_cast<unsigned>(sample.calib_gyro),
+                      static_cast<unsigned>(sample.calib_accel));
+    } else {
+        std::snprintf(yaw, sizeof(yaw), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(roll, sizeof(roll), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(pitch, sizeof(pitch), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(temperature, sizeof(temperature), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(calibration, sizeof(calibration), "%s", ui_cfg::kUnknownNumber);
+    }
+
+    rows.addf("Yaw %5s", yaw);
+    rows.addf("Roll %5s", roll);
+    rows.addf("Pitch %5s", pitch);
+    rows.addf("Temp %4sC", temperature);
+    rows.addf("Cal %s", calibration);
+}
+
+void buildOximeterRows(RowList &rows, const SensorData &data, uint32_t now_ms, bool ppg_ready)
+{
+    const bool hr_ok = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs);
+    const bool ppg_ok = ppg_ready && freshFor(data.ppg.updated_ms, now_ms, kPpgMaxAgeMs);
+
+    char bpm[8]{};
+    char ir[12]{};
+    char perfusion[8]{};
+    const char *contact = ui_cfg::kUnknownNumber;
+
+    if (hr_ok) {
+        std::snprintf(bpm, sizeof(bpm), "%u", static_cast<unsigned>(data.hr.reading.bpm));
+        contact = contactName(data.hr.reading.contact);
+        std::snprintf(perfusion, sizeof(perfusion), "%u.%u%%",
+                      static_cast<unsigned>(data.hr.reading.perfusion_permille / 10),
+                      static_cast<unsigned>(data.hr.reading.perfusion_permille % 10));
+    } else {
+        std::snprintf(bpm, sizeof(bpm), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(perfusion, sizeof(perfusion), "%s", ui_cfg::kUnknownNumber);
+    }
+
+    if (ppg_ok) {
+        std::snprintf(ir, sizeof(ir), "%lu",
+                      static_cast<unsigned long>(data.ppg.reading.ir));
+    } else {
+        std::snprintf(ir, sizeof(ir), "%s", ui_cfg::kUnknownNumber);
+    }
+
+    rows.addf("BPM %s", bpm);
+    rows.addf("IR %s", ir);
+    rows.addf("Contact %s", contact);
+    rows.addf("PI %s", perfusion);
+}
+
+void buildLedRows(RowList &rows)
+{
+    static constexpr const char *kPatterns[kUiLedPatternCount] = {
+        "Alt",
+        "Strobe",
+        "Solid",
+        "Off",
+    };
+    for (const char *pattern : kPatterns) {
+        rows.addf("%s", pattern);
+    }
+}
+
+void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData &data,
+                        uint32_t now_ms, bool imu_ready, bool ppg_ready)
+{
+    const uint8_t page = static_cast<uint8_t>(ui.diag_page % kUiDiagPageCount);
+    RowList rows;
+
+    switch (static_cast<UiDiagPage>(page)) {
+        case UiDiagPage::Imu:
+            buildImuRows(rows, data, now_ms, imu_ready);
+            break;
+        case UiDiagPage::Oximeter:
+            buildOximeterRows(rows, data, now_ms, ppg_ready);
+            break;
+        case UiDiagPage::LedTest:
+            buildLedRows(rows);
+            break;
+    }
+
+    writeRows(frame, rows, ui.list_index, ui.list_top);
+
+    // The task line carries the page identity, which the rows cannot show.
+    static constexpr const char *kPageNames[kUiDiagPageCount] = {"IMU", "Oxy", "LED"};
+    if (static_cast<UiDiagPage>(page) == UiDiagPage::LedTest) {
+        static constexpr const char *kPatterns[kUiLedPatternCount] = {
+            "Alt", "Strobe", "Solid", "Off",
+        };
+        std::snprintf(frame.task, sizeof(frame.task), "LED %u/%u %s",
+                      static_cast<unsigned>(page + 1), static_cast<unsigned>(kUiDiagPageCount),
+                      kPatterns[ui.led_pattern % kUiLedPatternCount]);
+    } else {
+        std::snprintf(frame.task, sizeof(frame.task), "%s %u/%u", kPageNames[page],
+                      static_cast<unsigned>(page + 1), static_cast<unsigned>(kUiDiagPageCount));
+    }
+    setHint(frame, ui_cfg::kHintDiag);
 }
 
 }  // namespace
@@ -91,25 +403,31 @@ void composeScreen(void *ctx, UiFrame &frame)
     const uint32_t now = nowMs();
     const SensorData data = screen->store->snapshot();
     const UiStatus status = uiStatusSnapshot();
+    const BandUiState &ui = *screen->ui;
 
     // The driver draws the bar over the hint line while a button is held.
-    frame.hold_percent = screen->ui->hold_percent;
+    frame.hold_percent = ui.hold_percent;
 
     composeStatusBar(frame.status, sizeof(frame.status), data, status);
-    std::snprintf(frame.hint, sizeof(frame.hint), "O:Menu <:Next");
 
-    switch (screen->ui->home_page % ui_cfg::kHomePageCount) {
-        case 0:
-            composeHeartRate(frame, data, now, screen->ppg_ready);
+    switch (static_cast<UiScreen>(ui.screen)) {
+        case UiScreen::Home:
+            composeHome(frame, data, status, now, screen->ppg_ready, ui.home_page);
             break;
-        case 1:
-            composeAssignment(frame);
+        case UiScreen::Menu:
+            composeMenu(frame, ui);
             break;
-        case 2:
-            composeReps(frame);
+        case UiScreen::Connection:
+            composeConnection(frame, ui, status);
             break;
-        default:
-            composeStatusPage(frame, data, status);
+        case UiScreen::Settings:
+            composeSettings(frame, ui);
+            break;
+        case UiScreen::About:
+            composeAbout(frame, status);
+            break;
+        case UiScreen::Diagnostics:
+            composeDiagnostics(frame, ui, data, now, screen->imu_ready, screen->ppg_ready);
             break;
     }
 }

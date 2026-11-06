@@ -21,6 +21,19 @@ const char *bnoSourceName(uint8_t source)
     }
 }
 
+const char *screenName(UiScreen screen)
+{
+    switch (screen) {
+        case UiScreen::Home: return "home";
+        case UiScreen::Menu: return "menu";
+        case UiScreen::Connection: return "connection";
+        case UiScreen::Settings: return "settings";
+        case UiScreen::About: return "about";
+        case UiScreen::Diagnostics: return "diagnostics";
+    }
+    return "?";
+}
+
 uint32_t nowMs()
 {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
@@ -34,17 +47,22 @@ static_assert(kUiChordWindowMs == kButtonChordWindowMs,
 }  // namespace
 
 esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
-                        BandUiState &ui_state, ButtonManager &buttons, TimeBase &time)
+                        BandUiState &ui_state, StatusLeds &leds, ButtonManager &buttons,
+                        TimeBase &time)
 {
     events_ = &events;
     cue_ = &cue;
     battery_ = &battery;
     ui_state_ = &ui_state;
+    leds_ = &leds;
     buttons_ = &buttons;
     time_ = &time;
 
     ui_ = UiState{};
     ui_.last_input_ms = nowMs();
+    if (cue_ != nullptr) {
+        cue_->setBuzzerEnabled(ui_.buzzer_on);
+    }
     syncUiState();
 
     ESP_LOGI(TAG, "app initialized, battery=%d%%", battery_->readPercent());
@@ -89,6 +107,8 @@ void BandApp::run()
         if (cue_ != nullptr) {
             cue_->tick();
         }
+
+        serviceLedTest(nowMs());
     }
 }
 
@@ -115,8 +135,15 @@ void BandApp::handle(const AppEvent &ev)
         cue_->play(CueKind::Tick);
     }
 
+    const UiScreen before = uiScreen(ui_);
     dispatch(uiHandle(ui_, UiInput{kind, ev.source, ev.timestamp_ms}));
     syncUiState();
+
+    // Navigation is silent on purpose; the screen is the feedback. Log the
+    // transition so a display-less bring-up can still follow the stack.
+    if (uiScreen(ui_) != before) {
+        ESP_LOGI(TAG, "screen %s", screenName(uiScreen(ui_)));
+    }
 }
 
 void BandApp::dispatch(UiAction action)
@@ -138,12 +165,72 @@ void BandApp::dispatch(UiAction action)
         case UiAction::Cancel:
             ESP_LOGI(TAG, "cancel -> home");
             break;
+        case UiAction::ToggleBuzzer:
+            if (cue_ != nullptr) {
+                cue_->setBuzzerEnabled(ui_.buzzer_on);
+            }
+            ESP_LOGI(TAG, "buzzer %s", ui_.buzzer_on ? "on" : "off");
+            break;
+        case UiAction::ApplyLedPattern:
+            ESP_LOGI(TAG, "led test pattern %u", static_cast<unsigned>(ui_.led_pattern));
+            break;
         case UiAction::Placeholder:
-            ESP_LOGI(TAG, "combo has no binding yet");
+            ESP_LOGI(TAG, "not implemented yet (%s)",
+                     screenName(uiScreen(ui_)));
             break;
         case UiAction::None:
             break;
     }
+}
+
+void BandApp::serviceLedTest(uint32_t now_ms)
+{
+    if (leds_ == nullptr) {
+        return;
+    }
+    // A cue owns the LEDs while it plays; the test resumes when it finishes.
+    if (cue_ != nullptr && cue_->active()) {
+        return;
+    }
+
+    const bool on_page = !ui_.asleep && uiScreen(ui_) == UiScreen::Diagnostics &&
+                         ui_.diag_page == static_cast<uint8_t>(UiDiagPage::LedTest);
+    if (!on_page) {
+        if (led_test_) {
+            led_test_ = false;
+            leds_->off();
+        }
+        return;
+    }
+
+    if (!led_test_) {
+        led_test_ = true;
+        led_step_ms_ = now_ms;
+        led_on_ = false;
+    }
+
+    switch (static_cast<UiLedPattern>(ui_.led_pattern)) {
+        case UiLedPattern::Alt:
+            if (now_ms - led_step_ms_ >= 120) {
+                led_step_ms_ = now_ms;
+                led_on_ = !led_on_;
+            }
+            break;
+        case UiLedPattern::Strobe:
+            if (now_ms - led_step_ms_ >= 60) {
+                led_step_ms_ = now_ms;
+                led_on_ = !led_on_;
+            }
+            break;
+        case UiLedPattern::Solid:
+            led_on_ = true;
+            break;
+        case UiLedPattern::Off:
+            led_on_ = false;
+            break;
+    }
+
+    leds_->setMask(led_on_ ? 0b11 : 0b00);
 }
 
 void BandApp::syncUiState()
@@ -152,9 +239,17 @@ void BandApp::syncUiState()
         return;
     }
 
+    const UiScreen screen = uiScreen(ui_);
+    const uint8_t slot = static_cast<uint8_t>(screen);
     ui_state_->home_page = ui_.home_page;
+    ui_state_->screen = slot;
+    ui_state_->list_index = ui_.list_index[slot];
+    ui_state_->list_top = ui_.list_top[slot];
+    ui_state_->diag_page = ui_.diag_page;
+    ui_state_->led_pattern = ui_.led_pattern;
     ui_state_->asleep = ui_.asleep;
     ui_state_->locked = ui_.locked;
+    ui_state_->buzzer_on = ui_.buzzer_on;
 
     // The longest hold drives the one progress bar, so a chord shows a single
     // growing bar instead of two overlapping ones.

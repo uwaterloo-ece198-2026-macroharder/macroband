@@ -153,7 +153,7 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(err));
     }
 
-    ESP_ERROR_CHECK(app.init(events, cue, hub.battery(), ui_state, buttons, time));
+    ESP_ERROR_CHECK(app.init(events, cue, hub.battery(), ui_state, leds, buttons, time));
     ESP_ERROR_CHECK(app.start(5, 4096));
 
     // Start the dispatcher last: both consumer tasks now exist, and any edges

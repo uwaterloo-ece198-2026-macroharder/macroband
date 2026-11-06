@@ -550,8 +550,10 @@ public:
 - Priority: over-zone / ease-off > assignment > low battery.
 - A higher-priority cue preempts; a lower-priority cue is queued or dropped according to policy. `CueEngine::play()` currently replaces the active pattern, so this priority policy is not enforced yet.
 - No `vTaskDelay` inside a handler. The pattern engine advances on app-task ticks.
+- `setBuzzerEnabled()` is the participant-facing mute (Menu → Settings). It gates operation sounds only: `OverZone` and `LowBattery` are safety cues and stay audible. The setting is not persisted yet.
 - LEDs are **active-high** (LED1 GPIO2, LED2 GPIO3). The working buzzer is a passive piezo on GPIO4, driven by LEDC at 2.7 kHz.
-- The OLED is an **SSD1306** at `0x3C` or `0x3D` on the shared I2C bus. `lvgl_task` composes a `UiFrame` (status/main/task/hint) from a sensor snapshot and performs the panel I2C flush under the bus mutex. Never write I2C from `irq_task`.
+- The LED test under Menu → Diagnostics is a bring-up aid: while that page is open and no cue is active, `app_task` drives the two LEDs directly (Alt 120 ms, Strobe 60 ms, Solid, Off) and releases them when the page closes. The list cursor is the running pattern, so `V` applies immediately; there is no confirm press.
+- The OLED is an **SSD1306** at `0x3C` or `0x3D` on the shared I2C bus. `lvgl_task` composes a `UiFrame` (status/main/task/hints) from a sensor snapshot and performs the panel I2C flush under the bus mutex. Never write I2C from `irq_task`.
 
 ---
 
@@ -670,20 +672,21 @@ public:
 | `main/drivers/bno055.cpp` | BNO055 reset, NDOF config, INT config, sample read. |
 | `main/drivers/max30102.cpp` | MAX30102 reset/FIFO/SpO2 config, FIFO drain. |
 | `main/drivers/ssd1306.cpp` | `esp_lcd` SSD1306 panel + raw 8×8 text helpers. |
-| `main/drivers/display_ui.cpp` | LVGL 9.2 display, I1 flush, four region labels (status/main/task/hint); owns `lvgl_task` and the SSD1306 panel write. |
+| `main/drivers/display_ui.cpp` | LVGL 9.2 display, I1 flush, three region labels (status/main/task) plus three hint slots (V left, O centre, `<` right), one label per list row (the selected row is an inverted band) and a 4 px scrollbar with a 2 px thumb; owns `lvgl_task` and the SSD1306 panel write. |
 | `main/drivers/font8x8_basic.hpp` | Public-domain 8×8 font used by the raw text helper. |
 | `main/drivers/heart_rate.cpp` | `esp_health` HR algorithm wrapper. |
 | `main/drivers/battery.hpp` | Battery abstraction; unknown default. |
-| `main/app/band_ui.hpp` | Shared mode/pattern state between app and sensor tasks. |
+| `main/app/band_ui.hpp` | One-way `BandUiState` mirror (screen, list cursor, Home page, Diagnostics page, LED pattern, hold progress, sleep/lock, buzzer) read by the composer; the authoritative state is `UiState`. |
+| `main/core/ui_model.cpp` | Pure UI state machine: screen stack, per-screen list cursors, pager, lock/sleep, gesture mapping. Host-testable. |
 | `main/app/sensor_hub.cpp` | Sensor task: IRQ-driven reads with a 30 ms fallback, HR processing, publishes into `SensorStore`. |
 | `main/app/sensor_state.hpp/.cpp` | `SensorStore`: per-group `portMUX` locks, `SensorData` value snapshots, staleness helpers. |
-| `main/app/screen.cpp` | `DisplayUi` composer: formats the four regions from a sensor snapshot, no driver access. |
-| `main/app/ui_status.cpp` | Link state for the status bar, written by BLE/Wi-Fi and read by the composer. |
+| `main/app/screen.cpp` | `DisplayUi` composer: formats the four regions per screen (Home pages, Menu and sub-screens, Diagnostics lists) from a sensor/status snapshot, no driver access. |
+| `main/app/ui_status.cpp` | Link state for the status bar plus the band-number/participant identity slots, written by BLE/Wi-Fi/pairing and read by the composer. |
 | `main/app/time_base.cpp` | Clock glue: boot id from the RNG, build-timestamp bootstrap, system-clock steps. |
 | `main/app/ble_service.cpp` | BLE peripheral: GATT service (frames/ack/time/command), JSON frame producer, host relay transport. |
 | `main/app/net_task.cpp` | Wi-Fi station lifecycle, reconnect backoff, boot AP scan dump, `GET /api/time` sync, SNTP fallback. |
 | `main/core/clock.cpp` | Monotonic→epoch mapping, slew/step discipline, 63-bit boot id. Host-testable. |
-| `main/app/band_app.cpp` | App task: button debounce tick, mode switching, RPE hook, cue tick, clock slew tick. |
+| `main/app/band_app.cpp` | App task: button debounce tick, `AppEvent -> UiInput -> UiModel`, `UiAction` dispatch, `BandUiState` mirror, cue tick, LED test service, clock slew tick. |
 
 Dependencies (`main/idf_component.yml`):
 

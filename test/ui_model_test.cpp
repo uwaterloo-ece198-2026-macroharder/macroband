@@ -66,6 +66,51 @@ UiInput combo(uint8_t mask, uint32_t now_ms)
     return UiInput{UiInputKind::Combo, mask, now_ms};
 }
 
+// Drives a full short press (down + release) and drops the returned action.
+void shortPress(UiState &state, uint8_t source, uint32_t now_ms)
+{
+    band::uiHandle(state, down(source, now_ms));
+    band::uiHandle(state, up(source, now_ms + 50));
+}
+
+// A short `O` and the action it resolves on release.
+UiAction activate(UiState &state, uint32_t now_ms)
+{
+    band::uiHandle(state, down(kOk, now_ms));
+    return band::uiHandle(state, up(kOk, now_ms + 50));
+}
+
+// A short `V` and the action it resolves on release.
+UiAction pressV(UiState &state, uint32_t now_ms)
+{
+    band::uiHandle(state, down(kV, now_ms));
+    return band::uiHandle(state, up(kV, now_ms + 50));
+}
+
+uint8_t &indexOf(UiState &state, band::UiScreen screen)
+{
+    return state.list_index[static_cast<uint8_t>(screen)];
+}
+
+uint8_t &topOf(UiState &state, band::UiScreen screen)
+{
+    return state.list_top[static_cast<uint8_t>(screen)];
+}
+
+void openMenu(UiState &state, uint32_t now_ms)
+{
+    shortPress(state, kOk, now_ms);
+}
+
+void moveTo(UiState &state, band::UiScreen screen, uint8_t row, uint32_t now_ms)
+{
+    for (uint8_t guard = 0; guard < band::kUiMenuRowCount && indexOf(state, screen) != row;
+         ++guard) {
+        shortPress(state, kV, now_ms);
+        now_ms += 100;
+    }
+}
+
 void testPageWrap()
 {
     UiState state;
@@ -247,6 +292,218 @@ void testRestingSurvivesLock()
     expect(state.resting, "resting unchanged by a locked press");
 }
 
+void testMenuOpensAndCloses()
+{
+    UiState state;
+    expect(band::uiHandle(state, down(kOk, 1'000)) == UiAction::None, "O waits for release");
+    expectEq(state.home_page, 0, "O down does not page");
+    expect(band::uiHandle(state, up(kOk, 1'050)) == UiAction::None, "O opens silently");
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "O on Home opens the Menu");
+    expectEq(state.home_page, 0, "opening the menu does not page");
+
+    expect(band::uiHandle(state, down(kNext, 2'000)) == UiAction::None, "< waits for release");
+    expect(band::uiHandle(state, up(kNext, 2'050)) == UiAction::None, "< pops the menu");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "back returns to Home");
+}
+
+void testListScrollWraps()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    const auto menu = band::UiScreen::Menu;
+    expectEq(indexOf(state, menu), 0, "menu starts on the first row");
+
+    for (uint8_t i = 1; i < band::kUiMenuRowCount; ++i) {
+        shortPress(state, kV, 2'000 + i * 100);
+        expectEq(indexOf(state, menu), i, "V moves the menu selection down");
+    }
+    expectEq(topOf(state, menu), band::kUiMenuRowCount - band::kUiListRows,
+             "the window follows the selection to the bottom");
+
+    shortPress(state, kV, 3'000);
+    expectEq(indexOf(state, menu), 0, "the selection wraps to the first row");
+    expectEq(topOf(state, menu), 0, "the window wraps with the selection");
+}
+
+void testMenuActivation()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    const auto menu = band::UiScreen::Menu;
+
+    // Rate effort: the RPE state machine is M3.
+    expect(activate(state, 2'000) == UiAction::Placeholder,
+           "rate effort is a placeholder");
+    expect(band::uiScreen(state) == menu, "a placeholder keeps the menu open");
+
+    // I'm resting toggles the local flag (upload is a placeholder).
+    moveTo(state, menu, 1, 2'100);
+    expect(activate(state, 2'200) == UiAction::ToggleResting, "menu row 2 toggles resting");
+    expect(state.resting, "resting on");
+    expect(activate(state, 2'300) == UiAction::ToggleResting, "menu row 2 toggles back");
+    expect(!state.resting, "resting off");
+
+    // Call instructor.
+    moveTo(state, menu, 2, 2'400);
+    expect(activate(state, 2'500) == UiAction::CallInstructor, "menu row 3 calls");
+
+    // The sub-screens open on their first row.
+    moveTo(state, menu, 3, 2'600);
+    expect(activate(state, 2'700) == UiAction::None, "Connection opens silently");
+    expect(band::uiScreen(state) == band::UiScreen::Connection, "menu row 4 pushes Connection");
+    shortPress(state, kNext, 2'800);
+    expect(band::uiScreen(state) == menu, "back pops to the menu");
+    expectEq(indexOf(state, menu), 3, "the menu cursor is preserved");
+
+    moveTo(state, menu, 4, 2'900);
+    expect(activate(state, 3'000) == UiAction::None, "Settings opens silently");
+    expect(band::uiScreen(state) == band::UiScreen::Settings, "menu row 5 pushes Settings");
+    shortPress(state, kNext, 3'100);
+    expect(band::uiScreen(state) == menu, "back pops Settings");
+
+    moveTo(state, menu, 5, 3'200);
+    expect(activate(state, 3'300) == UiAction::None, "About opens silently");
+    expect(band::uiScreen(state) == band::UiScreen::About, "menu row 6 pushes About");
+    shortPress(state, kNext, 3'400);
+    expect(band::uiScreen(state) == menu, "back pops About");
+
+    moveTo(state, menu, 6, 3'500);
+    expect(activate(state, 3'600) == UiAction::None, "Diagnostics opens silently");
+    expect(band::uiScreen(state) == band::UiScreen::Diagnostics,
+           "menu row 7 pushes Diagnostics");
+}
+
+void testConnectionRows()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 3, 1'100);
+    activate(state, 1'200);
+    const auto connection = band::UiScreen::Connection;
+
+    expect(activate(state, 1'300) == UiAction::None, "the band id row is informational");
+    moveTo(state, connection, 1, 1'400);
+    expect(activate(state, 1'500) == UiAction::None, "the Bluetooth row is informational");
+    moveTo(state, connection, 2, 1'600);
+    expect(activate(state, 1'700) == UiAction::None, "the peer row is informational");
+    moveTo(state, connection, 3, 1'800);
+    expect(activate(state, 1'900) == UiAction::Placeholder,
+           "re-pair has no pairing stack yet");
+}
+
+void testSettingsBuzzer()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 4, 1'100);
+    activate(state, 1'200);
+    const auto settings = band::UiScreen::Settings;
+    expect(band::uiScreen(state) == settings, "Settings is open");
+    expect(state.buzzer_on, "the buzzer starts on");
+
+    expect(activate(state, 1'300) == UiAction::ToggleBuzzer, "O mutes the buzzer");
+    expect(!state.buzzer_on, "buzzer off");
+    expect(activate(state, 1'400) == UiAction::ToggleBuzzer, "O unmutes the buzzer");
+    expect(state.buzzer_on, "buzzer on");
+
+    moveTo(state, settings, 1, 1'500);
+    expect(activate(state, 1'600) == UiAction::Placeholder,
+           "brightness has no backlight control");
+
+    shortPress(state, kNext, 1'700);
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "back pops Settings");
+    expectEq(indexOf(state, band::UiScreen::Menu), 4, "the menu cursor is preserved");
+}
+
+void testAboutIsFixed()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 5, 1'100);
+    activate(state, 1'200);
+    expect(band::uiScreen(state) == band::UiScreen::About, "About is open");
+
+    expect(activate(state, 1'300) == UiAction::None, "O does nothing on About");
+    shortPress(state, kV, 1'400);
+    expect(band::uiScreen(state) == band::UiScreen::About, "V does nothing on About");
+
+    shortPress(state, kNext, 1'500);
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "< leaves About");
+}
+
+void testDiagnosticsPager()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 6, 1'100);
+    activate(state, 1'200);
+    const auto diag = band::UiScreen::Diagnostics;
+    expect(band::uiScreen(state) == diag, "Diagnostics is open");
+    expectEq(state.diag_page, 0, "Diagnostics opens on the IMU page");
+
+    // V scrolls the rows of the current page and wraps.
+    for (uint8_t i = 1; i < band::kUiDiagRowCounts[0]; ++i) {
+        shortPress(state, kV, 1'300 + i * 100);
+        expectEq(indexOf(state, diag), i, "V scrolls the IMU rows");
+    }
+    shortPress(state, kV, 1'900);
+    expectEq(indexOf(state, diag), 0, "IMU rows wrap");
+
+    // O changes pages; a new page starts on its first row.
+    expect(activate(state, 2'000) == UiAction::None, "O changes page silently");
+    expectEq(state.diag_page, 1, "O moves to the oximeter page");
+    expectEq(indexOf(state, diag), 0, "a page change resets the cursor");
+    activate(state, 2'100);
+    expectEq(state.diag_page, 2, "O moves to the LED page");
+    expectEq(indexOf(state, diag), 0, "the LED page opens on the applied pattern");
+
+    // The LED page has no confirm step: V selects and applies in one go.
+    expect(pressV(state, 2'200) == UiAction::ApplyLedPattern,
+           "V applies the next LED pattern");
+    expectEq(indexOf(state, diag), 1, "the cursor moved");
+    expectEq(state.led_pattern, 1, "the applied pattern follows the cursor");
+
+    // Leaving and returning selects the running pattern, not row 0.
+    activate(state, 2'300);  // IMU
+    activate(state, 2'400);  // Oximeter
+    activate(state, 2'500);  // LED
+    expectEq(state.diag_page, 2, "pages wrap back to the LED page");
+    expectEq(indexOf(state, diag), 1, "the page reopens on the applied pattern");
+
+    // < backs out to the Menu instead of paging.
+    shortPress(state, kNext, 2'600);
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "< leaves Diagnostics");
+    expectEq(state.diag_page, 2, "backing out keeps the page for next time");
+
+    // Reopening Diagnostics starts from the IMU page again.
+    activate(state, 2'700);
+    expectEq(state.diag_page, 0, "Diagnostics reopens on the IMU page");
+}
+
+void testLongCancelPopsEverything()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 6, 1'100);
+    activate(state, 1'200);
+    state.home_page = 3;
+
+    expect(band::uiHandle(state, longPress(kNext, 2'000)) == UiAction::Cancel,
+           "long < cancels from a sub-screen");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "cancel returns Home");
+    expectEq(state.home_page, 0, "cancel resets the Home pager");
+}
+
+void testLockBlocksMenu()
+{
+    UiState state;
+    expect(band::uiHandle(state, combo(0b011, 1'000)) == UiAction::ToggleLock, "V+< locks");
+    expect(activate(state, 2'000) == UiAction::None, "O is ignored while locked");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "locked O does not open the menu");
+    shortPress(state, kV, 2'100);
+    expectEq(state.home_page, 0, "locked V does not page");
+}
+
 }  // namespace
 
 int main()
@@ -262,6 +519,15 @@ int main()
     testSleepTimeout();
     testInputResetsTimerWithoutWake();
     testRestingSurvivesLock();
+    testMenuOpensAndCloses();
+    testListScrollWraps();
+    testMenuActivation();
+    testConnectionRows();
+    testSettingsBuzzer();
+    testAboutIsFixed();
+    testDiagnosticsPager();
+    testLongCancelPopsEverything();
+    testLockBlocksMenu();
 
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);

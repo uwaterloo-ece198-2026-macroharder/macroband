@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "config/band_config.hpp"
+#include "config/ui_config.hpp"
 #include "drivers/ssd1306.hpp"
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -20,7 +21,20 @@ struct UiFrame {
     char status[24]{};  // status bar, one line
     char main[96]{};    // body, up to three lines
     char task[24]{};    // current assignment
-    char hint[24]{};    // button hints
+    // Hint bar, one slot per physical button so the text sits under the key it
+    // describes: V (left), O (centre), `<` (right).
+    char hint_left[16]{};
+    char hint_center[16]{};
+    char hint_right[16]{};
+    // List rows. When rows[0] is non-empty the driver shows these instead of
+    // `main`, and inverts `selected_row` (-1 = no cursor) so the choice reads
+    // as one highlighted band rather than a text marker.
+    char rows[ui_cfg::kListRows][ui_cfg::kLineChars + 1]{};
+    int8_t selected_row = -1;
+    // Scroll position for a list: the first visible row and the total row
+    // count. The driver draws the right-edge scrollbar when count > visible.
+    uint8_t scroll_top = 0;
+    uint8_t scroll_count = 0;
     bool inverted = false;      // full-screen alert style
     uint8_t hold_percent = 0;   // held-button progress, 0 hides the bar
 };
@@ -45,6 +59,7 @@ public:
 private:
     static constexpr size_t kPaletteSize = 8;
     static constexpr size_t kBufferSize = kDisplayWidth * kDisplayHeight / 8;
+    static constexpr size_t kRowCount = ui_cfg::kListRows;
     // Recompose at 5 Hz: faster than the eye needs, slower than the I2C flush.
     static constexpr uint32_t kComposePeriodMs = 200;
 
@@ -55,7 +70,14 @@ private:
     void composeIfDue();
     void applyFrame(const UiFrame &frame);
     lv_obj_t *createLabel(lv_obj_t *parent, int16_t y, int16_t line_space);
+    lv_obj_t *createHintLabel(lv_obj_t *parent, int16_t x, int16_t width,
+                              lv_text_align_t align);
+    lv_obj_t *createRowLabel(lv_obj_t *parent, int16_t y);
     lv_obj_t *createHoldBar(lv_obj_t *parent);
+    void createScrollbar(lv_obj_t *parent);
+    void updateScrollbar(const UiFrame &frame);
+    static void applyRowStyle(lv_obj_t *label, bool selected, bool inverted);
+    void showHints(bool show);
     void lock();
     void unlock();
 
@@ -64,7 +86,12 @@ private:
     lv_obj_t *label_status_ = nullptr;
     lv_obj_t *label_main_ = nullptr;
     lv_obj_t *label_task_ = nullptr;
-    lv_obj_t *label_hint_ = nullptr;
+    lv_obj_t *label_hint_left_ = nullptr;
+    lv_obj_t *label_hint_center_ = nullptr;
+    lv_obj_t *label_hint_right_ = nullptr;
+    lv_obj_t *label_rows_[kRowCount]{};
+    lv_obj_t *bar_track_ = nullptr;
+    lv_obj_t *bar_thumb_ = nullptr;
     lv_obj_t *bar_hold_ = nullptr;
     SemaphoreHandle_t lock_ = nullptr;
     TaskHandle_t task_ = nullptr;

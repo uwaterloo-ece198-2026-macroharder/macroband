@@ -25,7 +25,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | ESP-IDF project / CMake | ✅ | Builds for `esp32c3` with IDF v6.1 |
 | Firmware boot | ✅ | Boots on the connected board |
 | USB Serial/JTAG console | ✅ | Telemetry visible |
-| SSD1306 + LVGL UI | ✅ boot / ⚠️ visual | Four-region frame (status/body/task/hint) composed from `SensorStore`; the new Home pager is not yet confirmed on the panel |
+| SSD1306 + LVGL UI | ✅ boot / ⚠️ visual | Four-region frame (status/body/task/hint); Home pager plus Menu, About, Connection, Settings and the Diagnostics pager are composed from `BandUiState`; not yet confirmed on the panel |
 | Buttons | ✅ IRQ verified | 3 active-high buttons, `ANYEDGE`, 25 ms debounce, 1.5 s long press, 250 ms chord window |
 | LEDs / buzzer / cues | ✅ | Active-high LEDs; passive 2.7 kHz buzzer |
 | BNO055 | ✅ init / ✅ motion IRQ | Auto-detect 0x28/0x29, NDOF; SW 3.8 uses any-motion IRQ, IMU data polled at 25 Hz |
@@ -79,7 +79,7 @@ MacroBand/
 │   ├── config/secrets.hpp.example # template; secrets.hpp is gitignored
 │   ├── core/
 │   │   ├── clock.*                # monotonic→epoch mapping, boot_id, slew/step
-│   │   └── ui_model.*             # pure UI state machine (pager, lock, sleep)
+│   │   └── ui_model.*             # pure UI state machine (screens, lists, lock, sleep)
 │   ├── irq/
 │   │   ├── irq.hpp/.cpp           # deferred IRQ bus (active)
 │   │   └── app_event.hpp/.cpp     # button-to-app event queue
@@ -230,11 +230,42 @@ The participant UI follows [`MacroBand UI & Interaction Design.md`](MacroBand%20
 the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md).
 
 - Layout is four regions: status bar (`BT+ Wi-` and battery), body, task line,
-  and hint line, all on the UNSCII 8 font (16 characters per line).
+  and hint bar. The hint bar has one slot per button, positioned to match the
+  hardware: `V` on the left, `O` in the centre, `<` on the right. All text uses
+  the UNSCII 8 font (16 characters per line).
+- Screens form a small fixed stack in `main/core/ui_model.cpp`: Home is the
+  root, `O` on Home pushes the Menu, a Menu row pushes its sub-screen, and `<`
+  pops one level. Long `<` clears the stack and returns Home.
 - Home has four pages: heart rate, assignment, reps, status. `V` and `<` both
   advance the page because Home has nothing to scroll. A short press resolves
   on release; pressing both to form a chord therefore never pages on the way in.
-- `O` logs only; the menu lands in M2.
+- Lists (Menu, Connection, Settings, each Diagnostics page) show three rows at
+  a time, one label per row. `V` moves the selection down and wraps, scrolling
+  the window to keep it visible; the selected row is drawn as an inverted band
+  (white background, black text) instead of a text marker, so rows keep the
+  full 16 characters. `O` activates the row; `<` pops back. Each screen keeps
+  its own cursor, so leaving a sub-screen and returning restores the row.
+  Scrollable lists (more than three rows) draw a 4 px scrollbar on the right
+  edge over the four middle text lines (rows 12–53): a 1 px border, a 2 px thumb
+  that is `max(4, 40 × 3 / rows)` px tall and moves with `list_top`, and a 1 px
+  black gutter before it so a selected band never touches the track. It stays
+  hidden when every row fits. The task line carries the screen title (and, on
+  Diagnostics, the page).
+- Menu rows: rate effort (M3 placeholder), I'm resting, call instructor,
+  Connection, Settings, About, Diagnostics.
+- About is fixed: firmware version from the app description plus the band
+  number; only `<` leaves it.
+- Diagnostics is a pager of three list pages — IMU (yaw/roll/pitch/temp/calib),
+  Oximeter (BPM/IR/contact/perfusion) and LED test. `O` advances the page
+  (wrapping), `V` scrolls the rows, and `<` backs out to the Menu; the screen
+  always reopens on the IMU page. The LED page has no confirm step: the cursor
+  is the running pattern, so `V` selects and applies in one go (Alt/Strobe/
+  Solid/Off) and `app_task` drives the LEDs while the page is open and no cue
+  owns them.
+- Settings: the buzzer row really mutes operation sounds (`CueEngine` gates the
+  buzzer; over-zone and low-battery cues stay audible). Brightness has no
+  backlight control on this board, so the row reads `Brightness N/A`. The
+  setting is not persisted yet: a reboot restores the buzzer.
 - Input engine (M1): 25 ms debounce, **1.5 s** long press, 250 ms chord window.
   A second button pressed inside the window joins the chord: one `Combo` event
   is emitted at 1.5 s and the individual `Long` events are suppressed. A button
@@ -244,27 +275,29 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 
   | Gesture | Effect |
   | --- | --- |
-  | Short `V` / `<` | Next Home page, wrapping 1→4 |
-  | Short `O` | Logs only until the Menu lands in M2 |
+  | Short `V` / `<` | Home: next page, wrapping 1→4. Lists: `V` moves the cursor down, `<` pops back |
+  | Short `O` | Home: open the Menu. Lists: activate the selected row |
   | Long `V` | Toggle "I'm resting" (local flag; upload is a placeholder) |
   | Long `O` | Call instructor (log only, no link) |
-  | Long `<` | Cancel: return to Home page 1 |
-  | `V`+`<` | Toggle lock; navigation is ignored while locked |
-  | `O`+`<`, `O`+`V`, all three | Logged placeholders until M3/M5 |
+  | Long `<` | Cancel: clear the stack and return to Home page 1 |
+  | `V`+`<` | Toggle lock; navigation and the Menu are ignored while locked |
+  | `O`+`<`, `O`+`V`, all three | Logged placeholders until M3/M4/M5 |
 
 - Wake-only first press: after 30 s without input the frame blanks and the
   first press only wakes the screen. A long press or a chord from that same
-  hold still acts, and a second button of the waking hold does not page.
-- Hold progress: the longest held button drives a 128×8 bar over the hint line
-  (0–100 %); the hint text returns on release. A 20 ms buzzer tick fires once
-  when a long-press or chord threshold is reached.
+  hold still acts, and a second button of the waking hold does not page. The
+  screen stack survives sleeping.
+- Hold progress: the longest held button drives a 128×8 bar over the hint bar
+  (0–100 %); the three hint slots return on release. A 20 ms buzzer tick fires
+  once when a long-press or chord threshold is reached.
 - Blanking is frame-level only: the composer leaves the frame empty while
   asleep, so the labels clear once and repaint on wake. Panel dim/off and
   automatic locking are M4.
-- Pages 2–4, the band/participant identifiers, battery and the zone word are
-  placeholders until their producers exist.
+- Placeholders stand in for values without producers: Home pages 2–4, the
+  band/participant identifiers (`Band ----`, `P ----`), the BLE peer, re-pair
+  (`Re-pair N/A`), brightness, RPE and the zone word.
 - The previous debug screens (IMU, raw oximeter, LED test) are no longer bound to
-  buttons; they return under Menu → Diagnostics in M2.
+  buttons; they live under Menu → Diagnostics.
 
 ### 6.4 Polling rates
 

@@ -57,6 +57,9 @@ esp_err_t CueEngine::init(StatusLeds &leds, Buzzer &buzzer)
 
 void CueEngine::play(CueKind kind)
 {
+    // A safety cue is audible even when operation sounds are muted.
+    pattern_audible_ = buzzer_enabled_ || isSafetyCue(kind);
+
     switch (kind) {
         case CueKind::OverZone:
             playPattern(kOverZone, sizeof(kOverZone) / sizeof(kOverZone[0]));
@@ -74,6 +77,21 @@ void CueEngine::play(CueKind kind)
             playPattern(kTick, sizeof(kTick) / sizeof(kTick[0]));
             break;
     }
+}
+
+void CueEngine::setBuzzerEnabled(bool enabled)
+{
+    buzzer_enabled_ = enabled;
+    // Silence an operation cue that is sounding right now; a safety cue keeps
+    // playing.
+    if (!enabled && !pattern_audible_ && buzzer_ != nullptr) {
+        buzzer_->set(false);
+    }
+}
+
+bool CueEngine::isSafetyCue(CueKind kind)
+{
+    return kind == CueKind::OverZone || kind == CueKind::LowBattery;
 }
 
 void CueEngine::playPattern(const Step *steps, size_t count)
@@ -95,7 +113,7 @@ void CueEngine::apply(const Step &step, uint32_t now_ms)
         leds_->setMask(step.led_mask);
     }
     if (buzzer_ != nullptr) {
-        buzzer_->set(step.buzzer);
+        buzzer_->set(step.buzzer && pattern_audible_);
     }
     next_step_ms_ = now_ms + step.duration_ms;
     ++pattern_index_;
