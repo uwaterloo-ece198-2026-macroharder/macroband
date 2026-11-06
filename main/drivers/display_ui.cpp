@@ -1,8 +1,8 @@
 #include "drivers/display_ui.hpp"
 
-#include <cstdio>
 #include <cstring>
 
+#include "config/ui_config.hpp"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 
@@ -42,18 +42,15 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(screen, lv_color_white(), 0);
 
-    label_ = lv_label_create(screen);
-    lv_obj_set_style_text_color(label_, lv_color_white(), 0);
-    // UNSCII 8 is a native 1-bit monospace font, so it stays crisp on the
-    // SSD1306. Montserrat is anti-aliased and thresholds poorly at 1 bpp.
-    lv_obj_set_style_text_font(label_, &lv_font_unscii_8, 0);
-    lv_obj_set_style_text_align(label_, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_set_style_text_line_space(label_, 4, 0);
-    lv_obj_set_style_pad_all(label_, 0, 0);
-    lv_obj_set_width(label_, display.width());
-    lv_obj_set_pos(label_, 0, 6);
-    lv_label_set_long_mode(label_, LV_LABEL_LONG_WRAP);
-    lv_label_set_text(label_, "MacroBand\nbooting...");
+    label_status_ = createLabel(screen, ui_cfg::kStatusY, 0);
+    label_main_ = createLabel(screen, ui_cfg::kMainY, 4);
+    label_task_ = createLabel(screen, ui_cfg::kTaskY, 0);
+    label_hint_ = createLabel(screen, ui_cfg::kHintY, 0);
+    if (label_status_ == nullptr || label_main_ == nullptr || label_task_ == nullptr ||
+        label_hint_ == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+    lv_label_set_text(label_main_, "MacroBand");
 
     BaseType_t ok = xTaskCreate(taskEntry, "lvgl_task", 6144, this, 4, &task_);
     if (ok != pdPASS) {
@@ -65,6 +62,28 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     return ESP_OK;
 }
 
+lv_obj_t *DisplayUi::createLabel(lv_obj_t *parent, int16_t y, int16_t line_space)
+{
+    lv_obj_t *label = lv_label_create(parent);
+    if (label == nullptr) {
+        return nullptr;
+    }
+    lv_obj_set_style_text_color(label, lv_color_white(), 0);
+    // UNSCII 8 is a native 1-bit monospace font, so it stays crisp on the
+    // SSD1306. Montserrat is anti-aliased and thresholds poorly at 1 bpp.
+    lv_obj_set_style_text_font(label, &lv_font_unscii_8, 0);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_set_style_text_line_space(label, line_space, 0);
+    lv_obj_set_style_pad_all(label, 0, 0);
+    lv_obj_set_width(label, display_->width());
+    lv_obj_set_pos(label, 0, y);
+    // Clip instead of wrap: the composer keeps every line inside 16 glyphs, and
+    // a wrapped line would push the region over the next one.
+    lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(label, "");
+    return label;
+}
+
 void DisplayUi::setComposer(ComposeFn fn, void *ctx)
 {
     // Context first: if the LVGL task observes a non-null composer, the context
@@ -72,28 +91,6 @@ void DisplayUi::setComposer(ComposeFn fn, void *ctx)
     compose_ctx_ = ctx;
     last_compose_ms_ = 0;
     compose_ = fn;
-}
-
-void DisplayUi::setText(const char *text)
-{
-    if (!ready() || lock_ == nullptr) {
-        return;
-    }
-    lock();
-    lv_label_set_text(label_, text != nullptr ? text : "");
-    unlock();
-}
-
-void DisplayUi::setLines(const char *line1, const char *line2,
-                         const char *line3, const char *line4)
-{
-    char buffer[256]{};
-    std::snprintf(buffer, sizeof(buffer), "%s\n%s\n%s\n%s",
-                  line1 != nullptr ? line1 : "",
-                  line2 != nullptr ? line2 : "",
-                  line3 != nullptr ? line3 : "",
-                  line4 != nullptr ? line4 : "");
-    setText(buffer);
 }
 
 void DisplayUi::lock()
@@ -108,6 +105,44 @@ void DisplayUi::unlock()
     if (lock_ != nullptr) {
         xSemaphoreGive(lock_);
     }
+}
+
+void DisplayUi::applyFrame(const UiFrame &frame)
+{
+    if (!ready() || lock_ == nullptr) {
+        return;
+    }
+
+    lock();
+    if (!has_frame_ || frame.inverted != last_frame_.inverted) {
+        const lv_color_t bg = frame.inverted ? lv_color_white() : lv_color_black();
+        const lv_color_t fg = frame.inverted ? lv_color_black() : lv_color_white();
+        lv_obj_t *screen = lv_screen_active();
+        lv_obj_set_style_bg_color(screen, bg, 0);
+        lv_obj_set_style_text_color(label_status_, fg, 0);
+        lv_obj_set_style_text_color(label_main_, fg, 0);
+        lv_obj_set_style_text_color(label_task_, fg, 0);
+        lv_obj_set_style_text_color(label_hint_, fg, 0);
+    }
+
+    // Only touched regions are rewritten, so a static screen leaves LVGL
+    // invalidated and no 1 KB frame goes over I2C every compose tick.
+    if (!has_frame_ || std::strcmp(frame.status, last_frame_.status) != 0) {
+        lv_label_set_text(label_status_, frame.status);
+    }
+    if (!has_frame_ || std::strcmp(frame.main, last_frame_.main) != 0) {
+        lv_label_set_text(label_main_, frame.main);
+    }
+    if (!has_frame_ || std::strcmp(frame.task, last_frame_.task) != 0) {
+        lv_label_set_text(label_task_, frame.task);
+    }
+    if (!has_frame_ || std::strcmp(frame.hint, last_frame_.hint) != 0) {
+        lv_label_set_text(label_hint_, frame.hint);
+    }
+
+    last_frame_ = frame;
+    has_frame_ = true;
+    unlock();
 }
 
 void DisplayUi::flushCb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
@@ -159,7 +194,7 @@ void DisplayUi::taskEntry(void *arg)
 
 void DisplayUi::composeIfDue()
 {
-    if (compose_ == nullptr || label_ == nullptr) {
+    if (compose_ == nullptr || label_main_ == nullptr) {
         return;
     }
 
@@ -169,9 +204,9 @@ void DisplayUi::composeIfDue()
     }
     last_compose_ms_ = now;
 
-    char buffer[256]{};
-    compose_(compose_ctx_, buffer, sizeof(buffer));
-    setText(buffer);
+    UiFrame frame{};
+    compose_(compose_ctx_, frame);
+    applyFrame(frame);
 }
 
 void DisplayUi::run()

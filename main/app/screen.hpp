@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstddef>
-
 #include "app/band_ui.hpp"
 #include "app/sensor_state.hpp"
 #include "drivers/display_ui.hpp"
@@ -17,8 +15,8 @@ struct ScreenContext {
     bool ppg_ready = false;
 };
 
-// DisplayUi composer. Formats one screen from a SensorStore snapshot; it never
+// DisplayUi composer. Formats one frame from a SensorStore snapshot; it never
 // reads a driver, so a slow I2C device cannot stall the UI and vice versa.
-void composeScreen(void *ctx, char *buf, size_t len);
+void composeScreen(void *ctx, UiFrame &frame);
 
 }  // namespace band

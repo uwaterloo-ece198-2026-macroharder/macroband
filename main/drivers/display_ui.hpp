@@ -14,24 +14,30 @@
 
 namespace band {
 
-// LVGL-backed UI for the SSD1306. This class owns the LVGL task, the label and
-// the flush path; it does not own any sensor state. A composer callback fills
-// the label text from whatever state the app layer wants to show, so display
-// rendering never touches drivers or the sensor path.
+// One composed screen. The composer runs in the LVGL task and only fills text;
+// the driver never formats or chooses values itself.
+struct UiFrame {
+    char status[24]{};  // status bar, one line
+    char main[96]{};    // body, up to three lines
+    char task[24]{};    // current assignment
+    char hint[24]{};    // button hints
+    bool inverted = false;  // full-screen alert style
+};
+
+// LVGL-backed UI for the SSD1306. This class owns the LVGL task, the four
+// region labels and the flush path; it does not own any sensor state. A
+// composer callback fills the frame from whatever state the app layer wants to
+// show, so display rendering never touches drivers or the sensor path.
 class DisplayUi {
 public:
-    // Runs in the LVGL task. Fill `buf` only: no LVGL calls, no I2C, no locks.
-    using ComposeFn = void (*)(void *ctx, char *buf, size_t len);
+    // Runs in the LVGL task. Fill `frame` only: no LVGL calls, no I2C, no locks.
+    using ComposeFn = void (*)(void *ctx, UiFrame &frame);
 
     esp_err_t init(Ssd1306 &display);
 
     // Call after the composer's context is initialised and populated. Safe from
     // any task; the LVGL task starts composing on its next pass.
     void setComposer(ComposeFn fn, void *ctx);
-
-    void setText(const char *text);
-    void setLines(const char *line1, const char *line2,
-                  const char *line3, const char *line4);
 
     bool ready() const { return display_ != nullptr && lv_display_ != nullptr; }
 
@@ -46,16 +52,23 @@ private:
     static void taskEntry(void *arg);
     void run();
     void composeIfDue();
+    void applyFrame(const UiFrame &frame);
+    lv_obj_t *createLabel(lv_obj_t *parent, int16_t y, int16_t line_space);
     void lock();
     void unlock();
 
     Ssd1306 *display_ = nullptr;
     lv_display_t *lv_display_ = nullptr;
-    lv_obj_t *label_ = nullptr;
+    lv_obj_t *label_status_ = nullptr;
+    lv_obj_t *label_main_ = nullptr;
+    lv_obj_t *label_task_ = nullptr;
+    lv_obj_t *label_hint_ = nullptr;
     SemaphoreHandle_t lock_ = nullptr;
     TaskHandle_t task_ = nullptr;
     ComposeFn compose_ = nullptr;
     void *compose_ctx_ = nullptr;
+    UiFrame last_frame_{};
+    bool has_frame_ = false;
     uint32_t last_compose_ms_ = 0;
     alignas(4) uint8_t draw_buffer_[kBufferSize + kPaletteSize]{};
     alignas(4) uint8_t oled_buffer_[kBufferSize]{};

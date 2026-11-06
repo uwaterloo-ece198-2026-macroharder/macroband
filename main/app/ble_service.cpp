@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/ui_status.hpp"
 #include "config/band_config.hpp"
 #include "config/net_config.hpp"
 #include "esp_log.h"
@@ -283,6 +284,7 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
                 g_conn_handle = event->connect.conn_handle;
+                uiStatusSetBt(true);
                 ESP_LOGI(TAG, "relay connected; waiting for the time characteristic");
             } else {
                 ESP_LOGW(TAG, "connect failed, status=%d", event->connect.status);
@@ -293,6 +295,7 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGW(TAG, "relay disconnected, reason=%d", event->disconnect.reason);
             g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            uiStatusSetBt(false);
             startAdvertising();
             break;
 

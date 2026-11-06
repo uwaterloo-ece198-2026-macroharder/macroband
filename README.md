@@ -51,16 +51,20 @@ Requires **ESP-IDF v6.1** and an ESP32-C3 Super Mini. The exact activation, buil
 
 ---
 
-## Controls (for the current demo)
+## Controls
+
+The band follows the interaction spec ([`docs/MacroBand UI & Interaction Design.md`](docs/MacroBand%20UI%20&%20Interaction%20Design.md));
+the alignment status is in [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.md).
 
 | Button | Action |
 | --- | --- |
-| SW1 / GPIO7 | BNO055 / IMU screen |
-| SW2 / GPIO5 | Oximeter screen |
-| SW3 / GPIO6 | LED-test screen; tap again to cycle patterns |
-| Long press | RPE hook (reserved) |
+| SW1 / GPIO7 (`V`) | Scroll down; on Home, next page |
+| SW2 / GPIO5 (`<`) | Back/cancel; next page on Home |
+| SW3 / GPIO6 (`O`) | OK; opens the menu (placeholder until M2) |
 
-Each mode switch gives one short LED/buzzer pulse.
+Home has four pages: heart rate, assignment, reps, status. Pages 2–4 and the
+status values are placeholders until the session/protocol producers exist. The
+previous debug screens move under Menu → Diagnostics in M2.
 
 ---
 

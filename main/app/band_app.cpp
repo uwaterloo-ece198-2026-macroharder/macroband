@@ -1,18 +1,12 @@
 #include "app/band_app.hpp"
 
-#include "config/band_config.hpp"
+#include "config/ui_config.hpp"
 #include "esp_log.h"
-#include "esp_timer.h"
 #include "freertos/task.h"
 
 namespace band {
 namespace {
 constexpr const char *TAG = "APP";
-
-uint32_t nowMs()
-{
-    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
-}
 
 const char *bnoSourceName(uint8_t source)
 {
@@ -28,14 +22,12 @@ const char *bnoSourceName(uint8_t source)
 }  // namespace
 
 esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
-                        BandUiState &ui_state, StatusLeds &leds, ButtonManager &buttons,
-                        TimeBase &time)
+                        BandUiState &ui_state, ButtonManager &buttons, TimeBase &time)
 {
     events_ = &events;
     cue_ = &cue;
     battery_ = &battery;
     ui_state_ = &ui_state;
-    leds_ = &leds;
     buttons_ = &buttons;
     time_ = &time;
 
@@ -75,11 +67,6 @@ void BandApp::run()
         if (cue_ != nullptr) {
             cue_->tick();
         }
-
-        if (ui_state_ != nullptr && ui_state_->mode == BandMode::LedTest &&
-            (cue_ == nullptr || !cue_->active())) {
-            handleLedTest(nowMs());
-        }
     }
 }
 
@@ -88,32 +75,6 @@ void BandApp::handle(const AppEvent &ev)
     if (ev.type == AppEventType::SensorIrq) {
         ESP_LOGI(TAG, "sensor irq %s at %lu ms", bnoSourceName(ev.source),
                  static_cast<unsigned long>(ev.timestamp_ms));
-        // Extension point: wake the UI, mark activity start, count impacts, etc.
-        return;
-    }
-
-    const char *type = "?";
-    switch (ev.type) {
-        case AppEventType::ButtonDown:
-            type = "down";
-            break;
-        case AppEventType::ButtonUp:
-            type = "up";
-            break;
-        case AppEventType::ButtonLong:
-            type = "long";
-            break;
-        case AppEventType::SensorIrq:
-            break;  // handled above
-    }
-
-    ESP_LOGI(TAG, "button %u %s at %lu ms", static_cast<unsigned>(ev.source), type,
-             static_cast<unsigned long>(ev.timestamp_ms));
-
-    if (ev.type == AppEventType::ButtonLong) {
-        // RPE is defined by Product Design §4.6; the app layer owns the
-        // value-selection UI. This hook is where the RPE state machine lands.
-        ESP_LOGI(TAG, "RPE press");
         return;
     }
 
@@ -121,74 +82,20 @@ void BandApp::handle(const AppEvent &ev)
         return;
     }
 
-    switch (ev.source) {
-        case 0:  // SW1: BNO055 mode
-            ui_state_->mode = BandMode::Imu;
-            if (cue_ != nullptr) {
-                cue_->play(CueKind::Assignment);
-            }
-            break;
-
-        case 1:  // SW2: oximeter mode
-            ui_state_->mode = BandMode::Oximeter;
-            if (cue_ != nullptr) {
-                cue_->play(CueKind::Assignment);
-            }
-            break;
-
-        case 2:  // SW3: LED test mode / next pattern
-            if (ui_state_->mode != BandMode::LedTest) {
-                ui_state_->mode = BandMode::LedTest;
-                ui_state_->led_pattern = 0;
-                led_state_ = false;
-                last_led_step_ms_ = 0;
-            } else {
-                ui_state_->led_pattern = static_cast<uint8_t>((ui_state_->led_pattern + 1) & 0x03);
-            }
-            if (cue_ != nullptr) {
-                cue_->play(CueKind::Assignment);
-            }
-            break;
-
-        default:
-            break;
-    }
-}
-
-void BandApp::handleLedTest(uint32_t now_ms)
-{
-    if (ui_state_ == nullptr || leds_ == nullptr) {
+    // Home has nothing to scroll, so V and < both advance the page.
+    if (ev.source == ui_cfg::kButtonScroll || ev.source == ui_cfg::kButtonNext) {
+        ui_state_->home_page = static_cast<uint8_t>((ui_state_->home_page + 1) %
+                                                    ui_cfg::kHomePageCount);
+        ESP_LOGI(TAG, "home page %u", static_cast<unsigned>(ui_state_->home_page));
         return;
     }
 
-    switch (ui_state_->led_pattern) {
-        case 0:  // alternating blink
-            if (now_ms - last_led_step_ms_ >= 120) {
-                last_led_step_ms_ = now_ms;
-                led_state_ = !led_state_;
-                leds_->setMask(led_state_ ? 0b11 : 0b00);
-            }
-            break;
-
-        case 1:  // strobe
-            if (now_ms - last_led_step_ms_ >= 60) {
-                last_led_step_ms_ = now_ms;
-                led_state_ = !led_state_;
-                leds_->setMask(led_state_ ? 0b11 : 0b00);
-            }
-            break;
-
-        case 2:  // solid on
-            leds_->setMask(0b11);
-            break;
-
-        case 3:  // off
-            leds_->setMask(0b00);
-            break;
-
-        default:
-            break;
+    if (ev.source == ui_cfg::kButtonOk) {
+        ESP_LOGI(TAG, "menu not implemented yet");
+        return;
     }
+
+    ESP_LOGW(TAG, "unmapped button %u", static_cast<unsigned>(ev.source));
 }
 
 }  // namespace band

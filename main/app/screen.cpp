@@ -2,7 +2,9 @@
 
 #include <cstdio>
 
+#include "app/ui_status.hpp"
 #include "config/band_config.hpp"
+#include "config/ui_config.hpp"
 #include "esp_timer.h"
 
 namespace band {
@@ -13,105 +15,93 @@ uint32_t nowMs()
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
 }
 
-const char *contactName(ContactState contact)
-{
-    switch (contact) {
-        case ContactState::Good: return "GOOD";
-        case ContactState::Weak: return "WEAK";
-        case ContactState::None: return "NONE";
-    }
-    return "NONE";
-}
-
 // 128 px / 8 px per glyph = 16 characters per line. Keep every line inside
-// that so LVGL does not wrap a value away from its label.
-void composeOximeter(char *buf, size_t len, const SensorData &data, uint32_t now_ms)
+// that so LVGL does not clip a value away from its label.
+void composeStatusBar(char *out, size_t len, const SensorData &data, const UiStatus &status)
 {
-    const bool finger = freshFor(data.ppg.updated_ms, now_ms, kPpgMaxAgeMs) &&
-                        data.ppg.reading.ir > kPpgFingerThreshold;
-    const bool hr_ok = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs);
-
-    char bpm[8]{};
-    if (hr_ok) {
-        std::snprintf(bpm, sizeof(bpm), "%u", static_cast<unsigned>(data.hr.reading.bpm));
-    } else {
-        std::snprintf(bpm, sizeof(bpm), "--");
+    char battery[8] = "--%";
+    if (data.battery.percent >= 0) {
+        std::snprintf(battery, sizeof(battery), "%d%%", static_cast<int>(data.battery.percent));
     }
-
-    char signature[24]{};
-    if (!finger) {
-        std::snprintf(signature, sizeof(signature), "NO FINGER");
-    } else {
-        const unsigned permille = data.hr.reading.perfusion_permille;
-        std::snprintf(signature, sizeof(signature), "%s PI:%u.%u%%",
-                      contactName(data.hr.reading.contact),
-                      permille / 10, permille % 10);
-    }
-
-    std::snprintf(buf, len, "OXIMETER\nBPM: %s\nIR: %lu\n%s",
-                  bpm, static_cast<unsigned long>(data.ppg.reading.ir), signature);
+    std::snprintf(out, len, "BT%c Wi%c%9s", status.bt_up ? '+' : '-',
+                  status.wifi_up ? '+' : '-', battery);
 }
 
-void composeImu(char *buf, size_t len, const SensorData &data, uint32_t now_ms)
+void composeHeartRate(UiFrame &frame, const SensorData &data, uint32_t now_ms, bool ppg_ready)
 {
-    const ImuSample &s = data.imu.sample;
-    if (!s.valid || !freshFor(data.imu.updated_ms, now_ms, kImuMaxAgeMs)) {
-        std::snprintf(buf, len, "BNO055\nOFFLINE");
+    if (!ppg_ready) {
+        std::snprintf(frame.main, sizeof(frame.main), "Sensor offline");
+        std::snprintf(frame.task, sizeof(frame.task), "Check strap");
         return;
     }
 
-    std::snprintf(buf, len,
-                  "BNO055\nH:%4.0f R:%4.0f\nP:%4.0f T:%dC\nCAL S%u G%u A%u",
-                  s.yaw, s.roll, s.pitch, static_cast<int>(s.temperature),
-                  static_cast<unsigned>(s.calib_sys), static_cast<unsigned>(s.calib_gyro),
-                  static_cast<unsigned>(s.calib_accel));
+    const bool fresh = freshFor(data.hr.updated_ms, now_ms, kHrMaxAgeMs);
+    if (SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs)) {
+        std::snprintf(frame.main, sizeof(frame.main), "%u bpm     --",
+                      static_cast<unsigned>(data.hr.reading.bpm));
+    } else if (fresh && data.hr.reading.contact == ContactState::Weak) {
+        std::snprintf(frame.main, sizeof(frame.main), "Signal weak");
+    } else {
+        std::snprintf(frame.main, sizeof(frame.main), "-- bpm     --");
+    }
+    std::snprintf(frame.task, sizeof(frame.task), "No assignment");
 }
 
-void composeLedTest(char *buf, size_t len, uint8_t pattern)
+void composeAssignment(UiFrame &frame)
 {
-    static constexpr const char *kPatterns[] = {
-        "Alt", "Strobe", "Solid", "Off",
-    };
-    const uint8_t index = pattern & 0x03;
-    std::snprintf(buf, len, "LED TEST\nPattern: %s\nLED1: %s\nTap SW3",
-                  kPatterns[index], (index == 2) ? "ON" : "OFF");
+    std::snprintf(frame.main, sizeof(frame.main), "No assignment");
+    std::snprintf(frame.task, sizeof(frame.task), "Waiting");
+}
+
+void composeReps(UiFrame &frame)
+{
+    std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracking");
+    std::snprintf(frame.task, sizeof(frame.task), "No session");
+}
+
+void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &status)
+{
+    char battery[8] = "--%";
+    if (data.battery.percent >= 0) {
+        std::snprintf(battery, sizeof(battery), "%d%%", static_cast<int>(data.battery.percent));
+    }
+    // Identity, participant code and signal quality have no producers yet.
+    std::snprintf(frame.main, sizeof(frame.main), "Band ----\nP ----  BT%c Wi%c\nBAT %s",
+                  status.bt_up ? '+' : '-', status.wifi_up ? '+' : '-', battery);
+    std::snprintf(frame.task, sizeof(frame.task), "HR signal: --");
 }
 
 }  // namespace
 
-void composeScreen(void *ctx, char *buf, size_t len)
+void composeScreen(void *ctx, UiFrame &frame)
 {
     auto *screen = static_cast<ScreenContext *>(ctx);
-    if (screen == nullptr || buf == nullptr || len == 0) {
+    if (screen == nullptr || screen->store == nullptr || screen->ui == nullptr) {
+        std::snprintf(frame.main, sizeof(frame.main), "MacroBand");
         return;
     }
 
     const uint32_t now = nowMs();
-    const SensorData data = screen->store != nullptr ? screen->store->snapshot() : SensorData{};
+    const SensorData data = screen->store->snapshot();
+    const UiStatus status = uiStatusSnapshot();
 
-    switch (screen->ui != nullptr ? screen->ui->mode : BandMode::Oximeter) {
-        case BandMode::Oximeter:
-            if (!screen->ppg_ready) {
-                std::snprintf(buf, len, "OXIMETER\nOFFLINE");
-                return;
-            }
-            composeOximeter(buf, len, data, now);
-            return;
+    composeStatusBar(frame.status, sizeof(frame.status), data, status);
+    std::snprintf(frame.hint, sizeof(frame.hint), "O:Menu <:Next");
 
-        case BandMode::Imu:
-            if (!screen->imu_ready) {
-                std::snprintf(buf, len, "BNO055\nOFFLINE");
-                return;
-            }
-            composeImu(buf, len, data, now);
-            return;
-
-        case BandMode::LedTest:
-            composeLedTest(buf, len, screen->ui != nullptr ? screen->ui->led_pattern : 0);
-            return;
+    switch (screen->ui->home_page % ui_cfg::kHomePageCount) {
+        case 0:
+            composeHeartRate(frame, data, now, screen->ppg_ready);
+            break;
+        case 1:
+            composeAssignment(frame);
+            break;
+        case 2:
+            composeReps(frame);
+            break;
+        default:
+            composeStatusPage(frame, data, status);
+            break;
     }
-
-    std::snprintf(buf, len, "MacroBand");
 }
 
 }  // namespace band
