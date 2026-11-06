@@ -57,7 +57,16 @@ inline constexpr uint16_t kDisplayHeight = 64;
 inline constexpr uint32_t kFrameWindowMs = 5000;
 // Bicep contact runs lower than the finger demo (which used 12000).
 inline constexpr uint32_t kPpgFingerThreshold = 3000;
+// Perfusion index (AC/DC of the red channel): separates "something is touching
+// the sensor" from "there is a usable pulse". Tune on the bicep strap.
+inline constexpr uint16_t kPpgMinPerfusionPermille = 10;  // 1.0%
 inline constexpr uint32_t kPpgSampleRateHz = 25;        // 100 sps / 4-sample average
+
+// Staleness limits for consumers of SensorStore. Past these ages a reading is
+// treated as absent rather than repeated.
+inline constexpr uint32_t kImuMaxAgeMs = 500;
+inline constexpr uint32_t kPpgMaxAgeMs = 1000;
+inline constexpr uint32_t kHrMaxAgeMs = 10000;
 inline constexpr uint32_t kButtonDebounceMs = 25;
 inline constexpr uint32_t kButtonLongPressMs = 900;
 

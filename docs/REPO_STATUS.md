@@ -1,8 +1,8 @@
 # Repository Status — MacroBand
 
-**As of:** 2026-10-31
+**As of:** 2026-11-06
 **Branch:** `main`
-**HEAD:** `65c924e docs: add readme` (plus uncommitted work)
+**HEAD:** `ffb3959` (plus uncommitted work)
 **Target:** ESP32-C3 Super Mini (ESP32-C3FN4, 4 MB flash, native USB)
 **Framework:** ESP-IDF v6.1
 
@@ -33,14 +33,18 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Heart-rate algorithm | ⚠️ | Needs ~8–10 s of continuous skin contact |
 | Battery abstraction | ✅ | Unknown default for the power bank |
 | IRQ/event bus | ✅ active | Buttons verified; sensor INTs registered, 25 Hz fallback |
-| 5 s frame builder | ❌ | Not implemented |
-| WebSocket/BLE transport | ❌ | Not implemented |
+| Shared sensor state | ✅ | `SensorStore`: per-group locks, value snapshots, staleness |
+| Time / `boot_id` | ✅ | Monotonic→epoch clock, 63-bit boot id, slew/step; host-tested |
+| 5 s frame emission | ✅ BLE relay | Protocol-shaped frame per window; aggregation pending |
+| BLE relay transport | ✅ verified | GATT + host relay: connect, time write, frames notified |
+| Wi-Fi station | ⚠️ implemented | PSK/open/enterprise paths; association unsolved on the test AP |
+| WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ❌ | Not implemented |
-| Server commands | ❌ | Not implemented |
+| Server commands | ⚠️ parsed only | BLE `command` logged, no action, no `command_ack` |
 | HR zone / over-zone cue | ❌ | Not implemented |
 | Reps / quality / intensity | ❌ | Not implemented |
 | Frame persistence | ❌ | Design note only |
-| Host/unit tests | ❌ | Build + boot verification only |
+| Host tests | ⚠️ clock only | `test/clock_test.cpp` runs on the host |
 | Hardware bring-up | ⚠️ partial | Sensors init and buttons verified; OLED visual and HR contact still to confirm |
 
 ---
@@ -70,6 +74,10 @@ MacroBand/
 │   ├── app_main.cpp               # boot order and task creation
 │   ├── idf_component.yml          # BNO055, esp_health, LVGL dependencies
 │   ├── config/band_config.hpp     # pins, addresses, timings, thresholds
+│   ├── config/net_config.hpp      # Wi-Fi/HTTP time-sync settings
+│   ├── config/secrets.hpp.example # template; secrets.hpp is gitignored
+│   ├── core/
+│   │   └── clock.*                # monotonic→epoch mapping, boot_id, slew/step
 │   ├── irq/
 │   │   ├── irq.hpp/.cpp           # deferred IRQ bus (active)
 │   │   └── app_event.hpp/.cpp     # button-to-app event queue
@@ -88,8 +96,22 @@ MacroBand/
 │   │   └── font8x8_basic.hpp      # public-domain 8×8 font
 │   └── app/
 │       ├── band_ui.hpp            # shared mode/pattern state
-│       ├── sensor_hub.*           # sensor task, HR, LVGL updates
-│       └── band_app.*             # app task, buttons, modes, cues
+│       ├── band_app.*             # app task, buttons, modes, cues
+│       ├── ble_service.*          # BLE peripheral + GATT relay transport
+│       ├── net_task.*             # Wi-Fi lifecycle, backoff, time sync
+│       ├── screen.*               # DisplayUi composer (formats, no drivers)
+│       ├── sensor_hub.*           # sensor task: drivers, HR, publishes state
+│       ├── sensor_state.*         # SensorStore (per-group locks) + snapshot
+│       └── time_base.*            # ESP glue: esp_timer, boot_id, system clock
+├── partitions.csv                 # 4 MB layout: 24 KB NVS, 2 MB app factory
+├── test/
+│   └── clock_test.cpp             # host test for core/clock (no board)
+├── tools/
+│   ├── README.md                  # host tool usage (uv)
+│   ├── pyproject.toml             # bleak dependency; own uv workspace root
+│   ├── uv.lock                    # committed lockfile
+│   ├── ble_scan.py                # list nearby BLE peripherals (bleak)
+│   └── ble_relay.py               # host relay: BLE frames -> server ingest
 └── managed_components/            # generated (gitignored)
 ```
 
@@ -100,32 +122,30 @@ MacroBand/
 **Command:**
 
 ```bash
-idf-activate
+source ~/.espressif/tools/activate_idf_v6.1.sh
 idf.py build
 ```
 
 **Result:** success.
 
-**Image size (`idf.py size`):**
+**Image size (`idf.py size`, BLE relay build):**
 
 | Region | Used | Notes |
 | --- | ---: | --- |
-| Total image | 514,399 bytes | ~502 KB |
-| Flash code (`.text`) | 391,568 bytes | LVGL adds most of this |
-| Flash data (`.rodata` + appdesc + init) | 57,180 bytes | |
-| DRAM | 103,775 bytes (32.3%) | 217,521 bytes remain of 321,296 |
-| DRAM `.text` | 48,332 bytes | |
-| DRAM `.data` | 17,515 bytes | |
-| DRAM `.bss` | 37,928 bytes | includes LVGL heap |
+| Total image | 869,504 bytes | ~849 KB |
+| Flash code (`.text`) | 671,030 bytes | LVGL + NimBLE |
+| Flash data (`.rodata` + appdesc + init) | 98,380 bytes | |
+| DRAM | 141,365 bytes (44.0%) | 180 KB remain of 321,296 |
 | RTC slow | 60 bytes | |
 
-The app partition is 1 MB; roughly **50% is free** after linking. The configured flash size is 2 MB (the Super Mini module has 4 MB).
+The app partition is 2 MB, so ~59% is free. This build links BLE and **not** Wi-Fi: with `kUseBleRelay = false` the Wi-Fi/TLS path adds roughly 400 KB of flash. Flash is configured for 4 MB (the module has 4 MB) with the custom `partitions.csv`.
 
 **Build configuration of note:**
 
 - `CONFIG_IDF_TARGET="esp32c3"`
-- `CONFIG_ESPTOOLPY_FLASHSIZE="2MB"`
-- `CONFIG_PARTITION_TABLE_SINGLE_APP=y`
+- `CONFIG_ESPTOOLPY_FLASHSIZE="4MB"`
+- `CONFIG_PARTITION_TABLE_CUSTOM=y` (`partitions.csv`: 24 KB NVS, 2 MB app)
+- `CONFIG_BT_ENABLED=y`, `CONFIG_BT_NIMBLE_ENABLED=y`
 - `CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y`
 - `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` (UART console disabled)
 - `CONFIG_ESP_SYSTEM_USE_FRAME_POINTER=y` (diagnostics)
@@ -142,6 +162,7 @@ The app partition is 1 MB; roughly **50% is free** after linking. The configured
 | --- | --- | --- | --- |
 | `adithya-187326/bno055` | 1.0.1 | ESP Component Registry | BNO055 init/read; MIT |
 | `espressif/esp_health` | 0.1.0 | ESP Component Registry | HR algorithm; prebuilt C3 library |
+| `espressif/cjson` | 1.7.19~2 | ESP Component Registry | JSON parse for `GET /api/time` |
 | `lvgl/lvgl` | 9.2.0 | ESP Component Registry | UI rendering |
 | `esp_lcd` | IDF v6.1 built-in | ESP-IDF | SSD1306 panel driver |
 | `font8x8_basic` | in-tree | Public domain | 8×8 text helper (optional path) |
@@ -189,9 +210,10 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 | Cue engine | Over-zone, assignment, ease-off, low-battery patterns |
 | BNO055 | GPIO 10 reset, NDOF, auto-detect `0x28`/`0x29`, external crystal left off; rising-edge INT on GPIO0 uses any-motion on SW 3.8; Euler/accel/gyro/temp/calibration are read at 25 Hz |
 | MAX30102 | `0x57`, SpO2 mode, 100 sps / 4-sample average (~25 Hz), LED drive `0x1F`; falling-edge `PPG_RDY` IRQ on GPIO1, verified at ~25 Hz |
-| SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled) |
-| Heart rate | `esp_health` over a 10 s red-PPG window at 25 Hz, processed once per second |
+| SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled). The LVGL task composes each screen from a `SensorStore` snapshot; the sensor task never formats text or touches LVGL. |
+| Heart rate | `esp_health` over a 10 s red-PPG window at 25 Hz, processed once per second. A perfusion index (AC/DC of the red channel) separates "touching" from "usable" and is reported as the contact state. |
 | Battery | Unknown (`-1`); protocol `battery` can be omitted |
+| Time | `core::Clock` maps the monotonic counter to epoch ms. The system clock is bootstrapped from the build timestamp so TLS can validate before the first server sync. |
 
 ### 6.3 UI modes
 
@@ -210,6 +232,49 @@ The OLED screens show the active mode, BPM, IR, finger state, IMU angles/calibra
 - `app_task`: 10 ms loop for debounce/long-press, app events, and cues.
 - `lvgl_task`: 10–20 ms `lv_timer_handler` loop.
 - Serial telemetry: once per second.
+
+### 6.5 Time and session identity
+
+- `TimeBase::init()` runs before every other subsystem. It derives the 63-bit
+  `boot_id` from the hardware RNG and logs it once.
+- The system clock (used by TLS and log timestamps) is set from the build
+  timestamp at boot, so certificate validation works before any network is up.
+  That value is only a lower bound on "now"; the first server sample replaces it.
+- `core::Clock` keeps frames on a monotonic timeline: `epochMs()` returns 0 until
+  synced, corrections below 1 s are slewed at 20 ms/s, and larger jumps step the
+  timeline (reported to the caller so the frame builder can restart its window).
+- Time sync is not wired yet: no network stack exists, so nothing calls
+  `syncToServer()`. `test/clock_test.cpp` covers the mapping, slew, step, and
+  boot-id rules on the host.
+
+### 6.6 BLE relay path (bring-up, verified)
+
+The band can act as the BLE peripheral from protocol §5, with a laptop relay
+playing the phone-app role. Verified on-target: connect, MTU 247, host writes
+the `time` characteristic, and the band notifies one protocol-shaped frame
+every 5 s.
+
+```bash
+cd tools && uv sync
+cd tools && uv run ble_relay.py --seconds 30
+```
+
+| Characteristic | UUID (bring-up) | Direction |
+| --- | --- | --- |
+| service | `0xFFF0` | — |
+| `frames` | `0xFFF1` | band → host (notify) |
+| `ack` | `0xFFF2` | host → band (logged, not yet applied) |
+| `time` | `0xFFF3` | host → band, 8-byte big-endian epoch ms |
+| `command` | `0xFFF4` | host → band (logged) |
+
+`net_cfg::kUseBleRelay` selects this path at boot; it replaces the Wi-Fi stack
+entirely, which is why that build is ~400 KB smaller (the unlinking is the
+linker dropping `esp_wifi`, not a config regression).
+
+Known gaps: `ts` is sampled at send time rather than aligned to a 5000 ms
+boundary, `seq` is not yet backed by a ring buffer, and `ack` does not free
+anything because the ring does not exist yet. The 16-bit UUIDs are a bring-up
+shortcut; production uses the 128-bit values the protocol specifies.
 
 ---
 
@@ -239,19 +304,20 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 
 ## 8. Not implemented yet
 
-1. **5 s window aggregation** — active time, intensity, reps, quality, zone state, `activity`/`location` sections.
-2. **Frame serialization and upload** — `frames`, `boot_id`, `seq`, `ts`, `dur`, `v`.
-3. **WebSocket `/ws/device`** — `hello`/`welcome`, `ack`, resume, keepalive, reconnect/backoff.
-4. **HTTP `POST /api/ingest` fallback** and BLE phone relay.
-5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer.
-6. **Server commands** — `set_zone`, `set_exercise`, `cue`, `command_ack`.
+1. **5 s window aggregation** — active fraction, intensity, reps, quality, zone state, `location`. Frames are emitted today from the latest `SensorStore` snapshot, not from per-window accumulators.
+2. **Exact window boundaries** — `ts` is sampled at send time; it should be cut on a `dur` boundary of the synced clock.
+3. **WebSocket `/ws/device`** — `hello`/`welcome`, `ack`, resume, keepalive, reconnect/backoff. The `GET /api/time` half of the Wi-Fi path exists and is unverified against a server.
+4. **HTTP `POST /api/ingest`** — implemented in the host relay only, not on the band.
+5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer; BLE `ack` is logged but frees nothing.
+6. **Server commands** — `set_zone`, `set_exercise`, `cue`, `command_ack`; the BLE `command` characteristic logs only.
 7. **HR zone logic** — below/in/above, local over-zone cue.
 8. **Reps / quality / intensity** — per-exercise rep counting, consistency, ROM, smoothness, baseline.
 9. **RPE value path** — app-layer RPE state and `activity.rpe` emission.
 10. **Persistence** — LittleFS/NVS for unacked frames, if required.
 11. **Battery sensing** — unknown-only today; ADC divider or INA219 optional.
-12. **Tests** — no host tests or fake device yet.
-13. **Provisioning/OTA** — not implemented.
+12. **Tests** — only `test/clock_test.cpp` runs on the host; no fake device or server.
+13. **Provisioning/OTA** — not implemented; credentials are compiled from a gitignored header.
+14. **BLE security** — no bonding, no encrypted `info` characteristic, 16-bit bring-up UUIDs.
 
 ---
 
@@ -280,7 +346,10 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 - HR needs ~8–10 s of continuous contact before BPM appears.
 - The RPE long-press only logs a hook; no RPE value is emitted yet.
 - The cue/mode mapping is demo behavior, not final product behavior.
-- No frame builder means the protocol side is untouched.
+- Frames are emitted from the latest `SensorStore` snapshot, not from a window
+  accumulator, so `activity` carries `hr` but no intensity/reps/quality yet.
+- The naive perfusion index (10 s peak-to-peak) is inflated by motion and
+  contact transients; treat the contact state as advisory until it is reworked.
 
 ---
 
@@ -289,15 +358,17 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Check | Result |
 | --- | --- |
 | `idf.py build` for esp32c3 | ✅ pass, no warnings |
-| `idf.py size` | ✅ 514,399 bytes total; DRAM 32.3% |
+| `idf.py size` | ✅ 869,504 bytes; DRAM 44.0%; 59% of the app partition free |
+| Host test (`test/clock_test.cpp`) | ✅ mapping, slew, step, RTT reject, boot id |
 | Boot on connected C3 Super Mini | ✅ |
 | USB Serial/JTAG telemetry | ✅ |
+| `boot_id` + build-timestamp clock | ✅ observed (`boot_id=0x…`, plausible epoch) |
 | SSD1306 init | ✅ `0x3C` |
-| LVGL task | ✅ starts, no watchdog |
+| LVGL task | ✅ starts, no watchdog; composes from `SensorStore` |
 | BNO055 init | ✅ `0x28` |
 | MAX30102 init | ✅ `0x57` |
 | MAX30102 raw red/IR data | ✅ visible in telemetry |
-| MAX30102 skin-contact detection | ✅ observed (`FINGER:YES`, IR ~23,600) |
+| MAX30102 skin-contact detection | ⚠️ perfusion gate works; the IR threshold is still tuned for a finger |
 | Buttons / mode switching | ✅ IRQ verified: `isr=13 dispatch=13`, down/up/long events |
 | OLED visual content | ❌ not yet confirmed |
 | BNO055 any-motion IRQ | ✅ `isr=245 dispatch=245` while moving, no drops |
@@ -305,16 +376,20 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | BNO055 live data in IMU mode | ⚠️ polled at 25 Hz; data-ready INT unavailable (SW 3.8) |
 | MAX30102 INT | ✅ `PPG_RDY` at ~25 Hz (`isr=224` over 20 s, no drops) |
 | HR BPM | ⚠️ needs sustained contact |
+| Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
+| BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
+| BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
+| Wi-Fi association | ❌ never completed on the test AP (`AUTH_EXPIRE`, even open) |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |
 | Power bank runtime | ❌ not tested |
-| Server/protocol integration | ❌ not implemented |
+| Server/protocol integration | ⚠️ frames are emitted and relayed; no server yet |
 
 ---
 
 ## 11. How to build and flash
 
 ```bash
-idf-activate
+source ~/.espressif/tools/activate_idf_v6.1.sh
 idf.py build
 idf.py -p /dev/cu.usbmodem* flash monitor
 ```
@@ -325,28 +400,30 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
 
 ## 12. Recommended next steps
 
-1. **Confirm the demo UI and inputs**
-   - Press SW1/SW2/SW3 and confirm mode switching and serial logs.
-   - Confirm the OLED shows the Oximeter / BNO055 / LED-test screens.
-2. **Confirm HR**
-   - Hold the MAX30102 on skin for 10–15 s; confirm `FINGER:YES` and a non-zero BPM.
-   - Tune `kPpgFingerThreshold` and LED current for the bicep strap.
-3. **Sensor INT follow-up**
-   - MAX30102: `PPG_RDY` is working at ~25 Hz. Add a 10 kΩ pull-up if the module lacks one; consider whether 25 Hz wakeups are worth the power.
-   - BNO055: any-motion is verified and available for activity/wake detection. The source is selectable via `kBnoIrqSource` in `main/config/band_config.hpp` (`Auto`, `DataReady`, `AnyMotion`, `NoMotion`, `HighG`). The data-ready INT needs SW 3.14+; this unit reports 3.8, so keep the 25 Hz IMU data fallback unless the module is replaced.
-4. **5 s frame builder**
-   - Aggregate the latest window into a compact `frame_t`.
-   - Serialize the protocol JSON and log it before adding transport.
-5. **Transport**
-   - WebSocket `/ws/device`, `hello`/`welcome`, `ack`, resume, keepalive, backoff.
-   - HTTP `POST /api/ingest` fallback; BLE relay later.
-6. **Buffer and commands**
-   - Compact ring buffer, ack-based drop, persistence decision.
-   - `set_zone`, `set_exercise`, `cue`, `command_ack`.
+1. **Frame ring buffer + acks**
+   - Fixed ring of 720 frames in RAM, `ack` frees `seq <= acked`, overflow drops
+     oldest and leaves a gap. Shared by the BLE and Wi-Fi paths.
+2. **Exact window boundaries**
+   - Cut frames on a `dur` boundary of the synced clock instead of sampling `ts`
+     at send time; a clock step restarts the window.
+3. **Per-window aggregation**
+   - Active fraction (ENMO), intensity, then reps and quality for one assigned
+     exercise. This is what turns the current passthrough frame into a summary.
+4. **BLE command path**
+   - Decode `set_zone` / `set_exercise` / `cue`, act on them, reply
+     `command_ack` (including `ignored` for unknown `cmd`).
+5. **Wi-Fi revisit**
+   - BLE proves the radio transmits, so the `AUTH_EXPIRE` failure is specific to
+     the Wi-Fi path. Re-test against a known-good AP before spending more time
+     on it; the station code is clean and ready.
+6. **Perfusion index rework**
+   - Detrended RMS over 2–4 s, computed independently of the HR algorithm's 8 s
+     warm-up; drives the "signal weak" state.
 7. **Measurement**
-   - HR zone, active/idle, intensity, reps, quality, baseline.
+   - HR zone + over-zone cue with hysteresis, RPE value path.
 8. **Tests**
-   - Host tests for event/button state machines; fake device/server integration; hardware soak.
+   - Host tests for `SensorStore` staleness, frame encoding, ring/ack, zone
+     hysteresis; a fake server for the relay.
 
 ---
 
@@ -354,9 +431,13 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
 
 Run `git log -1 --oneline` and `git status` for the live state; this section is not a mirror of the index.
 
-At the time of this revision the tree had uncommitted documentation updates (ISR/pin/status reconciliation) plus `AGENTS.md` and `docs/CPP_GUIDELINES.md`.
+At the time of this revision the tree carries one uncommitted feature set:
+sensor state store + display/task split, clock/`boot_id`, the Wi-Fi station path,
+the BLE relay transport with its host tools, and the 4 MB partition layout.
 
-`build/` and `managed_components/` are gitignored. `dependencies.lock` should be committed with `main/idf_component.yml` when dependencies change.
+`build/`, `managed_components/`, `.venv/`, and `main/config/secrets.hpp` are
+gitignored. `dependencies.lock` and `tools/uv.lock` must be committed with
+`main/idf_component.yml` and `tools/pyproject.toml` respectively.
 
 ---
 

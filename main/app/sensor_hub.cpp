@@ -1,7 +1,5 @@
 #include "app/sensor_hub.hpp"
 
-#include <cstdio>
-
 #include "config/band_config.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -17,20 +15,26 @@ uint32_t nowMs()
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
 }
 
+// Contact is decided from two independent signals: the IR DC level says the
+// emitter sees tissue, the perfusion index says the AC component is large
+// enough to trust. Either one alone produces false positives on a loose strap.
+ContactState contactFor(uint32_t ir, uint16_t perfusion_permille)
+{
+    if (ir <= kPpgFingerThreshold) {
+        return ContactState::None;
+    }
+    if (perfusion_permille < kPpgMinPerfusionPermille) {
+        return ContactState::Weak;
+    }
+    return ContactState::Good;
+}
+
 }  // namespace
 
-esp_err_t SensorHub::init(I2cBus &bus, BandUiState &ui_state, bool enable_irq)
+esp_err_t SensorHub::init(I2cBus &bus, SensorStore &store, bool enable_irq)
 {
     esp_err_t result = ESP_OK;
-    ui_state_ = &ui_state;
-
-    if (display_.init(bus) != ESP_OK) {
-        ESP_LOGW(TAG, "SSD1306 unavailable; continuing without display");
-        result = ESP_FAIL;
-    } else if (ui_.init(display_) != ESP_OK) {
-        ESP_LOGW(TAG, "LVGL UI unavailable; continuing without display");
-        result = ESP_FAIL;
-    }
+    store_ = &store;
 
     if (imu_.init(bus, &task_, enable_irq) == ESP_OK) {
         imu_ready_ = true;
@@ -55,6 +59,10 @@ esp_err_t SensorHub::init(I2cBus &bus, BandUiState &ui_state, bool enable_irq)
         ESP_LOGW(TAG, "HR algorithm unavailable");
         result = ESP_FAIL;
     }
+
+    // Publish the boot value once; -1 means "unknown" and keeps the frame's
+    // `battery` field absent rather than lying.
+    store_->setBattery(static_cast<int8_t>(battery_.readPercent()), nowMs());
 
     return result;
 }
@@ -105,7 +113,7 @@ void SensorHub::readImu(uint32_t now)
     ImuSample sample;
     esp_err_t err = imu_.read(sample);
     if (err == ESP_OK) {
-        last_imu_ = sample;
+        store_->setImu(sample, now);
     } else if (now - last_imu_error_log_ms_ >= 1000) {
         last_imu_error_log_ms_ = now;
         ESP_LOGW(TAG, "BNO055 read: %s", esp_err_to_name(err));
@@ -120,27 +128,67 @@ void SensorHub::readPpg(uint32_t now)
     uint32_t ir[32]{};
     size_t got = 0;
     esp_err_t err = ppg_.readFifo(red, ir, 32, &got);
+
     if (err == ESP_OK && got > 0) {
         bool finger_present = false;
+        uint32_t max_ir = 0;
         for (size_t i = 0; i < got; ++i) {
-            last_red_ = red[i];
-            last_ir_ = ir[i];
+            if (ir[i] > max_ir) {
+                max_ir = ir[i];
+            }
             if (ir[i] > kPpgFingerThreshold) {
                 hr_.addSample(red[i]);
                 finger_present = true;
             }
         }
-        if (!finger_present) {
+
+        store_->setPpg({red[got - 1], ir[got - 1]}, now);
+
+        if (finger_present) {
+            const int bpm_value = hr_.bpm();
+            const uint16_t bpm = static_cast<uint16_t>(bpm_value < 0 ? 0 : bpm_value);
+            const uint16_t permille = hr_.perfusionPermille();
+            store_->setHr({bpm, permille, contactFor(max_ir, permille)}, now);
+        } else {
             hr_.reset();
+            store_->clearHr(now);
         }
     } else if (err == ESP_ERR_INVALID_STATE) {
         // FIFO overflow: the stream has a discontinuity.
         hr_.reset();
+        store_->clearHr(now);
     } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "MAX30102 read: %s", esp_err_to_name(err));
     }
+
     ppg_.clearInterrupt();
     last_ppg_read_ms_ = now;
+}
+
+void SensorHub::logTelemetry(uint32_t now)
+{
+    const SensorData snap = store_->snapshot();
+
+    ESP_LOGI("OXIMETER", "RAW_IR:%6lu RAW_RED:%6lu BPM:%3u CONTACT:%s PI:%u.%u%%",
+             static_cast<unsigned long>(snap.ppg.reading.ir),
+             static_cast<unsigned long>(snap.ppg.reading.red),
+             static_cast<unsigned>(snap.hr.reading.bpm),
+             snap.hr.reading.contact == ContactState::Good ? "GOOD"
+                 : snap.hr.reading.contact == ContactState::Weak ? "WEAK"
+                                                               : "NONE",
+             snap.hr.reading.perfusion_permille / 10,
+             snap.hr.reading.perfusion_permille % 10);
+
+    const ImuSample &s = snap.imu.sample;
+    if (s.valid) {
+        ESP_LOGI("BNO055", "H:%5.1f R:%5.1f P:%5.1f Acc:%4.1f/%4.1f/%4.1f Cal[S%u G%u A%u M%u] T:%dC",
+                 s.yaw, s.roll, s.pitch, s.accel_x, s.accel_y, s.accel_z,
+                 static_cast<unsigned>(s.calib_sys), static_cast<unsigned>(s.calib_gyro),
+                 static_cast<unsigned>(s.calib_accel), static_cast<unsigned>(s.calib_mag),
+                 static_cast<int>(s.temperature));
+    } else {
+        ESP_LOGW("BNO055", "no valid sample at %lu ms", static_cast<unsigned long>(now));
+    }
 }
 
 void SensorHub::run()
@@ -149,7 +197,7 @@ void SensorHub::run()
         uint32_t pending = 0;
         if (use_irq_) {
             // Sensor ISR handlers give this task a notification. The timeout
-            // keeps display/HR housekeeping running even when no INT arrives.
+            // keeps HR processing and logging running even when no INT arrives.
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kSensorLoopTickMs));
             portENTER_CRITICAL(&irq_mux_);
             pending = irq_pending_;
@@ -190,81 +238,15 @@ void SensorHub::run()
             hr_.process();
         }
 
-        if (now - last_display_ms_ >= 200) {
-            last_display_ms_ = now;
-            updateDisplay();
-        }
-
-        if (now - last_log_ms_ >= 1000 && ui_state_ != nullptr) {
+        if (now - last_log_ms_ >= 1000) {
             last_log_ms_ = now;
-            if (ui_state_->mode == BandMode::Oximeter) {
-                ESP_LOGI("OXIMETER", "RAW_IR:%6lu RAW_RED:%6lu BPM:%3d FINGER:%s",
-                         static_cast<unsigned long>(last_ir_),
-                         static_cast<unsigned long>(last_red_),
-                         hr_.bpm(),
-                         (last_ir_ > kPpgFingerThreshold) ? "YES" : "NO");
-            } else if (ui_state_->mode == BandMode::Imu) {
-                ESP_LOGI("BNO055", "H:%5.1f R:%5.1f P:%5.1f Acc:%4.1f/%4.1f/%4.1f Cal[S%u G%u A%u M%u] T:%dC",
-                         last_imu_.yaw, last_imu_.roll, last_imu_.pitch,
-                         last_imu_.accel_x, last_imu_.accel_y, last_imu_.accel_z,
-                         last_imu_.calib_sys, last_imu_.calib_gyro,
-                         last_imu_.calib_accel, last_imu_.calib_mag,
-                         static_cast<int>(last_imu_.temperature));
-            } else {
-                ESP_LOGI("LEDS", "Pattern:%u", static_cast<unsigned>(ui_state_->led_pattern));
-            }
+            logTelemetry(now);
         }
 
         if (!use_irq_) {
             vTaskDelay(pdMS_TO_TICKS(kSensorLoopTickMs));
         }
     }
-}
-
-void SensorHub::updateDisplay()
-{
-    if (!ui_.ready() || ui_state_ == nullptr) {
-        return;
-    }
-
-    const bool finger = last_ir_ > kPpgFingerThreshold;
-    char buffer[256]{};
-
-    switch (ui_state_->mode) {
-        case BandMode::Oximeter:
-            std::snprintf(buffer, sizeof(buffer),
-                          "OXIMETER\nBPM: %d\nIR: %lu\n%s",
-                          hr_.bpm(),
-                          static_cast<unsigned long>(last_ir_),
-                          finger ? "FINGER: YES" : "FINGER: NO");
-            break;
-
-        case BandMode::Imu:
-            if (last_imu_.valid) {
-                std::snprintf(buffer, sizeof(buffer),
-                              "BNO055\nH:%4.0f R:%4.0f\nP:%4.0f T:%dC\nCal S%u G%u A%u",
-                              last_imu_.yaw, last_imu_.roll, last_imu_.pitch,
-                              static_cast<int>(last_imu_.temperature),
-                              last_imu_.calib_sys, last_imu_.calib_gyro,
-                              last_imu_.calib_accel);
-            } else {
-                std::snprintf(buffer, sizeof(buffer), "BNO055\nOFFLINE");
-            }
-            break;
-
-        case BandMode::LedTest: {
-            static constexpr const char *kPatterns[] = {
-                "Alt", "Strobe", "Solid", "Off",
-            };
-            const uint8_t pattern = ui_state_->led_pattern & 0x03;
-            std::snprintf(buffer, sizeof(buffer),
-                          "LED TEST\nPattern: %s\nLED1: %s\nTap SW3",
-                          kPatterns[pattern], (pattern == 2) ? "ON" : "OFF");
-            break;
-        }
-    }
-
-    ui_.setText(buffer);
 }
 
 }  // namespace band

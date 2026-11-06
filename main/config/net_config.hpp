@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstdint>
+
+// Credentials live in a gitignored header so a fresh clone still builds.
+#if __has_include("config/secrets.hpp")
+#include "config/secrets.hpp"
+#define BAND_HAS_SECRETS 1
+#endif
+
+namespace band::net_cfg {
+
+#ifdef BAND_HAS_SECRETS
+inline constexpr const char *kWifiSsid = secrets::kWifiSsid;
+inline constexpr const char *kWifiPassword = secrets::kWifiPassword;
+inline constexpr const char *kEnterpriseIdentity = secrets::kEnterpriseIdentity;
+inline constexpr const char *kEnterpriseUsername = secrets::kEnterpriseUsername;
+inline constexpr const char *kEnterprisePassword = secrets::kEnterprisePassword;
+inline constexpr const char *kEnterpriseCaPem = secrets::kEnterpriseCaPem;
+#else
+inline constexpr const char *kWifiSsid = "";
+inline constexpr const char *kWifiPassword = "";
+inline constexpr const char *kEnterpriseIdentity = "";
+inline constexpr const char *kEnterpriseUsername = "";
+inline constexpr const char *kEnterprisePassword = "";
+inline constexpr const char *kEnterpriseCaPem = "";
+#endif
+
+// WPA2-Enterprise (802.1X). eduroam and most campus networks use this instead
+// of a shared passphrase.
+enum class EapMethod : uint8_t {
+    PeapMschapv2 = 0,  // what iOS and Android use for eduroam by default
+    TtlsPap,           // some campus RADIUS setups require this instead
+};
+
+inline constexpr bool kEnterprise = false;
+inline constexpr EapMethod kEnterpriseMethod = EapMethod::PeapMschapv2;
+
+// Server-certificate validation. An empty CA PEM plus this off means the band
+// accepts any RADIUS server, which an evil-twin AP can exploit.
+inline constexpr bool kEnterpriseUseDefaultBundle = false;
+
+// Which uplink the band uses. BLE relays through a host (protocol §5) and needs
+// no Wi-Fi credentials or TLS on the device; Wi-Fi talks to the server directly.
+inline constexpr bool kUseBleRelay = true;
+inline constexpr const char *kBleDeviceName = "MacroBand-BLE";
+
+// Empty means "not configured yet": Wi-Fi still connects, but the authoritative
+// clock has to come from SNTP until a server URL is filled in.
+inline constexpr const char *kServerBaseUrl = "";
+inline constexpr const char *kTimePath = "/api/time";
+
+inline constexpr uint32_t kHttpTimeoutMs = 5000;
+
+// Each sync round takes several samples and keeps the one with the lowest
+// round trip, because rtt/2 bounds that sample's error.
+inline constexpr uint32_t kTimeSamples = 3;
+inline constexpr uint32_t kTimeSyncRetryMs = 10000;
+inline constexpr uint32_t kTimeResyncMs = 300000;
+
+// Fallback only. Once the server answers, it is the authority and SNTP stops.
+inline constexpr const char *kSntpServer = "pool.ntp.org";
+inline constexpr uint32_t kSntpNominalRttMs = 20;
+inline constexpr uint32_t kSntpStartAfterFails = 2;
+
+inline constexpr uint32_t kWifiBackoffMinMs = 1000;
+inline constexpr uint32_t kWifiBackoffMaxMs = 30000;
+inline constexpr uint32_t kStatusLogMs = 30000;
+
+}  // namespace band::net_cfg

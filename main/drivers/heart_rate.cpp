@@ -64,6 +64,7 @@ void HeartRate::reset()
     bpm_ = 0;
     min_bpm_ = 0;
     max_bpm_ = 0;
+    perfusion_permille_ = 0;
 }
 
 void HeartRate::process()
@@ -76,6 +77,25 @@ void HeartRate::process()
     const size_t start = (head_ + count_ - n) % kCapacity;
     for (size_t i = 0; i < n; ++i) {
         window_[i] = samples_[(start + i) % kCapacity];
+    }
+
+    // Perfusion index from the same window: the AC component's share of the DC
+    // level. Computed before the algorithm call so the contact gate still has
+    // a value when esp_health refuses the window.
+    float min_v = window_[0];
+    float max_v = window_[0];
+    float sum = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = window_[i];
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        sum += v;
+    }
+    const float mean = sum / static_cast<float>(n);
+    if (mean > 0.0f) {
+        const float pi = (max_v - min_v) / mean;
+        const uint32_t permille = static_cast<uint32_t>(pi * 1000.0f + 0.5f);
+        perfusion_permille_ = static_cast<uint16_t>(permille > 0xFFFFu ? 0xFFFFu : permille);
     }
 
     esp_health_hr_result_t result{};

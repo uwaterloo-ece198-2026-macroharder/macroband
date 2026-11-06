@@ -1,0 +1,549 @@
+#include "app/net_task.hpp"
+
+#include <cstdio>
+#include <cstring>
+
+#include "config/net_config.hpp"
+#include "cJSON.h"
+#include "esp_eap_client.h"
+#include "esp_event.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_sntp.h"
+#include "esp_wifi.h"
+#include "nvs_flash.h"
+
+namespace band {
+namespace {
+
+constexpr const char *TAG = "NET";
+
+// esp_sntp's notification callback takes no context, so the single instance is
+// registered here. The callback only posts an event; all clock mutation stays
+// in net_task.
+NetTask *g_instance = nullptr;
+
+uint32_t nowMs()
+{
+    return static_cast<uint32_t>(TimeBase::monoUs() / 1000);
+}
+
+const char *authModeName(wifi_auth_mode_t mode)
+{
+    switch (mode) {
+        case WIFI_AUTH_OPEN: return "open";
+        case WIFI_AUTH_WPA2_PSK: return "wpa2-psk";
+        case WIFI_AUTH_ENTERPRISE: return "wpa2-enterprise";
+        case WIFI_AUTH_WPA3_PSK: return "wpa3-sae";
+        default: return "other";
+    }
+}
+
+}  // namespace
+
+esp_err_t NetTask::init(TimeBase &time, bool enabled)
+{
+    time_ = &time;
+    enabled_ = enabled;
+    g_instance = this;
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS needs a format: %s", esp_err_to_name(err));
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs init: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    events_ = xQueueCreate(8, sizeof(Event));
+    if (events_ == nullptr) {
+        enabled_ = false;
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (!enabled_) {
+        ESP_LOGW(TAG, "network disabled");
+        return ESP_OK;
+    }
+
+    if (net_cfg::kWifiSsid[0] == '\0') {
+        ESP_LOGW(TAG, "no Wi-Fi credentials (config/secrets.hpp); running offline");
+        enabled_ = false;
+        return ESP_OK;
+    }
+
+    err = esp_netif_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "netif init: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    // The default loop may already exist if something else created it.
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "event loop: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    if (esp_netif_create_default_wifi_sta() == nullptr) {
+        ESP_LOGE(TAG, "no default Wi-Fi STA netif");
+        enabled_ = false;
+        return ESP_FAIL;
+    }
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&init_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi init: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &NetTask::eventHandler,
+                                        this, nullptr);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &NetTask::eventHandler,
+                                        this, nullptr);
+
+    // Credentials come from compiled config for now; nothing is written to NVS.
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi storage: %s", esp_err_to_name(err));
+    }
+
+    wifi_config_t wifi_cfg{};
+    std::snprintf(reinterpret_cast<char *>(wifi_cfg.sta.ssid), sizeof(wifi_cfg.sta.ssid), "%s",
+                  net_cfg::kWifiSsid);
+
+    if (net_cfg::kEnterprise) {
+        // 802.1X: no shared passphrase, and the AP reports WPA2-Enterprise.
+        wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_ENTERPRISE;
+    } else if (net_cfg::kWifiPassword[0] == '\0') {
+        // No passphrase means an open network (captive portals, a dev AP).
+        wifi_cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    } else {
+        std::snprintf(reinterpret_cast<char *>(wifi_cfg.sta.password),
+                      sizeof(wifi_cfg.sta.password), "%s", net_cfg::kWifiPassword);
+        wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    }
+
+    // PMF optional: capable so WPA3-capable APs accept us, not required so
+    // WPA2-only APs do too.
+    wifi_cfg.sta.pmf_cfg.capable = true;
+    wifi_cfg.sta.pmf_cfg.required = false;
+    // Accept both hunting-and-pecking and H2E for WPA3-SAE APs.
+    wifi_cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+
+    ESP_LOGI(TAG, "station: ssid=\"%s\" threshold>=%s psk_len=%u", net_cfg::kWifiSsid,
+             authModeName(static_cast<wifi_auth_mode_t>(wifi_cfg.sta.threshold.authmode)),
+             static_cast<unsigned>(strlen(net_cfg::kWifiPassword)));
+
+    err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi mode: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi config: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    // Must be between set_config() and start(), per the enterprise example.
+    if (net_cfg::kEnterprise) {
+        err = configureEnterprise();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "enterprise setup: %s", esp_err_to_name(err));
+            enabled_ = false;
+            return err;
+        }
+    }
+
+    err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi start: %s", esp_err_to_name(err));
+        enabled_ = false;
+        return err;
+    }
+
+    ESP_LOGI(TAG, "Wi-Fi station started, connecting to \"%s\"", net_cfg::kWifiSsid);
+    return ESP_OK;
+}
+
+esp_err_t NetTask::configureEnterprise()
+{
+    const char *username = net_cfg::kEnterpriseUsername;
+    const char *password = net_cfg::kEnterprisePassword;
+    if (username[0] == '\0' || password[0] == '\0') {
+        ESP_LOGE(TAG, "enterprise: set the username/password in config/secrets.hpp");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // The outer (anonymous) identity is what the AP sees; blank means "same as
+    // the username", which is fine on networks that do not require anonymity.
+    const char *identity =
+        net_cfg::kEnterpriseIdentity[0] != '\0' ? net_cfg::kEnterpriseIdentity : username;
+
+    esp_err_t err = ESP_OK;
+    if (net_cfg::kEnterpriseMethod == net_cfg::EapMethod::TtlsPap) {
+        err = esp_eap_client_set_eap_methods(ESP_EAP_TYPE_TTLS);
+        if (err == ESP_OK) {
+            err = esp_eap_client_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_PAP);
+        }
+        ESP_LOGI(TAG, "enterprise auth: EAP-TTLS/PAP as \"%s\"", identity);
+    } else {
+        err = esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP);
+        ESP_LOGI(TAG, "enterprise auth: PEAP/MSCHAPv2 as \"%s\"", identity);
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = esp_eap_client_set_identity(reinterpret_cast<const unsigned char *>(identity),
+                                      static_cast<int>(strlen(identity)));
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_eap_client_set_username(reinterpret_cast<const unsigned char *>(username),
+                                      static_cast<int>(strlen(username)));
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_eap_client_set_password(reinterpret_cast<const unsigned char *>(password),
+                                      static_cast<int>(strlen(password)));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (net_cfg::kEnterpriseCaPem[0] != '\0') {
+        // The API takes the length including the trailing NUL.
+        err = esp_eap_client_set_ca_cert(
+            reinterpret_cast<const unsigned char *>(net_cfg::kEnterpriseCaPem),
+            static_cast<int>(strlen(net_cfg::kEnterpriseCaPem)) + 1);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "enterprise: RADIUS certificate checked against the configured CA");
+        }
+        return err;
+    }
+
+    if (net_cfg::kEnterpriseUseDefaultBundle) {
+        err = esp_eap_client_use_default_cert_bundle(true);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "enterprise: RADIUS certificate checked against the IDF CA bundle");
+        }
+        return err;
+    }
+
+    ESP_LOGW(TAG, "enterprise: no CA configured, RADIUS server identity is NOT verified");
+    return ESP_OK;
+}
+
+esp_err_t NetTask::start()
+{
+    if (!enabled_) {
+        return ESP_OK;
+    }
+
+    BaseType_t ok = xTaskCreate(taskEntry, "net_task", 6144, this, 4, &task_);
+    if (ok != pdPASS) {
+        task_ = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
+
+    started_ = true;
+    next_connect_ms_ = nowMs() + net_cfg::kWifiBackoffMinMs;
+    return ESP_OK;
+}
+
+void NetTask::taskEntry(void *arg)
+{
+    static_cast<NetTask *>(arg)->run();
+}
+
+void NetTask::eventHandler(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    auto *self = static_cast<NetTask *>(arg);
+    if (self == nullptr || self->events_ == nullptr) {
+        return;
+    }
+
+    Event event{};
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        auto *info = static_cast<wifi_event_sta_disconnected_t *>(data);
+        event.kind = EventKind::Disconnected;
+        if (info != nullptr) {
+            event.reason = info->reason;
+            ESP_LOGW(TAG, "disconnected: reason=%u rssi=%d", static_cast<unsigned>(info->reason),
+                     static_cast<int>(info->rssi));
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        auto *got_ip = static_cast<ip_event_got_ip_t *>(data);
+        if (got_ip != nullptr) {
+            ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&got_ip->ip_info.ip));
+        }
+        event.kind = EventKind::Connected;
+    } else {
+        return;
+    }
+
+    (void)xQueueSend(self->events_, &event, 0);
+}
+
+void NetTask::sntpSyncCallback(struct timeval *tv)
+{
+    (void)tv;
+    if (g_instance == nullptr || g_instance->events_ == nullptr) {
+        return;
+    }
+    const Event event{EventKind::SntpSynced, 0};
+    (void)xQueueSend(g_instance->events_, &event, 0);
+}
+
+void NetTask::run()
+{
+    ESP_LOGI(TAG, "net task started");
+
+    for (;;) {
+        Event event{};
+        if (xQueueReceive(events_, &event, pdMS_TO_TICKS(250)) == pdTRUE) {
+            switch (event.kind) {
+                case EventKind::Connected:
+                    onConnected();
+                    break;
+                case EventKind::Disconnected:
+                    onDisconnected(static_cast<wifi_err_reason_t>(event.reason));
+                    break;
+                case EventKind::SntpSynced: {
+                    struct timeval tv {};
+                    if (gettimeofday(&tv, nullptr) == 0 && tv.tv_sec > 0) {
+                        const uint64_t server_ms = static_cast<uint64_t>(tv.tv_sec) * 1000ull +
+                                                   static_cast<uint64_t>(tv.tv_usec) / 1000ull;
+                        time_->syncToServer(server_ms, net_cfg::kSntpNominalRttMs);
+                    }
+                    break;
+                }
+            }
+        }
+
+        const uint32_t now = nowMs();
+        time_->tick();
+        maybeConnect(now);
+        maybeSyncTime(now);
+
+        if (now - last_status_log_ms_ >= net_cfg::kStatusLogMs) {
+            last_status_log_ms_ = now;
+            ESP_LOGI(TAG, "state: wifi=%s synced=%s epoch=%llu rtt=%lu ms",
+                     connected_ ? "up" : "down", time_->synced() ? "yes" : "no",
+                     static_cast<unsigned long long>(time_->epochMs()),
+                     static_cast<unsigned long>(time_->lastRttMs()));
+        }
+    }
+}
+
+void NetTask::onConnected()
+{
+    connected_ = true;
+    backoff_ms_ = 0;
+    next_connect_ms_ = 0;
+
+    // Modem sleep is the difference between a session and half a session on a
+    // power bank. DTIM latency is irrelevant for 1 frame / 5 s.
+    const esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "power save: %s", esp_err_to_name(err));
+    }
+
+    failed_syncs_ = 0;
+    // Give DHCP and DNS a moment before the first request.
+    next_sync_ms_ = nowMs() + 500;
+    ESP_LOGI(TAG, "Wi-Fi connected");
+}
+
+void NetTask::onDisconnected(wifi_err_reason_t reason)
+{
+    (void)reason;
+    connected_ = false;
+    if (!started_) {
+        return;
+    }
+
+    backoff_ms_ = backoff_ms_ == 0 ? net_cfg::kWifiBackoffMinMs : backoff_ms_ * 2;
+    if (backoff_ms_ > net_cfg::kWifiBackoffMaxMs) {
+        backoff_ms_ = net_cfg::kWifiBackoffMaxMs;
+    }
+    next_connect_ms_ = nowMs() + backoff_ms_;
+    ESP_LOGW(TAG, "Wi-Fi disconnected, retry in %lu ms",
+             static_cast<unsigned long>(backoff_ms_));
+}
+
+void NetTask::maybeConnect(uint32_t now_ms)
+{
+    if (connected_ || next_connect_ms_ == 0) {
+        return;
+    }
+    if (static_cast<int32_t>(now_ms - next_connect_ms_) < 0) {
+        return;
+    }
+
+    next_connect_ms_ = 0;
+    const esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "connect: %s", esp_err_to_name(err));
+        // Re-arm the backoff; a failed call produces no disconnect event.
+        onDisconnected(WIFI_REASON_UNSPECIFIED);
+    }
+}
+
+void NetTask::maybeSyncTime(uint32_t now_ms)
+{
+    if (!connected_) {
+        return;
+    }
+
+    if (net_cfg::kServerBaseUrl[0] == '\0') {
+        // No server to ask: the clock comes from SNTP for now.
+        startSntp(true);
+        return;
+    }
+
+    if (static_cast<int32_t>(now_ms - next_sync_ms_) < 0) {
+        return;
+    }
+
+    if (syncTimeFromServer()) {
+        failed_syncs_ = 0;
+        server_synced_ = true;
+        if (sntp_running_) {
+            esp_sntp_stop();
+            sntp_running_ = false;
+            ESP_LOGI(TAG, "server time accepted; SNTP fallback stopped");
+        }
+        next_sync_ms_ = now_ms + net_cfg::kTimeResyncMs;
+        return;
+    }
+
+    ++failed_syncs_;
+    next_sync_ms_ = now_ms + net_cfg::kTimeSyncRetryMs;
+    if (failed_syncs_ >= net_cfg::kSntpStartAfterFails) {
+        startSntp(false);
+    }
+}
+
+bool NetTask::syncTimeFromServer()
+{
+    char url[128]{};
+    std::snprintf(url, sizeof(url), "%s%s", net_cfg::kServerBaseUrl, net_cfg::kTimePath);
+
+    esp_http_client_config_t config{};
+    config.url = url;
+    config.timeout_ms = net_cfg::kHttpTimeoutMs;
+    config.method = HTTP_METHOD_GET;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == nullptr) {
+        ESP_LOGE(TAG, "http client alloc failed");
+        return false;
+    }
+
+    // Several samples, keep the one with the smallest round trip: rtt/2 bounds
+    // that sample's error, and the first request may include a TLS handshake.
+    uint64_t best_server_ms = 0;
+    uint64_t best_mono_us = 0;
+    uint32_t best_rtt_ms = UINT32_MAX;
+
+    for (uint32_t i = 0; i < net_cfg::kTimeSamples; ++i) {
+        const uint64_t start_us = TimeBase::monoUs();
+        const esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "http open: %s", esp_err_to_name(err));
+            break;
+        }
+
+        const int content_length = esp_http_client_fetch_headers(client);
+        char body[128]{};
+        int total = 0;
+        if (content_length >= 0) {
+            while (total < static_cast<int>(sizeof(body) - 1)) {
+                const int read = esp_http_client_read(client, body + total,
+                                                      static_cast<int>(sizeof(body) - 1) - total);
+                if (read <= 0) {
+                    break;
+                }
+                total += read;
+                if (total >= content_length) {
+                    break;
+                }
+            }
+        }
+        const uint64_t end_us = TimeBase::monoUs();
+        const int status = esp_http_client_get_status_code(client);
+        esp_http_client_close(client);
+
+        if (content_length < 0) {
+            ESP_LOGW(TAG, "http headers failed");
+            break;
+        }
+        if (total <= 0 || status != 200) {
+            ESP_LOGW(TAG, "time request: status=%d bytes=%d", status, total);
+            break;
+        }
+
+        cJSON *root = cJSON_Parse(body);
+        if (root == nullptr) {
+            ESP_LOGW(TAG, "time response is not JSON: %s", body);
+            break;
+        }
+        const cJSON *stamp = cJSON_GetObjectItemCaseSensitive(root, "server_time");
+        const bool valid = cJSON_IsNumber(stamp) && stamp->valuedouble > 0;
+        const double value = valid ? stamp->valuedouble : 0;
+        cJSON_Delete(root);
+
+        if (!valid) {
+            ESP_LOGW(TAG, "time response has no server_time");
+            break;
+        }
+
+        const uint32_t rtt_ms = static_cast<uint32_t>((end_us - start_us) / 1000);
+        if (rtt_ms < best_rtt_ms) {
+            best_rtt_ms = rtt_ms;
+            best_server_ms = static_cast<uint64_t>(value);
+            best_mono_us = end_us;
+        }
+    }
+
+    esp_http_client_cleanup(client);
+
+    if (best_rtt_ms == UINT32_MAX) {
+        return false;
+    }
+
+    const Clock::Sync result = time_->syncToServer(best_server_ms, best_rtt_ms, best_mono_us);
+    return result.accepted;
+}
+
+void NetTask::startSntp(bool no_server_url)
+{
+    if (sntp_running_) {
+        return;
+    }
+
+    ESP_LOGW(TAG, "starting SNTP fallback (%s)",
+             no_server_url ? "no server URL configured" : "server unreachable");
+
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, net_cfg::kSntpServer);
+    esp_sntp_set_time_sync_notification_cb(&NetTask::sntpSyncCallback);
+    esp_sntp_init();
+    sntp_running_ = true;
+}
+
+}  // namespace band

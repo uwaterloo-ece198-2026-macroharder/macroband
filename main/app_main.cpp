@@ -1,12 +1,20 @@
 #include "app/band_app.hpp"
 #include "app/band_ui.hpp"
+#include "app/ble_service.hpp"
+#include "app/net_task.hpp"
+#include "app/screen.hpp"
 #include "app/sensor_hub.hpp"
+#include "app/sensor_state.hpp"
+#include "app/time_base.hpp"
 #include "config/band_config.hpp"
+#include "config/net_config.hpp"
 #include "drivers/buzzer.hpp"
 #include "drivers/cue.hpp"
+#include "drivers/display_ui.hpp"
 #include "drivers/i2c_bus.hpp"
 #include "drivers/led.hpp"
 #include "drivers/button.hpp"
+#include "drivers/ssd1306.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "irq/app_event.hpp"
@@ -48,17 +56,26 @@ extern "C" void app_main(void)
 
     static band::AppEventBus events;
     band::IrqBus &irq = band::IrqBus::instance();
+    static band::TimeBase time;
     static band::StatusLeds leds;
     static band::Buzzer buzzer;
     static band::CueEngine cue;
     static band::ButtonManager buttons;
     static band::I2cBus bus;
     static band::BandUiState ui_state;
+    static band::SensorStore sensors;
+    static band::Ssd1306 display;
+    static band::DisplayUi ui;
+    static band::ScreenContext screen;
     static band::SensorHub hub;
     static band::BandApp app;
+    static band::NetTask net;
 
     ESP_ERROR_CHECK(events.init());
     ESP_ERROR_CHECK(irq.init());
+    // Clock and session identity come first: every later log line, TLS
+    // connection, and frame timestamp depends on them.
+    ESP_ERROR_CHECK(time.init());
 
     ESP_ERROR_CHECK(leds.init());
     ESP_ERROR_CHECK(buzzer.init(band::kPinBuzzer, band::kBuzzerPassive, band::kBuzzerFreqHz));
@@ -67,7 +84,14 @@ extern "C" void app_main(void)
 
     esp_err_t err = bus.init(band::kPinSda, band::kPinScl, band::kI2cFreqHz);
     if (err == ESP_OK) {
-        esp_err_t hub_err = hub.init(bus, ui_state, /*enable_irq=*/true);
+        // Display first so the boot screen appears even if a sensor is missing.
+        if (display.init(bus) != ESP_OK) {
+            ESP_LOGW(TAG, "SSD1306 unavailable; continuing without display");
+        } else if (ui.init(display) != ESP_OK) {
+            ESP_LOGW(TAG, "LVGL UI unavailable; continuing without display");
+        }
+
+        esp_err_t hub_err = hub.init(bus, sensors, /*enable_irq=*/true);
         if (hub_err != ESP_OK) {
             ESP_LOGW(TAG, "sensor hub initialized with warnings");
         }
@@ -76,6 +100,14 @@ extern "C" void app_main(void)
         hub.setImuIrqCallback(&onImuIrq, &events);
         // hub.start() creates sensor_task before enabling the sensor INT pins.
         ESP_ERROR_CHECK(hub.start(&irq));
+
+        // The LVGL task composes its own screens from the store; the sensor
+        // task never formats text or touches LVGL.
+        screen.store = &sensors;
+        screen.ui = &ui_state;
+        screen.imu_ready = hub.imuReady();
+        screen.ppg_ready = hub.ppgReady();
+        ui.setComposer(&band::composeScreen, &screen);
     } else {
         ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(err));
     }
@@ -86,6 +118,22 @@ extern "C" void app_main(void)
     // Start the dispatcher last: both consumer tasks now exist, and any edges
     // captured during boot are already sitting in the IRQ queue.
     ESP_ERROR_CHECK(irq.startTask(band::kIrqTaskPriority, band::kIrqTaskStackBytes));
+
+    // Network last: Wi-Fi init allocates and can take a moment, and the band
+    // must be usable without it. net_task owns connect/backoff and time sync.
+    if (band::net_cfg::kUseBleRelay) {
+        esp_err_t ble_err = band::bleStart(time, sensors);
+        if (ble_err != ESP_OK) {
+            ESP_LOGW(TAG, "BLE relay failed to start: %s", esp_err_to_name(ble_err));
+        }
+    } else {
+        esp_err_t net_err = net.init(time);
+        if (net_err != ESP_OK) {
+            ESP_LOGW(TAG, "network init failed: %s", esp_err_to_name(net_err));
+        } else if (net.start() != ESP_OK) {
+            ESP_LOGW(TAG, "net task not started");
+        }
+    }
 
     ESP_LOGI(TAG, "MacroBand ready");
 }

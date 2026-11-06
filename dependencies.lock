@@ -9,6 +9,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.0.1
+  espressif/cjson:
+    component_hash: e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.7.19~2
   espressif/esp_health:
     component_hash: a7bd4859e7a21123c3f06316dec73cef0f0c5883e7605d6360056ac70ac4fe41
     dependencies: []
@@ -29,9 +39,10 @@ dependencies:
     version: 9.2.0
 direct_dependencies:
 - adithya-187326/bno055
+- espressif/cjson
 - espressif/esp_health
 - idf
 - lvgl/lvgl
-manifest_hash: b5bacd704d0f24db187f5d7a20bb424ea1b04fe45605255b1ad94df8239bf7e6
+manifest_hash: 0224dba120063ea9b5baa13f0208b766f1b1bbd2c5b2f7e547c33727a06dbd34
 target: esp32c3
 version: 3.0.0

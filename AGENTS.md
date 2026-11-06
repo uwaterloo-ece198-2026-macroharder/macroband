@@ -80,6 +80,28 @@ idf.py -p /dev/cu.usbmodemXXXX monitor
 - A monitor killed with `SIGTERM` exits `-15`; that is not a firmware crash.
 - **Kill the monitor before flashing**; otherwise esptool cannot open the port.
 
+### Host tools and host tests
+
+Python tools live in `tools/` and are managed by `uv`; details are in
+[`tools/README.md`](tools/README.md).
+
+```bash
+cd tools && uv sync                      # creates tools/.venv
+cd tools && uv run ble_scan.py MacroBand # is the band advertising at all?
+cd tools && uv run ble_relay.py          # BLE frames -> host (protocol §5)
+```
+
+The band must be built with `net_cfg::kUseBleRelay = true` for the relay path.
+macOS needs Bluetooth permission for the host app on first use.
+
+`main/core/` is ESP-IDF-free so it can be tested on the host:
+
+```bash
+clang++ -std=c++17 -Wall -Wextra -Werror -I main \
+    test/clock_test.cpp main/core/clock.cpp -o build/host/clock_test \
+    && build/host/clock_test
+```
+
 ## 3. Agent workflow
 
 1. Read `AGENTS.md`, `README.md`, and the docs relevant to the task.

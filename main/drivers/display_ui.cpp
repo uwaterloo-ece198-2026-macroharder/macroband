@@ -65,6 +65,15 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     return ESP_OK;
 }
 
+void DisplayUi::setComposer(ComposeFn fn, void *ctx)
+{
+    // Context first: if the LVGL task observes a non-null composer, the context
+    // it will be handed is already valid.
+    compose_ctx_ = ctx;
+    last_compose_ms_ = 0;
+    compose_ = fn;
+}
+
 void DisplayUi::setText(const char *text)
 {
     if (!ready() || lock_ == nullptr) {
@@ -148,9 +157,28 @@ void DisplayUi::taskEntry(void *arg)
     static_cast<DisplayUi *>(arg)->run();
 }
 
+void DisplayUi::composeIfDue()
+{
+    if (compose_ == nullptr || label_ == nullptr) {
+        return;
+    }
+
+    const uint32_t now = tickGetCb();
+    if (last_compose_ms_ != 0 && (now - last_compose_ms_) < kComposePeriodMs) {
+        return;
+    }
+    last_compose_ms_ = now;
+
+    char buffer[256]{};
+    compose_(compose_ctx_, buffer, sizeof(buffer));
+    setText(buffer);
+}
+
 void DisplayUi::run()
 {
     for (;;) {
+        composeIfDue();
+
         lock();
         uint32_t delay_ms = lv_timer_handler();
         unlock();

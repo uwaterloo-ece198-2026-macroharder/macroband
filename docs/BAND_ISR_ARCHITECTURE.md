@@ -672,7 +672,13 @@ public:
 | `main/drivers/heart_rate.cpp` | `esp_health` HR algorithm wrapper. |
 | `main/drivers/battery.hpp` | Battery abstraction; unknown default. |
 | `main/app/band_ui.hpp` | Shared mode/pattern state between app and sensor tasks. |
-| `main/app/sensor_hub.cpp` | Sensor task: IRQ-driven reads with a 30 ms fallback, HR processing, LVGL label updates. |
+| `main/app/sensor_hub.cpp` | Sensor task: IRQ-driven reads with a 30 ms fallback, HR processing, publishes into `SensorStore`. |
+| `main/app/sensor_state.hpp/.cpp` | `SensorStore`: per-group `portMUX` locks, `SensorData` value snapshots, staleness helpers. |
+| `main/app/screen.cpp` | `DisplayUi` composer: formats a screen from a sensor snapshot, no driver access. |
+| `main/app/time_base.cpp` | Clock glue: boot id from the RNG, build-timestamp bootstrap, system-clock steps. |
+| `main/app/ble_service.cpp` | BLE peripheral: GATT service (frames/ack/time/command), JSON frame producer, host relay transport. |
+| `main/app/net_task.cpp` | Wi-Fi station lifecycle, reconnect backoff, `GET /api/time` sync, SNTP fallback, AP scan diagnostic. |
+| `main/core/clock.cpp` | Monotonic→epoch mapping, slew/step discipline, 63-bit boot id. Host-testable. |
 | `main/app/band_app.cpp` | App task: button debounce tick, mode switching, RPE hook, cue tick. |
 
 Dependencies (`main/idf_component.yml`):

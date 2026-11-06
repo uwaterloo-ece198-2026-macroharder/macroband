@@ -14,11 +14,21 @@
 
 namespace band {
 
-// LVGL-backed UI for the SSD1306. The sensor task updates the label; a small
-// LVGL task renders it and flushes the 1-bit buffer through esp_lcd.
+// LVGL-backed UI for the SSD1306. This class owns the LVGL task, the label and
+// the flush path; it does not own any sensor state. A composer callback fills
+// the label text from whatever state the app layer wants to show, so display
+// rendering never touches drivers or the sensor path.
 class DisplayUi {
 public:
+    // Runs in the LVGL task. Fill `buf` only: no LVGL calls, no I2C, no locks.
+    using ComposeFn = void (*)(void *ctx, char *buf, size_t len);
+
     esp_err_t init(Ssd1306 &display);
+
+    // Call after the composer's context is initialised and populated. Safe from
+    // any task; the LVGL task starts composing on its next pass.
+    void setComposer(ComposeFn fn, void *ctx);
+
     void setText(const char *text);
     void setLines(const char *line1, const char *line2,
                   const char *line3, const char *line4);
@@ -28,11 +38,14 @@ public:
 private:
     static constexpr size_t kPaletteSize = 8;
     static constexpr size_t kBufferSize = kDisplayWidth * kDisplayHeight / 8;
+    // Recompose at 5 Hz: faster than the eye needs, slower than the I2C flush.
+    static constexpr uint32_t kComposePeriodMs = 200;
 
     static void flushCb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map);
     static uint32_t tickGetCb();
     static void taskEntry(void *arg);
     void run();
+    void composeIfDue();
     void lock();
     void unlock();
 
@@ -41,6 +54,9 @@ private:
     lv_obj_t *label_ = nullptr;
     SemaphoreHandle_t lock_ = nullptr;
     TaskHandle_t task_ = nullptr;
+    ComposeFn compose_ = nullptr;
+    void *compose_ctx_ = nullptr;
+    uint32_t last_compose_ms_ = 0;
     alignas(4) uint8_t draw_buffer_[kBufferSize + kPaletteSize]{};
     alignas(4) uint8_t oled_buffer_[kBufferSize]{};
 };

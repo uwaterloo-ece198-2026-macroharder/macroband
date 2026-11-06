@@ -17,11 +17,14 @@ A small fitness band firmware for the **ESP32-C3 Super Mini**:
 - MAX30102 heart-rate / SpO₂ sensor
 - Two status LEDs and a passive piezo buzzer
 - Deferred GPIO interrupt bus for buttons and sensors
+- BLE relay transport (protocol §5) next to the Wi-Fi path
 - USB Serial/JTAG console for logs and telemetry
 
-It currently boots, starts the LVGL UI, reads the sensors, and runs the buttons
-on interrupts. OLED visual output is not fully confirmed yet. The 5 s frame
-builder, transport, server commands, and HR-zone logic are still to come.
+It boots, starts the LVGL UI, reads the sensors, and runs the buttons on
+interrupts. It emits one protocol-shaped frame every 5 s, either over BLE to a
+host relay or over Wi-Fi once that path is working. The 5 s aggregation (reps,
+quality), the frame ring buffer and acks, server commands, and HR-zone logic are
+still to come.
 
 ---
 
@@ -61,6 +64,20 @@ Each mode switch gives one short LED/buzzer pulse.
 
 ---
 
+## Host tools
+
+Python tools for the BLE relay live in `tools/` and are managed with `uv`:
+
+```bash
+cd tools && uv sync
+cd tools && uv run ble_scan.py MacroBand   # is the band advertising?
+cd tools && uv run ble_relay.py            # band frames -> host
+```
+
+See [`tools/README.md`](tools/README.md).
+
+---
+
 ## Docs
 
 Technical detail lives in `docs/`, not here:
@@ -77,6 +94,7 @@ Technical detail lives in `docs/`, not here:
   Super Mini board notes.
 - [`docs/IRQ_BUS_INVESTIGATION.md`](docs/IRQ_BUS_INVESTIGATION.md) — the IRQ
   bring-up story, the watchdog failure, and the restoration checklist.
+- [`tools/README.md`](tools/README.md) — host BLE scan and relay tools.
 
 ---
 
@@ -89,11 +107,12 @@ Technical detail lives in `docs/`, not here:
 | MAX30102 (`PPG_RDY` IRQ) | ✅ |
 | BNO055 data | ✅ 25 Hz fallback; any-motion IRQ on SW 3.8 |
 | Heart rate | ✅ |
-| Frame builder / transport | ❌ not yet |
+| 5 s frame emission | ✅ BLE relay path (Wi-Fi transport pending) |
+| Frame ring buffer / acks | ❌ not yet |
 | Server commands / zones / RPE value | ❌ not yet |
 
 See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Nov. 1, 2026
+Last update: Nov. 6, 2026

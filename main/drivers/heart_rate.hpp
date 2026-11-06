@@ -26,6 +26,10 @@ public:
     uint16_t minBpm() const { return min_bpm_; }
     uint16_t maxBpm() const { return max_bpm_; }
 
+    // AC/DC ratio of the red channel over the last processed window, in
+    // tenths of a percent. A contact-quality gate, not SpO2.
+    uint16_t perfusionPermille() const { return perfusion_permille_; }
+
 private:
     static constexpr size_t kCapacity = 1000;  // up to 10 s at 100 Hz
 
@@ -37,6 +41,7 @@ private:
     size_t min_samples_ = 0;
     size_t window_samples_ = 0;
     uint32_t sample_rate_hz_ = 0;
+    uint16_t perfusion_permille_ = 0;
     int bpm_ = 0;
     uint16_t min_bpm_ = 0;
     uint16_t max_bpm_ = 0;

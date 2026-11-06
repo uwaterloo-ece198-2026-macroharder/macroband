@@ -2,7 +2,13 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "app/band_app.cpp"
+        "app/ble_service.cpp"
+        "app/net_task.cpp"
+        "app/screen.cpp"
         "app/sensor_hub.cpp"
+        "app/sensor_state.cpp"
+        "app/time_base.cpp"
+        "core/clock.cpp"
         "irq/irq.cpp"
         "irq/app_event.cpp"
         "drivers/button.cpp"
@@ -23,6 +29,14 @@ idf_component_register(
         esp_driver_ledc
         esp_timer
         esp_lcd
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        nvs_flash
+        wpa_supplicant
+        bt
+        lwip
         lvgl__lvgl
         adithya-187326__bno055
         espressif__esp_health

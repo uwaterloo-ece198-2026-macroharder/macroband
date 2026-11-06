@@ -1,0 +1,9 @@
+# MacroBand partition layout — 4 MB module (ESP32-C3FN4).
+#
+# Wi-Fi + TLS + LVGL put the app over the old 1 MB single-app partition, so the
+# app gets 2 MB and the remainder stays free for a future LittleFS spool.
+#
+# Name,     Type, SubType, Offset,   Size,     Flags
+nvs,        data, nvs,     0x9000,   0x6000,
+phy_init,   data, phy,     0xf000,   0x1000,
+factory,    app,  factory, 0x10000,  0x200000,

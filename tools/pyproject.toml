@@ -1,0 +1,16 @@
+[project]
+name = "macroband-tools"
+version = "0.1.0"
+description = "Host-side bring-up tools: BLE scan and the BLE-to-server relay."
+requires-python = ">=3.11"
+dependencies = [
+    "bleak>=3.0.2",
+]
+
+[tool.uv]
+# No build backend: these are scripts, not an installable package.
+package = false
+
+# Mark this directory as its own workspace root. Without this, uv walks up the
+# tree and adds tools/ to whatever workspace happens to sit above the repo.
+[tool.uv.workspace]

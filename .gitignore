@@ -3,3 +3,10 @@
 managed_components
 .cache
 .vscode
+
+# local credentials (never commit)
+main/config/secrets.hpp
+
+# host tooling
+.venv
+__pycache__
