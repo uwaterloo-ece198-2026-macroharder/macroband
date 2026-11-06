@@ -1,8 +1,10 @@
 #include "app/net_task.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include "app/ui_status.hpp"
 #include "config/net_config.hpp"
 #include "cJSON.h"
 #include "esp_eap_client.h"
@@ -435,6 +437,7 @@ void NetTask::onConnected()
     connected_ = true;
     backoff_ms_ = 0;
     next_connect_ms_ = 0;
+    uiStatusSetWifi(true);
 
     // Modem sleep for power-bank runtime; DTIM latency is irrelevant at 1 frame / 5 s.
     const esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
@@ -454,6 +457,7 @@ void NetTask::onConnected()
 void NetTask::onDisconnected(wifi_err_reason_t reason)
 {
     connected_ = false;
+    uiStatusSetWifi(false);
     if (!started_) {
         return;
     }
@@ -483,12 +487,82 @@ void NetTask::maybeConnect(uint32_t now_ms)
     }
 
     next_connect_ms_ = 0;
+    if (net_cfg::kScanOnBoot && !scanned_) {
+        scanned_ = true;
+        scanAndLog();
+    }
     const esp_err_t err = esp_wifi_connect();
     if (err != ESP_OK) {
         // A failed call produces no disconnect event, so arm the retry here.
         scheduleReconnect();
         ESP_LOGW(TAG, "connect call: %s, retry in %lu ms", esp_err_to_name(err),
                  static_cast<unsigned long>(backoff_ms_));
+    }
+}
+
+void NetTask::scanAndLog()
+{
+    // Hidden APs only reveal their SSID in a probe response, so ask for them.
+    wifi_scan_config_t scan_cfg{};
+    scan_cfg.show_hidden = true;
+
+    ESP_LOGI(TAG, "scan: start");
+    const esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "scan: %s", esp_err_to_name(err));
+        return;
+    }
+
+    uint16_t ap_count = 0;
+    if (esp_wifi_scan_get_ap_num(&ap_count) != ESP_OK) {
+        ESP_LOGW(TAG, "scan: no AP count");
+        return;
+    }
+    if (ap_count == 0) {
+        ESP_LOGW(TAG, "scan: no APs visible");
+        return;
+    }
+
+    const uint16_t wanted = ap_count < net_cfg::kScanMaxApsLogged ? ap_count
+                                                                  : net_cfg::kScanMaxApsLogged;
+    auto *records = static_cast<wifi_ap_record_t *>(
+        std::calloc(wanted, sizeof(wifi_ap_record_t)));
+    if (records == nullptr) {
+        ESP_LOGW(TAG, "scan: %u APs, no memory to list them", static_cast<unsigned>(ap_count));
+        return;
+    }
+
+    uint16_t listed = wanted;
+    const esp_err_t rec_err = esp_wifi_scan_get_ap_records(&listed, records);
+    if (rec_err != ESP_OK) {
+        ESP_LOGW(TAG, "scan: records: %s", esp_err_to_name(rec_err));
+        std::free(records);
+        return;
+    }
+
+    ESP_LOGI(TAG, "scan: %u APs", static_cast<unsigned>(ap_count));
+    bool found = false;
+    int target_rssi = 0;
+    unsigned target_channel = 0;
+    for (uint16_t i = 0; i < listed; ++i) {
+        const wifi_ap_record_t &ap = records[i];
+        const char *ssid = reinterpret_cast<const char *>(ap.ssid);
+        ESP_LOGI(TAG, "scan: \"%s\" ch=%u rssi=%d auth=%s", ssid,
+                 static_cast<unsigned>(ap.primary), static_cast<int>(ap.rssi),
+                 authModeName(ap.authmode));
+        if (!found && std::strcmp(ssid, net_cfg::kWifiSsid) == 0) {
+            found = true;
+            target_rssi = ap.rssi;
+            target_channel = ap.primary;
+        }
+    }
+    std::free(records);
+
+    if (found) {
+        ESP_LOGI(TAG, "scan: target \"%s\" ch=%u rssi=%d", net_cfg::kWifiSsid, target_channel,
+                 target_rssi);
+    } else {
+        ESP_LOGW(TAG, "scan: target \"%s\" not found", net_cfg::kWifiSsid);
     }
 }
 

@@ -42,7 +42,7 @@ inline constexpr bool kEnterpriseUseDefaultBundle = false;
 
 // Which uplink the band uses. BLE relays through a host (protocol §5) and needs
 // no Wi-Fi credentials or TLS on the device; Wi-Fi talks to the server directly.
-inline constexpr bool kUseBleRelay = true;
+inline constexpr bool kUseBleRelay = false;
 inline constexpr const char *kBleDeviceName = "MacroBand-BLE";
 
 // Empty means "not configured yet": Wi-Fi still connects, but the authoritative
@@ -69,6 +69,12 @@ inline constexpr uint32_t kSntpStartAfterFails = 2;
 // power fixes it; 8.5 dBm still covers the room the band is used in. Unit is
 // 0.25 dBm per esp_wifi_set_max_tx_power(); 0 keeps the chip default.
 inline constexpr int8_t kWifiMaxTxPowerQdbm = 34;  // 8.5 dBm
+
+// Diagnostic: scan once before the first association and log every visible AP
+// (SSID, channel, RSSI, auth mode). Costs a few seconds of association time;
+// turn it off once bring-up is done.
+inline constexpr bool kScanOnBoot = true;
+inline constexpr uint16_t kScanMaxApsLogged = 16;
 
 inline constexpr uint32_t kWifiBackoffMinMs = 1000;
 inline constexpr uint32_t kWifiBackoffMaxMs = 30000;

@@ -45,6 +45,7 @@ private:
     void onDisconnected(wifi_err_reason_t reason);
     void scheduleReconnect();
     void maybeConnect(uint32_t now_ms);
+    void scanAndLog();
     void maybeSyncTime(uint32_t now_ms);
     bool syncTimeFromServer();
     esp_err_t configureEnterprise();
@@ -57,6 +58,7 @@ private:
     bool enabled_ = false;
     bool started_ = false;
     bool sntp_running_ = false;
+    bool scanned_ = false;
     uint32_t backoff_ms_ = 0;
     uint32_t next_connect_ms_ = 0;
     uint32_t next_sync_ms_ = 0;

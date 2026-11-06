@@ -25,7 +25,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | ESP-IDF project / CMake | ✅ | Builds for `esp32c3` with IDF v6.1 |
 | Firmware boot | ✅ | Boots on the connected board |
 | USB Serial/JTAG console | ✅ | Telemetry visible |
-| SSD1306 + LVGL UI | ✅ boot / ⚠️ visual | Display init and LVGL task run |
+| SSD1306 + LVGL UI | ✅ boot / ⚠️ visual | Four-region frame (status/body/task/hint) composed from `SensorStore`; the new Home pager is not yet confirmed on the panel |
 | Buttons | ✅ IRQ verified | 3 active-high buttons, `ANYEDGE`, 25 ms debounce, 900 ms long press |
 | LEDs / buzzer / cues | ✅ | Active-high LEDs; passive 2.7 kHz buzzer |
 | BNO055 | ✅ init / ✅ motion IRQ | Auto-detect 0x28/0x29, NDOF; SW 3.8 uses any-motion IRQ, IMU data polled at 25 Hz |
@@ -37,7 +37,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Time / `boot_id` | ✅ | Monotonic→epoch clock, 63-bit boot id, slew/step; host-tested |
 | 5 s frame emission | ✅ BLE relay | Protocol-shaped frame per window; aggregation pending |
 | BLE relay transport | ✅ verified | GATT + host relay: connect, time write, frames notified |
-| Wi-Fi station | ⚠️ implemented | PSK/open/enterprise paths; STA TX capped at 8.5 dBm for the Super Mini rail; association retest pending |
+| Wi-Fi station | ⚠️ implemented | PSK/open/enterprise paths; STA TX capped at 8.5 dBm for the Super Mini rail; boot AP scan is logged; association retest pending |
 | WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ❌ | Not implemented |
 | Server commands | ⚠️ parsed only | BLE `command` logged, no action, no `command_ack` |
@@ -222,15 +222,20 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 | Battery | Unknown (`-1`); protocol `battery` can be omitted |
 | Time | `core::Clock` maps the monotonic counter to epoch ms. The system clock is bootstrapped from the build timestamp so TLS can validate before the first server sync. |
 
-### 6.3 UI modes
+### 6.3 UI
 
-The three buttons mirror the working Arduino demo:
+The participant UI follows [`MacroBand UI & Interaction Design.md`](MacroBand%20UI%20&%20Interaction%20Design.md);
+the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md).
 
-- **SW1 / GPIO7** → BNO055 mode.
-- **SW2 / GPIO5** → Oximeter mode.
-- **SW3 / GPIO6** → LED-test mode; repeated taps cycle alternating / strobe / solid / off.
-
-The OLED screens show the active mode, BPM, IR, finger state, IMU angles/calibration, or LED pattern. LVGL renders a single multi-line label on a 128×64 I1 display.
+- Layout is four regions: status bar (`BT+ Wi-` and battery), body, task line,
+  and hint line, all on the UNSCII 8 font (16 characters per line).
+- Home has four pages: heart rate, assignment, reps, status. `V` and `<` both
+  advance the page because Home has nothing to scroll.
+- `O` logs only; the menu lands in M2. Long press and chords are not wired yet.
+- Pages 2–4, the band/participant identifiers, battery and the zone word are
+  placeholders until their producers exist.
+- The previous debug screens (IMU, raw oximeter, LED test) are no longer bound to
+  buttons; they return under Menu → Diagnostics in M2.
 
 ### 6.4 Polling rates
 
