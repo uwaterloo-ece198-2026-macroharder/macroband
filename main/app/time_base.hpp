@@ -11,10 +11,9 @@ namespace band {
 // boot id from the hardware RNG, and keeps the system clock plausible before
 // the first server sync so TLS certificate validation can succeed.
 //
-// Ownership: one instance, created in app_main, passed by reference to the
-// network task and the frame builder. All methods are task-safe because they
-// only touch this object from the calling task; call syncToServer()/tick()
-// from one task only (the network task).
+// Ownership: one instance, created in app_main and shared by reference. Exactly
+// one task per build writes the clock (net_task with Wi-Fi, the NimBLE host task
+// in relay builds); the frame builder only reads it.
 class TimeBase {
 public:
     // Generates the boot id and bootstraps the system clock from the build

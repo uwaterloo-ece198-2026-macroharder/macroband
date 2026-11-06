@@ -677,7 +677,7 @@ public:
 | `main/app/screen.cpp` | `DisplayUi` composer: formats a screen from a sensor snapshot, no driver access. |
 | `main/app/time_base.cpp` | Clock glue: boot id from the RNG, build-timestamp bootstrap, system-clock steps. |
 | `main/app/ble_service.cpp` | BLE peripheral: GATT service (frames/ack/time/command), JSON frame producer, host relay transport. |
-| `main/app/net_task.cpp` | Wi-Fi station lifecycle, reconnect backoff, `GET /api/time` sync, SNTP fallback, AP scan diagnostic. |
+| `main/app/net_task.cpp` | Wi-Fi station lifecycle, reconnect backoff, `GET /api/time` sync, SNTP fallback. |
 | `main/core/clock.cpp` | Monotonic→epoch mapping, slew/step discipline, 63-bit boot id. Host-testable. |
 | `main/app/band_app.cpp` | App task: button debounce tick, mode switching, RPE hook, cue tick. |
 

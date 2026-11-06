@@ -63,6 +63,13 @@ inline constexpr const char *kSntpServer = "pool.ntp.org";
 inline constexpr uint32_t kSntpNominalRttMs = 20;
 inline constexpr uint32_t kSntpStartAfterFails = 2;
 
+// ESP32-C3 Super Mini's 3V3 rail cannot hold up under the chip's default
+// ~20 dBm TX bursts, so the AP never receives the auth frame and association
+// ends with reason 2 (AUTH_EXPIRE) even on an open network. Capping the STA
+// power fixes it; 8.5 dBm still covers the room the band is used in. Unit is
+// 0.25 dBm per esp_wifi_set_max_tx_power(); 0 keeps the chip default.
+inline constexpr int8_t kWifiMaxTxPowerQdbm = 34;  // 8.5 dBm
+
 inline constexpr uint32_t kWifiBackoffMinMs = 1000;
 inline constexpr uint32_t kWifiBackoffMaxMs = 30000;
 inline constexpr uint32_t kStatusLogMs = 30000;

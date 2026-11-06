@@ -20,8 +20,7 @@ namespace {
 constexpr const char *TAG = "NET";
 
 // esp_sntp's notification callback takes no context, so the single instance is
-// registered here. The callback only posts an event; all clock mutation stays
-// in net_task.
+// registered here; the callback only posts an event.
 NetTask *g_instance = nullptr;
 
 uint32_t nowMs()
@@ -34,8 +33,41 @@ const char *authModeName(wifi_auth_mode_t mode)
     switch (mode) {
         case WIFI_AUTH_OPEN: return "open";
         case WIFI_AUTH_WPA2_PSK: return "wpa2-psk";
+        case WIFI_AUTH_WPA_WPA2_PSK: return "wpa/wpa2-psk";
+        case WIFI_AUTH_WPA2_WPA3_PSK: return "wpa2/wpa3-psk";
         case WIFI_AUTH_ENTERPRISE: return "wpa2-enterprise";
         case WIFI_AUTH_WPA3_PSK: return "wpa3-sae";
+        case WIFI_AUTH_OWE: return "owe";
+        default: return "other";
+    }
+}
+
+// The Super Mini's regulator droops under the chip's default ~20 dBm bursts:
+// the AP never hears the auth frame and the station reports reason 2
+// (AUTH_EXPIRE), even for an open network. See kWifiMaxTxPowerQdbm.
+void applyTxPowerLimit()
+{
+    if (net_cfg::kWifiMaxTxPowerQdbm <= 0) {
+        return;
+    }
+    const esp_err_t err = esp_wifi_set_max_tx_power(net_cfg::kWifiMaxTxPowerQdbm);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "tx power: %s", esp_err_to_name(err));
+    }
+}
+
+const char *reasonName(uint8_t reason)
+{
+    switch (reason) {
+        case WIFI_REASON_AUTH_EXPIRE: return "AUTH_EXPIRE";
+        case WIFI_REASON_ASSOC_FAIL: return "ASSOC_FAIL";
+        case WIFI_REASON_AUTH_FAIL: return "AUTH_FAIL";
+        case WIFI_REASON_HANDSHAKE_TIMEOUT: return "HANDSHAKE_TIMEOUT";
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "4WAY_HANDSHAKE_TIMEOUT";
+        case WIFI_REASON_NO_AP_FOUND: return "NO_AP_FOUND";
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "NO_AP_IN_AUTHMODE_THRESHOLD";
+        case WIFI_REASON_BEACON_TIMEOUT: return "BEACON_TIMEOUT";
+        case WIFI_REASON_CONNECTION_FAIL: return "CONNECTION_FAIL";
         default: return "other";
     }
 }
@@ -62,6 +94,7 @@ esp_err_t NetTask::init(TimeBase &time, bool enabled)
 
     events_ = xQueueCreate(8, sizeof(Event));
     if (events_ == nullptr) {
+        ESP_LOGE(TAG, "event queue: no memory");
         enabled_ = false;
         return ESP_ERR_NO_MEM;
     }
@@ -106,12 +139,19 @@ esp_err_t NetTask::init(TimeBase &time, bool enabled)
         return err;
     }
 
-    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &NetTask::eventHandler,
-                                        this, nullptr);
-    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &NetTask::eventHandler,
-                                        this, nullptr);
+    esp_err_t reg_err = esp_event_handler_instance_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, &NetTask::eventHandler, this, nullptr);
+    if (reg_err == ESP_OK) {
+        reg_err = esp_event_handler_instance_register(
+            IP_EVENT, IP_EVENT_STA_GOT_IP, &NetTask::eventHandler, this, nullptr);
+    }
+    if (reg_err != ESP_OK) {
+        ESP_LOGE(TAG, "event handler: %s", esp_err_to_name(reg_err));
+        enabled_ = false;
+        return reg_err;
+    }
 
-    // Credentials come from compiled config for now; nothing is written to NVS.
+    // Credentials are compiled in; nothing is written to NVS.
     err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wifi storage: %s", esp_err_to_name(err));
@@ -133,16 +173,15 @@ esp_err_t NetTask::init(TimeBase &time, bool enabled)
         wifi_cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
     }
 
-    // PMF optional: capable so WPA3-capable APs accept us, not required so
-    // WPA2-only APs do too.
+    // PMF optional: capable for WPA3 APs, not required so WPA2-only APs still
+    // associate.
     wifi_cfg.sta.pmf_cfg.capable = true;
     wifi_cfg.sta.pmf_cfg.required = false;
-    // Accept both hunting-and-pecking and H2E for WPA3-SAE APs.
+    // Accept both hunting-and-pecking and H2E: WPA3-SAE APs differ.
     wifi_cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
 
-    ESP_LOGI(TAG, "station: ssid=\"%s\" threshold>=%s psk_len=%u", net_cfg::kWifiSsid,
-             authModeName(static_cast<wifi_auth_mode_t>(wifi_cfg.sta.threshold.authmode)),
-             static_cast<unsigned>(strlen(net_cfg::kWifiPassword)));
+    ESP_LOGI(TAG, "station: ssid=\"%s\" threshold>=%s", net_cfg::kWifiSsid,
+             authModeName(static_cast<wifi_auth_mode_t>(wifi_cfg.sta.threshold.authmode)));
 
     err = esp_wifi_set_mode(WIFI_MODE_STA);
     if (err != ESP_OK) {
@@ -175,7 +214,17 @@ esp_err_t NetTask::init(TimeBase &time, bool enabled)
         return err;
     }
 
-    ESP_LOGI(TAG, "Wi-Fi station started, connecting to \"%s\"", net_cfg::kWifiSsid);
+    // Must be called after start(); also re-applied on every association below.
+    applyTxPowerLimit();
+    int8_t tx_quarter_dbm = 0;
+    const esp_err_t tx_err = esp_wifi_get_max_tx_power(&tx_quarter_dbm);
+    if (tx_err == ESP_OK) {
+        ESP_LOGI(TAG, "tx power: %d.%02d dBm", tx_quarter_dbm / 4, (tx_quarter_dbm % 4) * 25);
+    } else {
+        ESP_LOGW(TAG, "tx power read: %s", esp_err_to_name(tx_err));
+    }
+
+    ESP_LOGI(TAG, "Wi-Fi station started");
     return ESP_OK;
 }
 
@@ -256,6 +305,7 @@ esp_err_t NetTask::start()
     BaseType_t ok = xTaskCreate(taskEntry, "net_task", 6144, this, 4, &task_);
     if (ok != pdPASS) {
         task_ = nullptr;
+        ESP_LOGE(TAG, "net task: no memory");
         return ESP_ERR_NO_MEM;
     }
 
@@ -277,13 +327,22 @@ void NetTask::eventHandler(void *arg, esp_event_base_t base, int32_t id, void *d
     }
 
     Event event{};
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        auto *info = static_cast<wifi_event_sta_connected_t *>(data);
+        if (info != nullptr) {
+            ESP_LOGI(TAG, "associated: ssid=\"%.*s\" ch=%u auth=%s",
+                     static_cast<int>(info->ssid_len),
+                     reinterpret_cast<const char *>(info->ssid),
+                     static_cast<unsigned>(info->channel), authModeName(info->authmode));
+        }
+        return;
+    }
+
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         auto *info = static_cast<wifi_event_sta_disconnected_t *>(data);
         event.kind = EventKind::Disconnected;
         if (info != nullptr) {
             event.reason = info->reason;
-            ESP_LOGW(TAG, "disconnected: reason=%u rssi=%d", static_cast<unsigned>(info->reason),
-                     static_cast<int>(info->rssi));
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         auto *got_ip = static_cast<ip_event_got_ip_t *>(data);
@@ -295,7 +354,9 @@ void NetTask::eventHandler(void *arg, esp_event_base_t base, int32_t id, void *d
         return;
     }
 
-    (void)xQueueSend(self->events_, &event, 0);
+    if (xQueueSend(self->events_, &event, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "event queue full; dropping event");
+    }
 }
 
 void NetTask::sntpSyncCallback(struct timeval *tv)
@@ -305,7 +366,9 @@ void NetTask::sntpSyncCallback(struct timeval *tv)
         return;
     }
     const Event event{EventKind::SntpSynced, 0};
-    (void)xQueueSend(g_instance->events_, &event, 0);
+    if (xQueueSend(g_instance->events_, &event, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "sntp: event queue full");
+    }
 }
 
 void NetTask::run()
@@ -324,10 +387,20 @@ void NetTask::run()
                     break;
                 case EventKind::SntpSynced: {
                     struct timeval tv {};
-                    if (gettimeofday(&tv, nullptr) == 0 && tv.tv_sec > 0) {
-                        const uint64_t server_ms = static_cast<uint64_t>(tv.tv_sec) * 1000ull +
-                                                   static_cast<uint64_t>(tv.tv_usec) / 1000ull;
+                    if (gettimeofday(&tv, nullptr) != 0 || tv.tv_sec <= 0) {
+                        ESP_LOGW(TAG, "sntp: no system time to sample");
+                        break;
+                    }
+                    const uint64_t server_ms = static_cast<uint64_t>(tv.tv_sec) * 1000ull +
+                                               static_cast<uint64_t>(tv.tv_usec) / 1000ull;
+                    const Clock::Sync result =
                         time_->syncToServer(server_ms, net_cfg::kSntpNominalRttMs);
+                    if (!result.accepted) {
+                        ESP_LOGW(TAG, "sntp: sample rejected");
+                    } else {
+                        ESP_LOGI(TAG, "sntp: time accepted (delta %ld ms%s)",
+                                 static_cast<long>(result.delta_ms),
+                                 result.stepped ? ", stepped" : "");
                     }
                     break;
                 }
@@ -341,10 +414,19 @@ void NetTask::run()
 
         if (now - last_status_log_ms_ >= net_cfg::kStatusLogMs) {
             last_status_log_ms_ = now;
-            ESP_LOGI(TAG, "state: wifi=%s synced=%s epoch=%llu rtt=%lu ms",
-                     connected_ ? "up" : "down", time_->synced() ? "yes" : "no",
-                     static_cast<unsigned long long>(time_->epochMs()),
-                     static_cast<unsigned long>(time_->lastRttMs()));
+            wifi_ap_record_t ap{};
+            if (connected_ && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                ESP_LOGI(TAG, "state: up rssi=%d ch=%u synced=%s epoch=%llu rtt=%lu ms",
+                         static_cast<int>(ap.rssi), static_cast<unsigned>(ap.primary),
+                         time_->synced() ? "yes" : "no",
+                         static_cast<unsigned long long>(time_->epochMs()),
+                         static_cast<unsigned long>(time_->lastRttMs()));
+            } else {
+                ESP_LOGI(TAG, "state: %s synced=%s epoch=%llu rtt=%lu ms",
+                         connected_ ? "up" : "down", time_->synced() ? "yes" : "no",
+                         static_cast<unsigned long long>(time_->epochMs()),
+                         static_cast<unsigned long>(time_->lastRttMs()));
+            }
         }
     }
 }
@@ -355,12 +437,14 @@ void NetTask::onConnected()
     backoff_ms_ = 0;
     next_connect_ms_ = 0;
 
-    // Modem sleep is the difference between a session and half a session on a
-    // power bank. DTIM latency is irrelevant for 1 frame / 5 s.
+    // Modem sleep for power-bank runtime; DTIM latency is irrelevant at 1 frame / 5 s.
     const esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "power save: %s", esp_err_to_name(err));
     }
+
+    // Some driver paths restore the PHY default across an association.
+    applyTxPowerLimit();
 
     failed_syncs_ = 0;
     // Give DHCP and DNS a moment before the first request.
@@ -370,19 +454,24 @@ void NetTask::onConnected()
 
 void NetTask::onDisconnected(wifi_err_reason_t reason)
 {
-    (void)reason;
     connected_ = false;
     if (!started_) {
         return;
     }
 
+    scheduleReconnect();
+    ESP_LOGW(TAG, "Wi-Fi down: reason=%u (%s), retry in %lu ms",
+             static_cast<unsigned>(reason), reasonName(static_cast<uint8_t>(reason)),
+             static_cast<unsigned long>(backoff_ms_));
+}
+
+void NetTask::scheduleReconnect()
+{
     backoff_ms_ = backoff_ms_ == 0 ? net_cfg::kWifiBackoffMinMs : backoff_ms_ * 2;
     if (backoff_ms_ > net_cfg::kWifiBackoffMaxMs) {
         backoff_ms_ = net_cfg::kWifiBackoffMaxMs;
     }
     next_connect_ms_ = nowMs() + backoff_ms_;
-    ESP_LOGW(TAG, "Wi-Fi disconnected, retry in %lu ms",
-             static_cast<unsigned long>(backoff_ms_));
 }
 
 void NetTask::maybeConnect(uint32_t now_ms)
@@ -397,9 +486,10 @@ void NetTask::maybeConnect(uint32_t now_ms)
     next_connect_ms_ = 0;
     const esp_err_t err = esp_wifi_connect();
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "connect: %s", esp_err_to_name(err));
-        // Re-arm the backoff; a failed call produces no disconnect event.
-        onDisconnected(WIFI_REASON_UNSPECIFIED);
+        // A failed call produces no disconnect event, so arm the retry here.
+        scheduleReconnect();
+        ESP_LOGW(TAG, "connect call: %s, retry in %lu ms", esp_err_to_name(err),
+                 static_cast<unsigned long>(backoff_ms_));
     }
 }
 
@@ -421,17 +511,23 @@ void NetTask::maybeSyncTime(uint32_t now_ms)
 
     if (syncTimeFromServer()) {
         failed_syncs_ = 0;
-        server_synced_ = true;
+        bool stopped_sntp = false;
         if (sntp_running_) {
             esp_sntp_stop();
             sntp_running_ = false;
-            ESP_LOGI(TAG, "server time accepted; SNTP fallback stopped");
+            stopped_sntp = true;
         }
+        ESP_LOGI(TAG, "server time accepted (rtt %lu ms%s)",
+                 static_cast<unsigned long>(time_->lastRttMs()),
+                 stopped_sntp ? "; SNTP stopped" : "");
         next_sync_ms_ = now_ms + net_cfg::kTimeResyncMs;
         return;
     }
 
     ++failed_syncs_;
+    ESP_LOGW(TAG, "time sync failed (%lu in a row), retry in %lu ms",
+             static_cast<unsigned long>(failed_syncs_),
+             static_cast<unsigned long>(net_cfg::kTimeSyncRetryMs));
     next_sync_ms_ = now_ms + net_cfg::kTimeSyncRetryMs;
     if (failed_syncs_ >= net_cfg::kSntpStartAfterFails) {
         startSntp(false);
@@ -454,8 +550,8 @@ bool NetTask::syncTimeFromServer()
         return false;
     }
 
-    // Several samples, keep the one with the smallest round trip: rtt/2 bounds
-    // that sample's error, and the first request may include a TLS handshake.
+    // Keep the lowest-RTT sample: rtt/2 bounds its error, and a TLS handshake
+    // can inflate the first one.
     uint64_t best_server_ms = 0;
     uint64_t best_mono_us = 0;
     uint32_t best_rtt_ms = UINT32_MAX;

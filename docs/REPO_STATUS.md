@@ -37,7 +37,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Time / `boot_id` | ✅ | Monotonic→epoch clock, 63-bit boot id, slew/step; host-tested |
 | 5 s frame emission | ✅ BLE relay | Protocol-shaped frame per window; aggregation pending |
 | BLE relay transport | ✅ verified | GATT + host relay: connect, time write, frames notified |
-| Wi-Fi station | ⚠️ implemented | PSK/open/enterprise paths; association unsolved on the test AP |
+| Wi-Fi station | ⚠️ implemented | PSK/open/enterprise paths; STA TX capped at 8.5 dBm for the Super Mini rail; association retest pending |
 | WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ❌ | Not implemented |
 | Server commands | ⚠️ parsed only | BLE `command` logged, no action, no `command_ack` |
@@ -249,9 +249,9 @@ The OLED screens show the active mode, BPM, IR, finger state, IMU angles/calibra
 - `core::Clock` keeps frames on a monotonic timeline: `epochMs()` returns 0 until
   synced, corrections below 1 s are slewed at 20 ms/s, and larger jumps step the
   timeline (reported to the caller so the frame builder can restart its window).
-- Time sync is not wired yet: no network stack exists, so nothing calls
-  `syncToServer()`. `test/clock_test.cpp` covers the mapping, slew, step, and
-  boot-id rules on the host.
+- Two clock writers exist, one per build: the BLE relay's `time` write and the
+  Wi-Fi path's `GET /api/time` (SNTP fallback). `test/clock_test.cpp` covers the
+  mapping, slew, step, and boot-id rules on the host.
 
 ### 6.6 BLE relay path (bring-up, verified)
 
@@ -362,6 +362,13 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
   accumulator, so `activity` carries `hr` but no intensity/reps/quality yet.
 - The naive perfusion index (10 s peak-to-peak) is inflated by motion and
   contact transients; treat the contact state as advisory until it is reworked.
+- `TimeBase::tick()` is driven only by `net_task`, which exists only in the
+  Wi-Fi build. In relay builds a second `time` write would leave the slew
+  pending forever; drive it from `app_task` if periodic time writes are added.
+- `TimeBase` has one writer per build (`net_task` or the NimBLE host task), but
+  the frame builder reads it from another task. `offset_ms_` is 64-bit and not
+  atomic on the C3, so a `time` write that overlaps frame building can tear a
+  timestamp.
 
 ---
 
@@ -391,7 +398,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
-| Wi-Fi association | ❌ never completed on the test AP (`AUTH_EXPIRE`, even open) |
+| Wi-Fi association | ❌ never completed on the test AP (`AUTH_EXPIRE`, even open); retest pending the 8.5 dBm TX cap |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |
 | Power bank runtime | ❌ not tested |
 | Server/protocol integration | ⚠️ frames are emitted and relayed; no server yet |
@@ -425,9 +432,10 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
    - Decode `set_zone` / `set_exercise` / `cue`, act on them, reply
      `command_ack` (including `ignored` for unknown `cmd`).
 5. **Wi-Fi revisit**
-   - BLE proves the radio transmits, so the `AUTH_EXPIRE` failure is specific to
-     the Wi-Fi path. Re-test against a known-good AP before spending more time
-     on it; the station code is clean and ready.
+   - `AUTH_EXPIRE` on every AP, including open ones, while scanning the same APs
+     works: the Super Mini rail cannot sustain the chip's ~20 dBm auth burst, so
+     `kWifiMaxTxPowerQdbm` caps the STA at 8.5 dBm. Re-test on hardware; raise
+     the cap to 10 dBm (40) if range suffers.
 6. **Perfusion index rework**
    - Detrended RMS over 2–4 s, computed independently of the HR algorithm's 8 s
      warm-up; drives the "signal weak" state.

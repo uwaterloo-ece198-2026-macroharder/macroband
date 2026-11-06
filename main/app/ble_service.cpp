@@ -122,9 +122,17 @@ int timeAccess(uint16_t conn_handle, uint16_t attr_handle,
     }
 
     // Runs in the NimBLE host task. In relay builds this is the only clock
-    // writer, so no lock is needed; with Wi-Fi also enabled, route this
-    // through net_task instead.
-    g_time->syncToServer(epoch_ms, 0);
+    // writer, so no lock is needed; with Wi-Fi also enabled, route this through
+    // net_task instead.
+    const Clock::Sync result = g_time->syncToServer(epoch_ms, 0);
+    if (!result.accepted) {
+        ESP_LOGW(TAG, "time write rejected (epoch=%llu)",
+                 static_cast<unsigned long long>(epoch_ms));
+    } else {
+        ESP_LOGI(TAG, "time write accepted (epoch=%llu, delta %ld ms%s)",
+                 static_cast<unsigned long long>(epoch_ms),
+                 static_cast<long>(result.delta_ms), result.stepped ? ", stepped" : "");
+    }
     return 0;
 }
 
@@ -289,6 +297,8 @@ int gapEvent(ble_gap_event *event, void *arg)
             break;
 
         case BLE_GAP_EVENT_ADV_COMPLETE:
+            ESP_LOGW(TAG, "advertising complete (reason=%d), restarting",
+                     event->adv_complete.reason);
             startAdvertising();
             break;
 
@@ -397,6 +407,7 @@ esp_err_t bleStart(TimeBase &time, SensorStore &store)
     nimble_port_freertos_init(hostTask);
 
     if (xTaskCreate(frameTask, "ble_frames", 4096, nullptr, 3, nullptr) != pdPASS) {
+        ESP_LOGE(TAG, "frame task: no memory");
         return ESP_ERR_NO_MEM;
     }
 
