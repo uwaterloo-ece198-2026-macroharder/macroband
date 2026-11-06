@@ -1,6 +1,7 @@
 #include "app/band_app.hpp"
 #include "app/band_ui.hpp"
 #include "app/ble_service.hpp"
+#include "app/boot_logo.hpp"
 #include "app/net_task.hpp"
 #include "app/screen.hpp"
 #include "app/sensor_hub.hpp"
@@ -17,6 +18,8 @@
 #include "drivers/ssd1306.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "irq/app_event.hpp"
 #include "irq/irq.hpp"
 
@@ -39,6 +42,17 @@ void onImuIrq(void *ctx, band::BnoIrqSource source)
     band::AppEvent ev{band::AppEventType::SensorIrq,
                       static_cast<uint8_t>(source), now};
     events->post(ev);
+}
+
+// Holds the boot logo for at least kBootSplashMs, measured from `started_us`,
+// so a fast sensor init cannot make the splash flash past.
+void holdBootSplash(int64_t started_us)
+{
+    const int64_t elapsed_ms = (esp_timer_get_time() - started_us) / 1000;
+    if (elapsed_ms < band::kBootSplashMs) {
+        const auto remaining_ms = static_cast<uint32_t>(band::kBootSplashMs - elapsed_ms);
+        vTaskDelay(pdMS_TO_TICKS(remaining_ms));
+    }
 }
 }  // namespace
 
@@ -85,10 +99,30 @@ extern "C" void app_main(void)
     esp_err_t err = bus.init(band::kPinSda, band::kPinScl, band::kI2cFreqHz);
     if (err == ESP_OK) {
         // Display first so the boot screen appears even if a sensor is missing.
+        // The splash is drawn straight into the panel and stays up while the
+        // sensors initialise; LVGL only takes the panel over afterwards.
+        const int64_t splash_start_us = esp_timer_get_time();
+        bool display_ready = false;
         if (display.init(bus) != ESP_OK) {
             ESP_LOGW(TAG, "SSD1306 unavailable; continuing without display");
-        } else if (ui.init(display) != ESP_OK) {
-            ESP_LOGW(TAG, "LVGL UI unavailable; continuing without display");
+        } else {
+            // Inverted splash: a white panel with the mark in black, so the
+            // boot screen reads differently from the black UI that follows.
+            esp_err_t splash_err = display.fill(true);
+            if (splash_err == ESP_OK) {
+                splash_err = display.drawBitmap(
+                    (band::kDisplayWidth - band::boot_logo::kWidth) / 2,
+                    (band::kDisplayHeight - band::boot_logo::kHeight) / 2,
+                    band::boot_logo::kWidth, band::boot_logo::kHeight,
+                    band::boot_logo::kBitmap, /*invert=*/true);
+            }
+            if (splash_err == ESP_OK) {
+                splash_err = display.flush();
+            }
+            if (splash_err != ESP_OK) {
+                ESP_LOGW(TAG, "boot logo failed: %s", esp_err_to_name(splash_err));
+            }
+            display_ready = true;
         }
 
         esp_err_t hub_err = hub.init(bus, sensors, /*enable_irq=*/true);
@@ -101,13 +135,20 @@ extern "C" void app_main(void)
         // hub.start() creates sensor_task before enabling the sensor INT pins.
         ESP_ERROR_CHECK(hub.start(&irq));
 
-        // The LVGL task composes its own screens from the store; the sensor
-        // task never formats text or touches LVGL.
-        screen.store = &sensors;
-        screen.ui = &ui_state;
-        screen.imu_ready = hub.imuReady();
-        screen.ppg_ready = hub.ppgReady();
-        ui.setComposer(&band::composeScreen, &screen);
+        if (display_ready) {
+            holdBootSplash(splash_start_us);
+            if (ui.init(display) != ESP_OK) {
+                ESP_LOGW(TAG, "LVGL UI unavailable; continuing without display");
+            } else {
+                // The LVGL task composes its own screens from the store; the
+                // sensor task never formats text or touches LVGL.
+                screen.store = &sensors;
+                screen.ui = &ui_state;
+                screen.imu_ready = hub.imuReady();
+                screen.ppg_ready = hub.ppgReady();
+                ui.setComposer(&band::composeScreen, &screen);
+            }
+        }
     } else {
         ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(err));
     }

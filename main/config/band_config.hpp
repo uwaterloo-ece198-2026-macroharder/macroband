@@ -45,7 +45,13 @@ inline constexpr uint8_t kBnoHighGThres = 0x80;         // ~2 g at 4 g range
 inline constexpr uint8_t kBnoHighGDuration = 0x03;      // ~8 ms
 inline constexpr uint8_t kBnoHighGSettings = 0xE0;      // all axes
 
+// Shared-bus rate for the sensors (BNO055, MAX30102). Both parts are rated to
+// 400 kHz; their transactions are a few bytes, so raising it buys nothing.
 inline constexpr uint32_t kI2cFreqHz = 400'000;
+// Display-only rate. A full-frame SSD1306 flush is ~1 KB, the bus's largest
+// transfer, and it is what limits the UI frame rate. Sensors keep kI2cFreqHz on
+// the same bus; the IDF master sets the clock per device.
+inline constexpr uint32_t kDisplayI2cFreqHz = 1'000'000;
 inline constexpr uint8_t kBno055Addr = 0x28;
 inline constexpr uint8_t kBno055AltAddr = 0x29;
 inline constexpr uint8_t kMax30102Addr = 0x57;
@@ -53,6 +59,9 @@ inline constexpr uint8_t kSsd1306Addr = 0x3C;
 
 inline constexpr uint16_t kDisplayWidth = 128;
 inline constexpr uint16_t kDisplayHeight = 64;
+// Minimum time the boot logo stays on the panel before LVGL takes over, so a
+// fast sensor init cannot make the splash flicker past.
+inline constexpr uint32_t kBootSplashMs = 1200;
 
 inline constexpr uint32_t kFrameWindowMs = 5000;
 // Bicep contact runs lower than the finger demo (which used 12000).

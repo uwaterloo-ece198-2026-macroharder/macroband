@@ -98,6 +98,7 @@ MacroBand/
 │       ├── band_ui.hpp            # shared mode/pattern state
 │       ├── band_app.*             # app task, buttons, modes, cues
 │       ├── ble_service.*          # BLE peripheral + GATT relay transport
+│       ├── boot_logo.hpp          # 64×64 1 bpp boot mark
 │       ├── net_task.*             # Wi-Fi lifecycle, backoff, time sync
 │       ├── screen.*               # DisplayUi composer (formats, no drivers)
 │       ├── sensor_hub.*           # sensor task: drivers, HR, publishes state
@@ -177,6 +178,11 @@ The MAX30102 driver is in-tree, using the register configuration proven by the w
 
 - USB Serial/JTAG console at 115200.
 - Initializes event bus, LEDs, buzzer, buttons, I2C, SSD1306, LVGL, BNO055, MAX30102.
+- The SSD1306 shows the 64×64 boot mark (`main/app/boot_logo.hpp`) as soon as it is
+  initialised, inverted: white background, black mark. The splash is drawn
+  straight into the panel and held for at least `kBootSplashMs` (1200 ms) while
+  the sensor hub comes up; the LVGL task takes the panel over afterwards and the
+  normal mode screen replaces it.
 - Starts `sensor_task`, `app_task`, and the LVGL task.
 - Bring-up log observed:
 
@@ -210,7 +216,7 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 | Cue engine | Over-zone, assignment, ease-off, low-battery patterns |
 | BNO055 | GPIO 10 reset, NDOF, auto-detect `0x28`/`0x29`, external crystal left off; rising-edge INT on GPIO0 uses any-motion on SW 3.8; Euler/accel/gyro/temp/calibration are read at 25 Hz |
 | MAX30102 | `0x57`, SpO2 mode, 100 sps / 4-sample average (~25 Hz), LED drive `0x1F`; falling-edge `PPG_RDY` IRQ on GPIO1, verified at ~25 Hz |
-| SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled). The LVGL task composes each screen from a `SensorStore` snapshot; the sensor task never formats text or touches LVGL. |
+| SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled). A 64×64 1 bpp boot mark is blitted at `(32, 0)` on a white background before LVGL starts. The LVGL task composes each screen from a `SensorStore` snapshot; the sensor task never formats text or touches LVGL. |
 | Heart rate | `esp_health` over a 10 s red-PPG window at 25 Hz, processed once per second. A perfusion index (AC/DC of the red channel) separates "touching" from "usable" and is reported as the contact state. |
 | Battery | Unknown (`-1`); protocol `battery` can be omitted |
 | Time | `core::Clock` maps the monotonic counter to epoch ms. The system clock is bootstrapped from the build timestamp so TLS can validate before the first server sync. |
@@ -341,6 +347,12 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 - The BNO055 is read in separate I2C transactions (Euler, accel, gyro), so a sample is not one atomic burst.
 - LVGL adds substantial flash/RAM; currently ~502 KB image and 32.3% DRAM. Watch memory when Wi-Fi/BLE is added.
 - The LVGL flush and sensor reads share the I2C bus; an `I2cBus` mutex serializes them.
+- The display alone runs at `kDisplayI2cFreqHz` (1 MHz) because a full-frame
+  flush is ~1 KB and sets the UI frame-rate ceiling; the BNO055 and MAX30102
+  keep `kI2cFreqHz` (400 kHz) on the same bus, which the IDF master handles per
+  device. 1 MHz is above the SSD1306 datasheet limit (400 kHz): measured
+  ~11 ms/frame vs ~25 ms at 400 kHz with no NAKs over 50 consecutive flushes,
+  but it is an overclock — drop to 400–700 kHz if the panel ever glitches.
 - `esp_health` is a **static/low-motion** HR algorithm. It needs continuous contact and has no motion-artifact suppression.
 - The bicep contact threshold is currently `3000` (raw IR). The Arduino finger demo used `12000`; tune for the actual strap/site.
 - HR needs ~8–10 s of continuous contact before BPM appears.

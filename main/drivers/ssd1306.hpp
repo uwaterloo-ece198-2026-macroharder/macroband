@@ -23,7 +23,16 @@ public:
                    uint16_t height = kDisplayHeight, uint8_t address = kSsd1306Addr);
 
     esp_err_t clear();
+    // Paints the whole framebuffer black (on=false) or white (on=true) without
+    // touching the panel; flush() pushes it out.
+    esp_err_t fill(bool on);
     esp_err_t drawText(int x, int y, const char *text);
+    // Blits a 1-bit bitmap: row-major, MSB is the leftmost pixel, each row
+    // padded to a whole byte. Pixels outside the panel are clipped. With
+    // `invert`, set bits clear the panel instead of lighting it, which is what
+    // a black-on-white image needs.
+    esp_err_t drawBitmap(int x, int y, int width, int height, const uint8_t *bitmap,
+                         bool invert = false);
     esp_err_t flush();
     esp_err_t showLines(const char *line1, const char *line2,
                         const char *line3, const char *line4);

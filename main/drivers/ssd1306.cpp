@@ -41,7 +41,7 @@ esp_err_t Ssd1306::init(I2cBus &bus, uint16_t width, uint16_t height, uint8_t ad
 
     esp_lcd_panel_io_i2c_config_t io_config{};
     io_config.dev_addr = address;
-    io_config.scl_speed_hz = kI2cFreqHz;
+    io_config.scl_speed_hz = kDisplayI2cFreqHz;
     io_config.control_phase_bytes = 1;
     io_config.dc_bit_offset = 6;
     io_config.lcd_cmd_bits = 8;
@@ -106,11 +106,20 @@ esp_err_t Ssd1306::init(I2cBus &bus, uint16_t width, uint16_t height, uint8_t ad
 
 esp_err_t Ssd1306::clear()
 {
+    esp_err_t err = fill(false);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return flush();
+}
+
+esp_err_t Ssd1306::fill(bool on)
+{
     if (!ready()) {
         return ESP_ERR_INVALID_STATE;
     }
-    std::memset(framebuffer_, 0, framebuffer_size_);
-    return flush();
+    std::memset(framebuffer_, on ? 0xFF : 0x00, framebuffer_size_);
+    return ESP_OK;
 }
 
 void Ssd1306::drawPixel(int x, int y, bool on)
@@ -126,6 +135,24 @@ void Ssd1306::drawPixel(int x, int y, bool on)
     } else {
         framebuffer_[index] &= static_cast<uint8_t>(~mask);
     }
+}
+
+esp_err_t Ssd1306::drawBitmap(int x, int y, int width, int height, const uint8_t *bitmap,
+                              bool invert)
+{
+    if (!ready() || bitmap == nullptr || width <= 0 || height <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const size_t stride = static_cast<size_t>((width + 7) / 8);
+    for (int row = 0; row < height; ++row) {
+        const uint8_t *src = bitmap + static_cast<size_t>(row) * stride;
+        for (int col = 0; col < width; ++col) {
+            const bool set = (src[col / 8] & (0x80u >> (col % 8))) != 0;
+            drawPixel(x + col, y + row, set != invert);
+        }
+    }
+    return ESP_OK;
 }
 
 esp_err_t Ssd1306::drawText(int x, int y, const char *text)
