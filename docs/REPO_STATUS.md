@@ -63,6 +63,7 @@ MacroBand/
 │   ├── BAND_ISR_ARCHITECTURE.md   # interrupt/event design + implementation map
 │   ├── IRQ_BUS_INVESTIGATION.md   # IRQ failure history + restoration record
 │   ├── CPP_GUIDELINES.md          # C++ subset and concurrency rules
+│   ├── UI_ALIGNMENT_PLAN.md       # UI spec gap analysis, screens, placeholders
 │   └── REPO_STATUS.md             # this file
 ├── hardware/
 │   ├── README.md                  # board variants + fabrication notes

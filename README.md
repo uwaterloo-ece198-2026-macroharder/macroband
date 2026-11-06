@@ -94,6 +94,10 @@ Technical detail lives in `docs/`, not here:
   Super Mini board notes.
 - [`docs/IRQ_BUS_INVESTIGATION.md`](docs/IRQ_BUS_INVESTIGATION.md) — the IRQ
   bring-up story, the watchdog failure, and the restoration checklist.
+- [`docs/MacroBand UI & Interaction Design.md`](docs/MacroBand%20UI%20&%20Interaction%20Design.md)
+  — the on-band UI specification.
+- [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.md) — how the firmware
+  will align with that spec, including placeholders for missing producers.
 - [`tools/README.md`](tools/README.md) — host BLE scan and relay tools.
 
 ---
