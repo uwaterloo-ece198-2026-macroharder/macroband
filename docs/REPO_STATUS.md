@@ -404,7 +404,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 - **GPIO2/LED1** is a strapping pin; the working hardware drives LED1 active-high.
 - **MAX30102 INT** uses `PPG_RDY` at ~25 Hz; `A_FULL` did not assert on this part. Add a 10 kΩ pull-up to 3V3 if the module lacks one.
 - **BNO055 data-ready INT** is unavailable on this module (SW 3.8; needs 3.14+). The any-motion interrupt is enabled and verified; IMU data is still polled at 25 Hz.
-- **BNO055 RST** on GPIO10 needs a pull-up; the driver pulses it low for 30 ms and waits 700 ms.
+- **BNO055 RST** on GPIO10 needs a pull-up; the driver pulses it low for 30 ms and waits 700 ms. The pulse is issued **before** the I2C probe, with one retry: after an MCU-only reset the powered sensor can NAK every transaction, and gating the reset on a successful probe made that state recoverable only by a power cycle.
 - **Buttons** must have external pull-downs; the firmware treats them as active-high.
 - **Buzzer** is passive on the working hardware; `kBuzzerPassive=true`.
 - **Power bank** has no fuel gauge; `battery` is unknown. Test for low-current auto-off.

@@ -57,6 +57,7 @@ public:
     bool motionIrq() const { return irq_source_ == BnoIrqSource::AnyMotion; }
 
 private:
+    esp_err_t resetHardware();
     esp_err_t configureInterrupt();
     esp_err_t configureIntPin();
     esp_err_t writeReg(uint8_t reg, uint8_t value);

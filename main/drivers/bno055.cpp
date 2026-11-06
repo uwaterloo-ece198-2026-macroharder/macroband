@@ -28,6 +28,15 @@ constexpr uint8_t kIntAccAmBit = 0x40;
 constexpr uint8_t kIntAccNmBit = 0x80;
 constexpr uint16_t kSwRevDataReady = 0x030E;  // 3.14
 
+// nRESET is active low. Hold it long enough to cover the slowest supply ramp
+// and wait out the 650 ms boot time from the datasheet before any I2C access.
+constexpr uint32_t kResetPulseMs = 30;
+constexpr uint32_t kBootTimeMs = 700;
+// A sensor that stayed powered through an MCU-only reset can keep its I2C slave
+// stuck in a NAKing state. One retry with another reset covers that case.
+constexpr uint32_t kProbeAttempts = 2;
+constexpr int kProbeTimeoutMs = 100;
+
 const char *sourceName(BnoIrqSource source)
 {
     switch (source) {
@@ -48,37 +57,39 @@ esp_err_t Bno055::init(I2cBus &bus, TaskHandle_t *sensor_task, bool enable_irq)
     ready_ = false;
     enable_irq_ = enable_irq;
 
+    // Reset before probing. The BNO055 keeps running through an MCU-only reset
+    // and its I2C slave can end up NAKing every transaction. Probing first made
+    // that state unrecoverable in software: init returned before ever pulsing
+    // the reset line, so only a full power cycle brought the sensor back.
+    esp_err_t err = resetHardware();
+    if (err != ESP_OK) {
+        return err;
+    }
+
     uint8_t address = 0;
-    if (i2c_master_probe(bus_->handle(), kBno055Addr, 100) == ESP_OK) {
-        address = kBno055Addr;
-    } else if (i2c_master_probe(bus_->handle(), kBno055AltAddr, 100) == ESP_OK) {
-        address = kBno055AltAddr;
-    } else {
+    for (uint32_t attempt = 0; attempt < kProbeAttempts && address == 0; ++attempt) {
+        if (attempt != 0) {
+            ESP_LOGW(TAG, "BNO055 did not answer after reset, retrying");
+            err = resetHardware();
+            if (err != ESP_OK) {
+                return err;
+            }
+        }
+        if (i2c_master_probe(bus_->handle(), kBno055Addr, kProbeTimeoutMs) == ESP_OK) {
+            address = kBno055Addr;
+        } else if (i2c_master_probe(bus_->handle(), kBno055AltAddr, kProbeTimeoutMs) == ESP_OK) {
+            address = kBno055AltAddr;
+        }
+    }
+    if (address == 0) {
         ESP_LOGE(TAG, "BNO055 not found at 0x%02X or 0x%02X", kBno055Addr, kBno055AltAddr);
         return ESP_ERR_NOT_FOUND;
     }
 
-    esp_err_t err = bus_->addDevice(address, kI2cFreqHz, &dev_);
+    err = bus_->addDevice(address, kI2cFreqHz, &dev_);
     if (err != ESP_OK) {
         return err;
     }
-
-    // Hardware reset: active-low, then wait for the BNO055 boot time.
-    gpio_config_t reset_io{};
-    reset_io.pin_bit_mask = 1ULL << static_cast<uint32_t>(kPinBnoReset);
-    reset_io.mode = GPIO_MODE_OUTPUT;
-    reset_io.pull_up_en = GPIO_PULLUP_ENABLE;
-    reset_io.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    reset_io.intr_type = GPIO_INTR_DISABLE;
-    err = gpio_config(&reset_io);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "gpio_config reset: %s", esp_err_to_name(err));
-        return err;
-    }
-    gpio_set_level(kPinBnoReset, 0);
-    vTaskDelay(pdMS_TO_TICKS(30));
-    gpio_set_level(kPinBnoReset, 1);
-    vTaskDelay(pdMS_TO_TICKS(700));
 
     imu_ = {};
     imu_.config.slave_handle = dev_;
@@ -142,6 +153,27 @@ esp_err_t Bno055::init(I2cBus &bus, TaskHandle_t *sensor_task, bool enable_irq)
     ready_ = true;
     ESP_LOGI(TAG, "BNO055 ready at 0x%02X (%s) INT=%d",
              kBno055Addr, enable_irq_ ? "irq" : "polled", gpio_get_level(kPinBnoInt));
+    return ESP_OK;
+}
+
+esp_err_t Bno055::resetHardware()
+{
+    gpio_config_t reset_io{};
+    reset_io.pin_bit_mask = 1ULL << static_cast<uint32_t>(kPinBnoReset);
+    reset_io.mode = GPIO_MODE_OUTPUT;
+    reset_io.pull_up_en = GPIO_PULLUP_ENABLE;
+    reset_io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    reset_io.intr_type = GPIO_INTR_DISABLE;
+    esp_err_t err = gpio_config(&reset_io);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "gpio_config reset: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    gpio_set_level(kPinBnoReset, 0);
+    vTaskDelay(pdMS_TO_TICKS(kResetPulseMs));
+    gpio_set_level(kPinBnoReset, 1);
+    vTaskDelay(pdMS_TO_TICKS(kBootTimeMs));
     return ESP_OK;
 }
 
