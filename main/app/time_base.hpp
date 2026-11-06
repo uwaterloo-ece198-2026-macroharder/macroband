@@ -4,6 +4,7 @@
 
 #include "core/clock.hpp"
 #include "esp_err.h"
+#include "freertos/FreeRTOS.h"
 
 namespace band {
 
@@ -11,22 +12,25 @@ namespace band {
 // boot id from the hardware RNG, and keeps the system clock plausible before
 // the first server sync so TLS certificate validation can succeed.
 //
-// Ownership: one instance, created in app_main and shared by reference. Exactly
-// one task per build writes the clock (net_task with Wi-Fi, the NimBLE host task
-// in relay builds); the frame builder only reads it.
+// Ownership: one instance, created in app_main and shared by reference. One
+// task per build writes the clock (the NimBLE host task in relay builds,
+// net_task with Wi-Fi); app_task drives the slew and the frame builder reads
+// timestamps from another task, so access is serialized here.
 class TimeBase {
 public:
     // Generates the boot id and bootstraps the system clock from the build
-    // timestamp. Call once, early, before Wi-Fi starts.
+    // timestamp. Call once, early, before any task touches the clock.
     esp_err_t init();
 
+    // Immutable after init(); readable from any task.
     uint64_t bootId() const { return clock_.bootId(); }
-    bool synced() const { return clock_.synced(); }
-    uint32_t lastRttMs() const { return clock_.lastRttMs(); }
+
+    bool synced() const;
+    uint32_t lastRttMs() const;
 
     // 0 until the first server sync: frames must not be produced before this
     // returns non-zero.
-    uint64_t epochMs() const { return clock_.epochMs(monoUs()); }
+    uint64_t epochMs() const;
     uint64_t monoMs() const { return monoUs() / 1000; }
 
     // Feed a server time sample (`GET /api/time`, `welcome`, or `ack`). Also
@@ -35,15 +39,16 @@ public:
     // the sample was taken; 0 means "now".
     Clock::Sync syncToServer(uint64_t server_epoch_ms, uint32_t rtt_ms, uint64_t mono_us = 0);
 
-    // Consume a pending slew. Call about once a second.
+    // Consume a pending slew. Called from app_task, which runs in every build.
     void tick();
 
     static uint64_t monoUs();
 
 private:
     void bootstrapSystemClock();
-    void applySystemClock();
+    void applySystemClock(uint64_t epoch_ms);
 
+    mutable portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
     Clock clock_;
 };
 

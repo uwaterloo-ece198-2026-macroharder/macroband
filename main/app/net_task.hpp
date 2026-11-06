@@ -22,9 +22,6 @@ public:
     esp_err_t init(TimeBase &time, bool enabled = true);
     esp_err_t start();
 
-    bool connected() const { return connected_; }
-    bool enabled() const { return enabled_; }
-
 private:
     // The event task owns the Wi-Fi event payload, so it copies what net_task
     // needs into the queue and mutates nothing itself.

@@ -679,7 +679,7 @@ public:
 | `main/app/ble_service.cpp` | BLE peripheral: GATT service (frames/ack/time/command), JSON frame producer, host relay transport. |
 | `main/app/net_task.cpp` | Wi-Fi station lifecycle, reconnect backoff, `GET /api/time` sync, SNTP fallback. |
 | `main/core/clock.cpp` | Monotonic→epoch mapping, slew/step discipline, 63-bit boot id. Host-testable. |
-| `main/app/band_app.cpp` | App task: button debounce tick, mode switching, RPE hook, cue tick. |
+| `main/app/band_app.cpp` | App task: button debounce tick, mode switching, RPE hook, cue tick, clock slew tick. |
 
 Dependencies (`main/idf_component.yml`):
 

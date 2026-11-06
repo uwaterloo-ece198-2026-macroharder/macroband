@@ -362,13 +362,6 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
   accumulator, so `activity` carries `hr` but no intensity/reps/quality yet.
 - The naive perfusion index (10 s peak-to-peak) is inflated by motion and
   contact transients; treat the contact state as advisory until it is reworked.
-- `TimeBase::tick()` is driven only by `net_task`, which exists only in the
-  Wi-Fi build. In relay builds a second `time` write would leave the slew
-  pending forever; drive it from `app_task` if periodic time writes are added.
-- `TimeBase` has one writer per build (`net_task` or the NimBLE host task), but
-  the frame builder reads it from another task. `offset_ms_` is 64-bit and not
-  atomic on the C3, so a `time` write that overlaps frame building can tear a
-  timestamp.
 
 ---
 

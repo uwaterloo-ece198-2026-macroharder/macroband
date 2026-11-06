@@ -28,7 +28,8 @@ const char *bnoSourceName(uint8_t source)
 }  // namespace
 
 esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
-                        BandUiState &ui_state, StatusLeds &leds, ButtonManager &buttons)
+                        BandUiState &ui_state, StatusLeds &leds, ButtonManager &buttons,
+                        TimeBase &time)
 {
     events_ = &events;
     cue_ = &cue;
@@ -36,6 +37,7 @@ esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
     ui_state_ = &ui_state;
     leds_ = &leds;
     buttons_ = &buttons;
+    time_ = &time;
 
     ESP_LOGI(TAG, "app initialized, battery=%d%%", battery_->readPercent());
     return ESP_OK;
@@ -57,6 +59,11 @@ void BandApp::run()
     AppEvent ev{};
 
     for (;;) {
+        // The slew has to run even in relay builds, where net_task never starts.
+        if (time_ != nullptr) {
+            time_->tick();
+        }
+
         if (buttons_ != nullptr) {
             buttons_->tick();
         }

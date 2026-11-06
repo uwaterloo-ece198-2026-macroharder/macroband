@@ -48,14 +48,43 @@ uint64_t TimeBase::monoUs()
 esp_err_t TimeBase::init()
 {
     const uint64_t random64 = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+
+    portENTER_CRITICAL(&lock_);
     clock_.init(Clock::bootIdFrom(random64));
+    const uint64_t boot_id = clock_.bootId();
+    portEXIT_CRITICAL(&lock_);
 
     bootstrapSystemClock();
 
     ESP_LOGI(TAG, "boot_id=0x%016llx build_epoch=%llu",
-             static_cast<unsigned long long>(clock_.bootId()),
+             static_cast<unsigned long long>(boot_id),
              static_cast<unsigned long long>(buildEpochMs()));
     return ESP_OK;
+}
+
+bool TimeBase::synced() const
+{
+    portENTER_CRITICAL(&lock_);
+    const bool value = clock_.synced();
+    portEXIT_CRITICAL(&lock_);
+    return value;
+}
+
+uint32_t TimeBase::lastRttMs() const
+{
+    portENTER_CRITICAL(&lock_);
+    const uint32_t rtt_ms = clock_.lastRttMs();
+    portEXIT_CRITICAL(&lock_);
+    return rtt_ms;
+}
+
+uint64_t TimeBase::epochMs() const
+{
+    const uint64_t now_us = monoUs();
+    portENTER_CRITICAL(&lock_);
+    const uint64_t ms = clock_.epochMs(now_us);
+    portEXIT_CRITICAL(&lock_);
+    return ms;
 }
 
 void TimeBase::bootstrapSystemClock()
@@ -73,9 +102,8 @@ void TimeBase::bootstrapSystemClock()
     }
 }
 
-void TimeBase::applySystemClock()
+void TimeBase::applySystemClock(uint64_t epoch_ms)
 {
-    const uint64_t epoch_ms = epochMs();
     if (epoch_ms == 0) {
         return;
     }
@@ -89,32 +117,40 @@ void TimeBase::applySystemClock()
 
 Clock::Sync TimeBase::syncToServer(uint64_t server_epoch_ms, uint32_t rtt_ms, uint64_t mono_us)
 {
+    const uint64_t sample_us = mono_us == 0 ? monoUs() : mono_us;
+    const uint64_t now_us = monoUs();
+
+    portENTER_CRITICAL(&lock_);
     const bool first_fix = !clock_.synced();
-    const Clock::Sync result = clock_.syncTo(
-        server_epoch_ms, rtt_ms, mono_us == 0 ? monoUs() : mono_us);
+    const Clock::Sync result = clock_.syncTo(server_epoch_ms, rtt_ms, sample_us);
+    const uint64_t epoch_ms = clock_.epochMs(now_us);
+    portEXIT_CRITICAL(&lock_);
 
     if (!result.accepted) {
         ESP_LOGW(TAG, "time sample rejected (rtt=%lu ms)", static_cast<unsigned long>(rtt_ms));
         return result;
     }
 
-    // Only step the system clock on a real jump: applying a sloped clock every
-    // second would make log timestamps jump around.
+    // settimeofday can block, so it stays outside the critical section. Only
+    // step on a real jump: applying a sloped clock every second would make log
+    // timestamps jump around.
     if (first_fix || result.stepped) {
-        applySystemClock();
+        applySystemClock(epoch_ms);
     }
 
-    ESP_LOGI(TAG, "time sync: %s rtt=%lu ms delta=%ld ms epoch=%llu", first_fix || result.stepped
-                                                                         ? "step"
-                                                                         : "slew",
+    ESP_LOGI(TAG, "time sync: %s rtt=%lu ms delta=%ld ms epoch=%llu",
+             first_fix || result.stepped ? "step" : "slew",
              static_cast<unsigned long>(rtt_ms), static_cast<long>(result.delta_ms),
-             static_cast<unsigned long long>(epochMs()));
+             static_cast<unsigned long long>(epoch_ms));
     return result;
 }
 
 void TimeBase::tick()
 {
-    clock_.tick(monoUs());
+    const uint64_t now_us = monoUs();
+    portENTER_CRITICAL(&lock_);
+    clock_.tick(now_us);
+    portEXIT_CRITICAL(&lock_);
 }
 
 }  // namespace band

@@ -408,7 +408,6 @@ void NetTask::run()
         }
 
         const uint32_t now = nowMs();
-        time_->tick();
         maybeConnect(now);
         maybeSyncTime(now);
 
