@@ -56,9 +56,44 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_set_style_text_color(screen, lv_color_white(), 0);
 
-    label_status_ = createLabel(screen, ui_cfg::kStatusY, 0);
+    label_clock_ = createSlotLabel(screen, ui_cfg::kStatusClockX, ui_cfg::kStatusY,
+                                   ui_cfg::kStatusClockWidth, LV_TEXT_ALIGN_LEFT);
+    label_bt_ = createSlotLabel(screen, ui_cfg::kStatusBtX, ui_cfg::kStatusY,
+                                ui_cfg::kStatusBtWidth, LV_TEXT_ALIGN_LEFT);
+    label_wifi_ = createSlotLabel(screen, ui_cfg::kStatusWifiX, ui_cfg::kStatusY,
+                                  ui_cfg::kStatusWifiWidth, LV_TEXT_ALIGN_LEFT);
+    label_battery_ = createSlotLabel(screen, ui_cfg::kStatusBatteryX, ui_cfg::kStatusY,
+                                     ui_cfg::kStatusBatteryWidth, LV_TEXT_ALIGN_RIGHT);
+    // Link badges: 1 px vertical rules on each side, no horizontal rules, with a
+    // 1 px gap inside so the rule never touches the glyphs. LVGL draws the
+    // border inside the object, so 1 + 1 + 16 + 1 + 1 = 20 px.
+    lv_obj_t *badges[] = {label_bt_, label_wifi_};
+    for (lv_obj_t *badge : badges) {
+        if (badge == nullptr) {
+            continue;
+        }
+        lv_obj_set_style_text_align(badge, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_border_width(badge, 1, 0);
+        lv_obj_set_style_border_side(
+            badge, static_cast<lv_border_side_t>(LV_BORDER_SIDE_LEFT | LV_BORDER_SIDE_RIGHT), 0);
+        lv_obj_set_style_border_opa(badge, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_pad_left(badge, 1, 0);
+        lv_obj_set_style_pad_right(badge, 1, 0);
+        lv_obj_set_style_radius(badge, 0, 0);
+    }
     label_main_ = createLabel(screen, ui_cfg::kMainY, 4);
     label_task_ = createLabel(screen, ui_cfg::kTaskY, 0);
+    // Inverted hint bar: a solid band behind the hint slots. Created before the
+    // labels so they draw on top of it.
+    hint_bg_ = lv_obj_create(screen);
+    if (hint_bg_ != nullptr) {
+        lv_obj_remove_style_all(hint_bg_);
+        lv_obj_set_pos(hint_bg_, 0, ui_cfg::kHintY);
+        lv_obj_set_size(hint_bg_, display_->width(), ui_cfg::kHintBarHeight);
+        lv_obj_set_style_bg_opa(hint_bg_, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(hint_bg_, lv_color_white(), 0);
+        lv_obj_clear_flag(hint_bg_, LV_OBJ_FLAG_SCROLLABLE);
+    }
     // One hint slot per physical button: V left, O centre, `<` right.
     label_hint_left_ = createHintLabel(screen, ui_cfg::kHintLeftX, ui_cfg::kHintLeftWidth,
                                        LV_TEXT_ALIGN_LEFT);
@@ -82,12 +117,14 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     }
     // Created last so it draws over the hint slots it replaces while held.
     bar_hold_ = createHoldBar(screen);
-    if (label_status_ == nullptr || label_main_ == nullptr || label_task_ == nullptr ||
+    if (label_clock_ == nullptr || label_bt_ == nullptr || label_wifi_ == nullptr ||
+        label_battery_ == nullptr || label_main_ == nullptr || label_task_ == nullptr ||
         label_hint_left_ == nullptr || label_hint_center_ == nullptr ||
-        label_hint_right_ == nullptr || bar_hold_ == nullptr) {
+        label_hint_right_ == nullptr || hint_bg_ == nullptr || bar_hold_ == nullptr) {
         return ESP_ERR_NO_MEM;
     }
     lv_label_set_text(label_main_, "MacroBand");
+    positionStatusSlots(false);
 
     BaseType_t ok = xTaskCreate(taskEntry, "lvgl_task", 6144, this, 4, &task_);
     if (ok != pdPASS) {
@@ -121,7 +158,7 @@ lv_obj_t *DisplayUi::createLabel(lv_obj_t *parent, int16_t y, int16_t line_space
     return label;
 }
 
-lv_obj_t *DisplayUi::createHintLabel(lv_obj_t *parent, int16_t x, int16_t width,
+lv_obj_t *DisplayUi::createSlotLabel(lv_obj_t *parent, int16_t x, int16_t y, int16_t width,
                                     lv_text_align_t align)
 {
     lv_obj_t *label = lv_label_create(parent);
@@ -132,11 +169,19 @@ lv_obj_t *DisplayUi::createHintLabel(lv_obj_t *parent, int16_t x, int16_t width,
     lv_obj_set_style_text_font(label, &lv_font_unscii_8, 0);
     lv_obj_set_style_text_align(label, align, 0);
     lv_obj_set_style_pad_all(label, 0, 0);
+    // Transparent until the slot is active; the badges flip it to a solid band.
+    lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
     lv_obj_set_width(label, width);
-    lv_obj_set_pos(label, x, ui_cfg::kHintY);
+    lv_obj_set_pos(label, x, y);
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
     lv_label_set_text(label, "");
     return label;
+}
+
+lv_obj_t *DisplayUi::createHintLabel(lv_obj_t *parent, int16_t x, int16_t width,
+                                    lv_text_align_t align)
+{
+    return createSlotLabel(parent, x, ui_cfg::kHintY, width, align);
 }
 
 lv_obj_t *DisplayUi::createRowLabel(lv_obj_t *parent, int16_t y)
@@ -176,9 +221,33 @@ void DisplayUi::applyRowStyle(lv_obj_t *label, bool selected, bool inverted)
     }
 }
 
+void DisplayUi::applyBadgeStyle(lv_obj_t *label, bool active, bool inverted)
+{
+    if (label == nullptr) {
+        return;
+    }
+    const lv_color_t bg = inverted ? lv_color_white() : lv_color_black();
+    const lv_color_t fg = inverted ? lv_color_black() : lv_color_white();
+    if (active) {
+        // Inverted badge: the panel is 1-bit, so the only way to read as
+        // "active" is to swap the fg/bg, exactly like a selected list row. The
+        // rules only exist while the badge is filled; an inactive badge is just
+        // plain text.
+        lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(label, fg, 0);
+        lv_obj_set_style_text_color(label, bg, 0);
+        lv_obj_set_style_border_color(label, bg, 0);
+        lv_obj_set_style_border_opa(label, LV_OPA_COVER, 0);
+    } else {
+        lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(label, fg, 0);
+        lv_obj_set_style_border_opa(label, LV_OPA_TRANSP, 0);
+    }
+}
+
 void DisplayUi::showHints(bool show)
 {
-    lv_obj_t *hints[] = {label_hint_left_, label_hint_center_, label_hint_right_};
+    lv_obj_t *hints[] = {hint_bg_, label_hint_left_, label_hint_center_, label_hint_right_};
     for (lv_obj_t *label : hints) {
         if (label == nullptr) {
             continue;
@@ -219,6 +288,24 @@ void DisplayUi::createScrollbar(lv_obj_t *parent)
         lv_obj_set_style_pad_all(bar_thumb_, 0, 0);
         lv_obj_clear_flag(bar_thumb_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(bar_thumb_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void DisplayUi::positionStatusSlots(bool battery_known)
+{
+    if (label_bt_ == nullptr || label_wifi_ == nullptr || label_battery_ == nullptr) {
+        return;
+    }
+    // Lay the right-hand group out from the panel edge so a missing battery
+    // leaves no empty slot between Wi and the edge.
+    int16_t x = battery_known ? ui_cfg::kStatusBatteryX - ui_cfg::kStatusSlotGap
+                              : display_->width();
+    x = static_cast<int16_t>(x - ui_cfg::kStatusWifiWidth);
+    lv_obj_set_x(label_wifi_, x);
+    x = static_cast<int16_t>(x - ui_cfg::kStatusSlotGap - ui_cfg::kStatusBtWidth);
+    lv_obj_set_x(label_bt_, x);
+    if (battery_known) {
+        lv_obj_set_x(label_battery_, ui_cfg::kStatusBatteryX);
     }
 }
 
@@ -324,12 +411,17 @@ void DisplayUi::applyFrame(const UiFrame &frame)
         const lv_color_t fg = frame.inverted ? lv_color_black() : lv_color_white();
         lv_obj_t *screen = lv_screen_active();
         lv_obj_set_style_bg_color(screen, bg, 0);
-        lv_obj_set_style_text_color(label_status_, fg, 0);
+        lv_obj_set_style_text_color(label_clock_, fg, 0);
+        lv_obj_set_style_text_color(label_battery_, fg, 0);
         lv_obj_set_style_text_color(label_main_, fg, 0);
         lv_obj_set_style_text_color(label_task_, fg, 0);
-        lv_obj_set_style_text_color(label_hint_left_, fg, 0);
-        lv_obj_set_style_text_color(label_hint_center_, fg, 0);
-        lv_obj_set_style_text_color(label_hint_right_, fg, 0);
+        // The hint bar is drawn inverted relative to the rest of the screen.
+        if (hint_bg_ != nullptr) {
+            lv_obj_set_style_bg_color(hint_bg_, fg, 0);
+        }
+        lv_obj_set_style_text_color(label_hint_left_, bg, 0);
+        lv_obj_set_style_text_color(label_hint_center_, bg, 0);
+        lv_obj_set_style_text_color(label_hint_right_, bg, 0);
         if (bar_hold_ != nullptr) {
             lv_obj_set_style_bg_color(bar_hold_, bg, 0);
             lv_obj_set_style_bg_color(bar_hold_, fg, LV_PART_INDICATOR);
@@ -362,8 +454,32 @@ void DisplayUi::applyFrame(const UiFrame &frame)
 
     // Only touched regions are rewritten, so a static screen leaves LVGL
     // invalidated and no 1 KB frame goes over I2C every compose tick.
-    if (!has_frame_ || std::strcmp(frame.status, last_frame_.status) != 0) {
-        lv_label_set_text(label_status_, frame.status);
+    if (!has_frame_ || std::strcmp(frame.status_time, last_frame_.status_time) != 0) {
+        lv_label_set_text(label_clock_, frame.status_time);
+    }
+    if (!has_frame_ || std::strcmp(frame.status_bt, last_frame_.status_bt) != 0) {
+        lv_label_set_text(label_bt_, frame.status_bt);
+    }
+    if (!has_frame_ || std::strcmp(frame.status_wifi, last_frame_.status_wifi) != 0) {
+        lv_label_set_text(label_wifi_, frame.status_wifi);
+    }
+    if (!has_frame_ || frame.battery_known != last_frame_.battery_known ||
+        std::strcmp(frame.status_battery, last_frame_.status_battery) != 0) {
+        lv_label_set_text(label_battery_, frame.status_battery);
+        if (frame.battery_known) {
+            lv_obj_remove_flag(label_battery_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(label_battery_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (!has_frame_ || frame.battery_known != last_frame_.battery_known) {
+        positionStatusSlots(frame.battery_known);
+    }
+    if (!has_frame_ || frame.bt_up != last_frame_.bt_up || invert_changed) {
+        applyBadgeStyle(label_bt_, frame.bt_up, frame.inverted);
+    }
+    if (!has_frame_ || frame.wifi_up != last_frame_.wifi_up || invert_changed) {
+        applyBadgeStyle(label_wifi_, frame.wifi_up, frame.inverted);
     }
     if (!has_frame_ || std::strcmp(frame.main, last_frame_.main) != 0) {
         lv_label_set_text(label_main_, frame.main);
@@ -379,6 +495,21 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     }
     if (!has_frame_ || std::strcmp(frame.hint_right, last_frame_.hint_right) != 0) {
         lv_label_set_text(label_hint_right_, frame.hint_right);
+    }
+
+    // The inverted hint band must disappear with the copy: an asleep frame has
+    // no hints, and a solid white strip would otherwise stay on the panel.
+    const bool hints_present = frame.hint_left[0] != '\0' || frame.hint_center[0] != '\0' ||
+                               frame.hint_right[0] != '\0';
+    const bool had_hints = has_frame_ && (last_frame_.hint_left[0] != '\0' ||
+                                          last_frame_.hint_center[0] != '\0' ||
+                                          last_frame_.hint_right[0] != '\0');
+    if (!has_frame_ || hints_present != had_hints) {
+        if (hints_present) {
+            lv_obj_remove_flag(hint_bg_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(hint_bg_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
 
     const bool selection_changed = !has_frame_ || frame.selected_row != last_frame_.selected_row;
@@ -399,11 +530,13 @@ void DisplayUi::applyFrame(const UiFrame &frame)
 
     updateScrollbar(frame);
 
-    // Hold progress replaces the hint bar while a button is down. Both the
-    // value and the visibility are compared, so a static hold only redraws
-    // the bar when the percentage changes.
+    // Hold progress replaces the hint bar while a button is down. The bar stays
+    // hidden for the first kHoldBarMinPercent of the threshold so a tap does not
+    // flash it; both the value and the visibility are compared, so a static hold
+    // only redraws the bar when the percentage changes.
+    const bool show_hold = frame.hold_percent >= ui_cfg::kHoldBarMinPercent;
     if (!has_frame_ || frame.hold_percent != last_frame_.hold_percent) {
-        if (frame.hold_percent > 0) {
+        if (show_hold) {
             lv_bar_set_value(bar_hold_, frame.hold_percent, LV_ANIM_OFF);
             if (lv_obj_has_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN)) {
                 lv_obj_remove_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN);

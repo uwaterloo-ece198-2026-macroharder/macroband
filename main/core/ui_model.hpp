@@ -75,14 +75,15 @@ enum class UiSettingsRow : uint8_t {
 };
 inline constexpr uint8_t kUiSettingsRowCount = 2;
 
-// Diagnostics pages cycle with `<`; `V` scrolls the rows of the current page.
+// Diagnostics pages cycle with `O`; `V` scrolls the rows of the current page.
 enum class UiDiagPage : uint8_t {
     Imu = 0,
     Oximeter,
     LedTest,
+    System,
 };
-inline constexpr uint8_t kUiDiagPageCount = 3;
-inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4};
+inline constexpr uint8_t kUiDiagPageCount = 4;
+inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 4};
 
 // LED test patterns, in list order. `O` applies the selected row.
 enum class UiLedPattern : uint8_t {

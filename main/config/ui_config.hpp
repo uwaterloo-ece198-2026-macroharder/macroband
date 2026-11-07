@@ -46,6 +46,7 @@ inline constexpr HintSet kHintDiag{"V:DN", "O:PG", "<:BK"};
 // Placeholder tokens for values without a producer. The interaction spec asks
 // for a rendered placeholder, never a blank field.
 inline constexpr const char *kUnknownNumber = "--";
+inline constexpr const char *kUnknownClock = "--:--";
 inline constexpr const char *kUnknownId = "----";
 inline constexpr const char *kNotAvailable = "N/A";
 
@@ -54,6 +55,34 @@ inline constexpr int16_t kStatusY = 0;
 inline constexpr int16_t kMainY = 12;
 inline constexpr int16_t kTaskY = 46;
 inline constexpr int16_t kHintY = 56;
+
+// Status-bar slots, left to right: clock, BT badge, Wi badge, battery. With the
+// 8 px UNSCII font the 128 px row is 16 glyphs. Each badge is 20 px wide: a
+// 1 px border, a 1 px gap, two 8 px glyphs, then the same on the right, so the
+// edge never merges into the letters when the badge is filled. The right-hand
+// group is laid out from the panel edge: with a battery it ends at
+// kStatusBatteryX, without one the badges slide to the edge so no slot is
+// reserved for a missing gauge.
+inline constexpr int16_t kStatusClockX = 0;
+inline constexpr int16_t kStatusClockWidth = 40;
+inline constexpr int16_t kStatusBtX = 48;
+inline constexpr int16_t kStatusBtWidth = 20;
+inline constexpr int16_t kStatusWifiX = 72;
+inline constexpr int16_t kStatusWifiWidth = 20;
+// "100%" is the widest battery string; right-align it against the panel edge.
+inline constexpr int16_t kStatusBatteryX = 96;
+inline constexpr int16_t kStatusBatteryWidth = 32;
+inline constexpr int16_t kStatusSlotGap = 4;
+inline constexpr int16_t kHintBarHeight = 8;
+
+// The held-button bar stays hidden for the first tenth of the long-press
+// threshold (1.5 s), i.e. ~150 ms, so a quick tap never flashes it.
+inline constexpr uint8_t kHoldBarMinPercent = 20;
+
+// Fixed offset for the status-bar clock. The system clock is UTC and this
+// firmware has no timezone database, so DST is not applied: set the standard
+// offset for the deployment (e.g. -300 for EST) or leave 0 to show UTC.
+inline constexpr int32_t kClockUtcOffsetMinutes = 0;
 
 // Hint slots, left to right under V, O and `<`. The widths keep the three from
 // colliding: left and right hold 5 glyphs, the centre 6 ("O:Menu").

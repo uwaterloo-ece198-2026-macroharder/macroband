@@ -26,6 +26,24 @@ void formatBattery(char *out, size_t len, const BatteryState &battery)
     std::snprintf(out, len, "%s", ui_cfg::kUnknownNumber);
 }
 
+// HH:MM from the synced clock. The system clock is UTC; ui_cfg carries a fixed
+// offset rather than a timezone database, so DST is not applied here.
+void formatClock(char *out, size_t len, uint64_t epoch_ms)
+{
+    if (epoch_ms == 0) {
+        std::snprintf(out, len, "%s", ui_cfg::kUnknownClock);
+        return;
+    }
+    int64_t minutes =
+        static_cast<int64_t>(epoch_ms / 60000) + ui_cfg::kClockUtcOffsetMinutes;
+    minutes %= 1440;
+    if (minutes < 0) {
+        minutes += 1440;
+    }
+    std::snprintf(out, len, "%02u:%02u", static_cast<unsigned>(minutes / 60),
+                  static_cast<unsigned>(minutes % 60));
+}
+
 void formatBand(char *out, size_t len, const UiStatus &status)
 {
     if (!status.hasBandNumber()) {
@@ -47,12 +65,23 @@ const char *contactName(ContactState contact)
 
 // 128 px / 8 px per glyph = 16 characters per line. Keep every line inside
 // that so LVGL does not clip a value away from its label.
-void composeStatusBar(char *out, size_t len, const SensorData &data, const UiStatus &status)
+void composeStatusBar(UiFrame &frame, const SensorData &data, const UiStatus &status,
+                     uint64_t epoch_ms)
 {
-    char battery[8]{};
-    formatBattery(battery, sizeof(battery), data.battery);
-    std::snprintf(out, len, "BT%c Wi%c%9s", status.bt_up ? '+' : '-',
-                  status.wifi_up ? '+' : '-', battery);
+    formatClock(frame.status_time, sizeof(frame.status_time), epoch_ms);
+    std::snprintf(frame.status_bt, sizeof(frame.status_bt), "BT");
+    std::snprintf(frame.status_wifi, sizeof(frame.status_wifi), "Wi");
+    frame.bt_up = status.bt_up;
+    frame.wifi_up = status.wifi_up;
+
+    // No fuel gauge means no battery slot at all; the Diagnostics Sys page still
+    // reports the value as unknown.
+    frame.battery_known = data.battery.percent >= 0;
+    if (frame.battery_known) {
+        formatBattery(frame.status_battery, sizeof(frame.status_battery), data.battery);
+    } else {
+        frame.status_battery[0] = '\0';
+    }
 }
 
 // Hint bar: one slot per physical button, V left, O centre, `<` right.
@@ -347,8 +376,25 @@ void buildLedRows(RowList &rows)
     }
 }
 
+// Everything the status bar hides or cannot fit: the battery stays visible here
+// even when it is unknown, and the clock row shows whether time is synced.
+void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &status,
+                     uint64_t epoch_ms)
+{
+    char battery[8]{};
+    char clock[8]{};
+    formatBattery(battery, sizeof(battery), data.battery);
+    formatClock(clock, sizeof(clock), epoch_ms);
+
+    rows.addf("BAT %s", battery);
+    rows.addf("BT %c", status.bt_up ? '+' : '-');
+    rows.addf("Wi %c", status.wifi_up ? '+' : '-');
+    rows.addf("Clock %s", clock);
+}
+
 void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData &data,
-                        uint32_t now_ms, bool imu_ready, bool ppg_ready)
+                        const UiStatus &status, uint32_t now_ms, uint64_t epoch_ms,
+                        bool imu_ready, bool ppg_ready)
 {
     const uint8_t page = static_cast<uint8_t>(ui.diag_page % kUiDiagPageCount);
     RowList rows;
@@ -363,12 +409,15 @@ void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData 
         case UiDiagPage::LedTest:
             buildLedRows(rows);
             break;
+        case UiDiagPage::System:
+            buildSystemRows(rows, data, status, epoch_ms);
+            break;
     }
 
     writeRows(frame, rows, ui.list_index, ui.list_top);
 
     // The task line carries the page identity, which the rows cannot show.
-    static constexpr const char *kPageNames[kUiDiagPageCount] = {"IMU", "Oxy", "LED"};
+    static constexpr const char *kPageNames[kUiDiagPageCount] = {"IMU", "Oxy", "LED", "Sys"};
     if (static_cast<UiDiagPage>(page) == UiDiagPage::LedTest) {
         static constexpr const char *kPatterns[kUiLedPatternCount] = {
             "Alt", "Strobe", "Solid", "Off",
@@ -404,11 +453,12 @@ void composeScreen(void *ctx, UiFrame &frame)
     const SensorData data = screen->store->snapshot();
     const UiStatus status = uiStatusSnapshot();
     const BandUiState &ui = *screen->ui;
+    const uint64_t epoch_ms = screen->time != nullptr ? screen->time->epochMs() : 0;
 
     // The driver draws the bar over the hint line while a button is held.
     frame.hold_percent = ui.hold_percent;
 
-    composeStatusBar(frame.status, sizeof(frame.status), data, status);
+    composeStatusBar(frame, data, status, epoch_ms);
 
     switch (static_cast<UiScreen>(ui.screen)) {
         case UiScreen::Home:
@@ -427,7 +477,8 @@ void composeScreen(void *ctx, UiFrame &frame)
             composeAbout(frame, status);
             break;
         case UiScreen::Diagnostics:
-            composeDiagnostics(frame, ui, data, now, screen->imu_ready, screen->ppg_ready);
+            composeDiagnostics(frame, ui, data, status, now, epoch_ms, screen->imu_ready,
+                               screen->ppg_ready);
             break;
     }
 }

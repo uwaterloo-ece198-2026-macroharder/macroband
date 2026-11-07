@@ -229,10 +229,12 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 The participant UI follows [`MacroBand UI & Interaction Design.md`](MacroBand%20UI%20&%20Interaction%20Design.md);
 the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md).
 
-- Layout is four regions: status bar (`BT+ Wi-` and battery), body, task line,
-  and hint bar. The hint bar has one slot per button, positioned to match the
-  hardware: `V` on the left, `O` in the centre, `<` on the right. All text uses
-  the UNSCII 8 font (16 characters per line).
+- Layout is four regions: status bar, body, task line, and hint bar. The status
+  bar is `HH:MM`, then `BT` and `Wi` badges that invert when the link is up, and
+  the battery percentage right-aligned when a gauge exists (absent otherwise;
+  the Diagnostics Sys page reports it as unknown). The hint bar has one slot per
+  button, positioned to match the hardware: `V` on the left, `O` in the centre,
+  `<` on the right. All text uses the UNSCII 8 font (16 characters per line).
 - Screens form a small fixed stack in `main/core/ui_model.cpp`: Home is the
   root, `O` on Home pushes the Menu, a Menu row pushes its sub-screen, and `<`
   pops one level. Long `<` clears the stack and returns Home.
@@ -255,13 +257,13 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   Connection, Settings, About, Diagnostics.
 - About is fixed: firmware version from the app description plus the band
   number; only `<` leaves it.
-- Diagnostics is a pager of three list pages — IMU (yaw/roll/pitch/temp/calib),
-  Oximeter (BPM/IR/contact/perfusion) and LED test. `O` advances the page
-  (wrapping), `V` scrolls the rows, and `<` backs out to the Menu; the screen
-  always reopens on the IMU page. The LED page has no confirm step: the cursor
-  is the running pattern, so `V` selects and applies in one go (Alt/Strobe/
-  Solid/Off) and `app_task` drives the LEDs while the page is open and no cue
-  owns them.
+- Diagnostics is a pager of four list pages — IMU (yaw/roll/pitch/temp/calib),
+  Oximeter (BPM/IR/contact/perfusion), LED test, and System (battery, BT, Wi,
+  clock). `O` advances the page (wrapping), `V` scrolls the rows, and `<` backs
+  out to the Menu; the screen always reopens on the IMU page. The LED page has
+  no confirm step: the cursor is the running pattern, so `V` selects and applies
+  in one go (Alt/Strobe/Solid/Off) and `app_task` drives the LEDs while the page
+  is open and no cue owns them.
 - Settings: the buzzer row really mutes operation sounds (`CueEngine` gates the
   buzzer; over-zone and low-battery cues stay audible). Brightness has no
   backlight control on this board, so the row reads `Brightness N/A`. The

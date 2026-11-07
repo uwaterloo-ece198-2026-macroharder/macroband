@@ -2,6 +2,7 @@
 
 #include "app/band_ui.hpp"
 #include "app/sensor_state.hpp"
+#include "app/time_base.hpp"
 #include "drivers/display_ui.hpp"
 
 namespace band {
@@ -11,6 +12,8 @@ namespace band {
 struct ScreenContext {
     const SensorStore *store = nullptr;
     const BandUiState *ui = nullptr;
+    // Read-only clock for the status bar. Null or unsynced renders "--:--".
+    const TimeBase *time = nullptr;
     bool imu_ready = false;
     bool ppg_ready = false;
 };

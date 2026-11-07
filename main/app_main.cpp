@@ -144,6 +144,7 @@ extern "C" void app_main(void)
                 // sensor task never formats text or touches LVGL.
                 screen.store = &sensors;
                 screen.ui = &ui_state;
+                screen.time = &time;
                 screen.imu_ready = hub.imuReady();
                 screen.ppg_ready = hub.ppgReady();
                 ui.setComposer(&band::composeScreen, &screen);

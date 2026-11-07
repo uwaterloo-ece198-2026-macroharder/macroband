@@ -18,7 +18,14 @@ namespace band {
 // One composed screen. The composer runs in the LVGL task and only fills text;
 // the driver never formats or chooses values itself.
 struct UiFrame {
-    char status[24]{};  // status bar, one line
+    // Status bar, split into slots so BT/Wi can be drawn as inverted badges.
+    char status_time[6]{};     // "HH:MM" or "--:--" until the clock syncs
+    char status_bt[3]{};       // "BT"
+    char status_wifi[3]{};     // "Wi"
+    char status_battery[5]{};  // "85%"; empty when there is no gauge
+    bool bt_up = false;        // invert the BT badge
+    bool wifi_up = false;      // invert the Wi badge
+    bool battery_known = false;  // hide the battery slot when false
     char main[96]{};    // body, up to three lines
     char task[24]{};    // current assignment
     // Hint bar, one slot per physical button so the text sits under the key it
@@ -70,25 +77,33 @@ private:
     void composeIfDue();
     void applyFrame(const UiFrame &frame);
     lv_obj_t *createLabel(lv_obj_t *parent, int16_t y, int16_t line_space);
+    lv_obj_t *createSlotLabel(lv_obj_t *parent, int16_t x, int16_t y, int16_t width,
+                              lv_text_align_t align);
     lv_obj_t *createHintLabel(lv_obj_t *parent, int16_t x, int16_t width,
                               lv_text_align_t align);
     lv_obj_t *createRowLabel(lv_obj_t *parent, int16_t y);
     lv_obj_t *createHoldBar(lv_obj_t *parent);
     void createScrollbar(lv_obj_t *parent);
     void updateScrollbar(const UiFrame &frame);
+    void positionStatusSlots(bool battery_known);
     static void applyRowStyle(lv_obj_t *label, bool selected, bool inverted);
+    static void applyBadgeStyle(lv_obj_t *label, bool active, bool inverted);
     void showHints(bool show);
     void lock();
     void unlock();
 
     Ssd1306 *display_ = nullptr;
     lv_display_t *lv_display_ = nullptr;
-    lv_obj_t *label_status_ = nullptr;
+    lv_obj_t *label_clock_ = nullptr;
+    lv_obj_t *label_bt_ = nullptr;
+    lv_obj_t *label_wifi_ = nullptr;
+    lv_obj_t *label_battery_ = nullptr;
     lv_obj_t *label_main_ = nullptr;
     lv_obj_t *label_task_ = nullptr;
     lv_obj_t *label_hint_left_ = nullptr;
     lv_obj_t *label_hint_center_ = nullptr;
     lv_obj_t *label_hint_right_ = nullptr;
+    lv_obj_t *hint_bg_ = nullptr;
     lv_obj_t *label_rows_[kRowCount]{};
     lv_obj_t *bar_track_ = nullptr;
     lv_obj_t *bar_thumb_ = nullptr;

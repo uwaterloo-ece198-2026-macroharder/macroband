@@ -464,19 +464,20 @@ void testDiagnosticsPager()
     expectEq(state.led_pattern, 1, "the applied pattern follows the cursor");
 
     // Leaving and returning selects the running pattern, not row 0.
-    activate(state, 2'300);  // IMU
-    activate(state, 2'400);  // Oximeter
-    activate(state, 2'500);  // LED
+    activate(state, 2'300);  // System
+    activate(state, 2'400);  // IMU
+    activate(state, 2'500);  // Oximeter
+    activate(state, 2'600);  // LED
     expectEq(state.diag_page, 2, "pages wrap back to the LED page");
     expectEq(indexOf(state, diag), 1, "the page reopens on the applied pattern");
 
     // < backs out to the Menu instead of paging.
-    shortPress(state, kNext, 2'600);
+    shortPress(state, kNext, 2'700);
     expect(band::uiScreen(state) == band::UiScreen::Menu, "< leaves Diagnostics");
     expectEq(state.diag_page, 2, "backing out keeps the page for next time");
 
     // Reopening Diagnostics starts from the IMU page again.
-    activate(state, 2'700);
+    activate(state, 2'800);
     expectEq(state.diag_page, 0, "Diagnostics reopens on the IMU page");
 }
 

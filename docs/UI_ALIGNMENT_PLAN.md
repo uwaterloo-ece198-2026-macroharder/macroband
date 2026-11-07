@@ -59,7 +59,7 @@ candidate is dropped. Without this, long `O` fires before `O`+`<` can exist.
 | --- | --- | --- |
 | Three buttons, short/long/combo | short + one 900 ms long press, no combos | chord engine, 1.5 s threshold |
 | Home pages (4) | one screen per dev mode | pager + fixed layout |
-| Status bar (BT / Wi-Fi / battery) | none | layout + status source; placeholders |
+| Status bar (clock / BT / Wi-Fi / battery) | none | layout + status source; HH:MM clock, inverted link badges, battery slot only when known |
 | Heart rate screen (big value, zone) | raw IR/perfusion screen | HR composer; zone placeholder |
 | Assignment / reps / quality | not implemented | pages with placeholder copy |
 | Menu (7 rows) | not implemented | list with navigation; items mostly placeholder |
@@ -107,7 +107,7 @@ so the text lines up with the keys:
 | Connection | list | band no., BT state, peer | `Dn` / `OK` / `Bk` |
 | Settings | list | buzzer on/off, brightness | `Dn` / `OK` / `Bk` |
 | About | fixed | version, band number | — / — / `Bk` |
-| Diagnostics | pager + lists | 3 pages (IMU, Oximeter, LED test) | `Dn` / `Pg` / `Bk` |
+| Diagnostics | pager + lists | 4 pages (IMU, Oximeter, LED test, System) | `Dn` / `Pg` / `Bk` |
 | Alert | inverted | assignment, above zone, link lost, low battery, signal weak | — / `OK` / — |
 
 Slot widths are fixed (5 / 6 / 5 glyphs) so the three never collide; an empty
@@ -129,6 +129,7 @@ Diagnostics pages (all list-style, `O` advances the page, `V` scrolls):
 2. **Oximeter** — BPM, raw IR, contact state, perfusion index
 3. **LED test** — pattern list (`Alt`, `Strobe`, `Solid`, `Off`); `V` selects
    and applies immediately (the cursor *is* the running pattern, no confirm step)
+4. **System** — battery (including `--` when unknown), BT, Wi-Fi, clock
 
 ---
 
@@ -138,8 +139,8 @@ Placeholders are rendered, never blank, and never look like an error.
 
 | Location | Missing feature | Shown |
 | --- | --- | --- |
-| Status bar | Wi-Fi absent in relay builds | `Wi -` |
-| Status bar | battery gauge absent | `--%` |
+| Status bar | Wi-Fi absent in relay builds | `Wi` badge stays non-inverted |
+| Status bar | battery gauge absent | battery slot hidden; Diagnostics Sys shows `BAT --` |
 | Home 1 | zone configuration | `HR --` plus zone word `--`, no arrow |
 | Home 1 / 2 | assignment source | `No assignment` |
 | Home 3 | reps/quality aggregator | `-- reps`, `Not tracking` |
