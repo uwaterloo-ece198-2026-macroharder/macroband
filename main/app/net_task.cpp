@@ -67,7 +67,10 @@ const char *reasonName(uint8_t reason)
         case WIFI_REASON_HANDSHAKE_TIMEOUT: return "HANDSHAKE_TIMEOUT";
         case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "4WAY_HANDSHAKE_TIMEOUT";
         case WIFI_REASON_NO_AP_FOUND: return "NO_AP_FOUND";
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+            return "NO_AP_INCOMPATIBLE_SECURITY";
         case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "NO_AP_IN_AUTHMODE_THRESHOLD";
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "NO_AP_IN_RSSI_THRESHOLD";
         case WIFI_REASON_BEACON_TIMEOUT: return "BEACON_TIMEOUT";
         case WIFI_REASON_CONNECTION_FAIL: return "CONNECTION_FAIL";
         default: return "other";
@@ -280,21 +283,30 @@ esp_err_t NetTask::configureEnterprise()
         err = esp_eap_client_set_ca_cert(
             reinterpret_cast<const unsigned char *>(net_cfg::kEnterpriseCaPem),
             static_cast<int>(strlen(net_cfg::kEnterpriseCaPem)) + 1);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "enterprise: RADIUS certificate checked against the configured CA");
+        if (err != ESP_OK) {
+            return err;
         }
-        return err;
-    }
-
-    if (net_cfg::kEnterpriseUseDefaultBundle) {
+        ESP_LOGI(TAG, "enterprise: RADIUS certificate checked against the configured CA");
+    } else if (net_cfg::kEnterpriseUseDefaultBundle) {
         err = esp_eap_client_use_default_cert_bundle(true);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "enterprise: RADIUS certificate checked against the IDF CA bundle");
+        if (err != ESP_OK) {
+            return err;
         }
+        ESP_LOGI(TAG, "enterprise: RADIUS certificate checked against the IDF CA bundle");
+    } else {
+        ESP_LOGW(TAG, "enterprise: no CA configured, RADIUS server identity is NOT verified");
+    }
+
+    // esp_eap_client_* only fills in the EAP client. Until this call the station
+    // is still configured for PSK/open, so a WPA2-Enterprise AP is filtered out
+    // as "incompatible security" (reason 210) even though the scan sees it.
+    err = esp_wifi_sta_enterprise_enable();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "enterprise enable: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGW(TAG, "enterprise: no CA configured, RADIUS server identity is NOT verified");
+    ESP_LOGI(TAG, "enterprise: EAP enabled for the station");
     return ESP_OK;
 }
 

@@ -37,7 +37,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Time / `boot_id` | ✅ | Monotonic→epoch clock, 63-bit boot id, slew/step; host-tested |
 | 5 s frame emission | ✅ BLE relay | Protocol-shaped frame per window; aggregation pending |
 | BLE relay transport | ✅ verified | GATT + host relay: connect, time write, frames notified |
-| Wi-Fi station | ⚠️ implemented | PSK/open/enterprise paths; STA TX capped at 8.5 dBm for the Super Mini rail; boot AP scan is logged; association retest pending |
+| Wi-Fi station | ✅ enterprise verified | PEAP/MSCHAPv2 to `eduroam`: associated, DHCP, SNTP; STA TX capped at 8.5 dBm for the Super Mini rail; see `docs/WIFI_ENTERPRISE_BRINGUP.md` |
 | WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ❌ | Not implemented |
 | Server commands | ⚠️ parsed only | BLE `command` logged, no action, no `command_ack` |
@@ -350,6 +350,22 @@ boundary, `seq` is not yet backed by a ring buffer, and `ack` does not free
 anything because the ring does not exist yet. The 16-bit UUIDs are a bring-up
 shortcut; production uses the 128-bit values the protocol specifies.
 
+### 6.7 Wi-Fi enterprise path (verified)
+
+With `kUseBleRelay = false` the station connects to `eduroam` using
+PEAP/MSCHAPv2: association, DHCP, and SNTP are confirmed on-target. Two
+non-obvious requirements are documented in
+[`WIFI_ENTERPRISE_BRINGUP.md`](WIFI_ENTERPRISE_BRINGUP.md):
+
+- `esp_wifi_sta_enterprise_enable()` must run between `esp_wifi_set_config()`
+  and `esp_wifi_start()`; without it an enterprise AP is rejected with
+  `reason=210` before association.
+- `kEnterpriseCaPem` must hold a CA chain, not the RADIUS server's leaf
+  certificate.
+
+The intermediate + root chain lives in the gitignored `config/secrets.hpp`;
+the tracked config only selects enterprise mode and the EAP method.
+
 ---
 
 ## 7. Bring-up findings and the IRQ restoration
@@ -413,6 +429,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 
 - **IRQ path is active** and verified for buttons, MAX30102 `PPG_RDY`, and BNO055 any-motion. IMU data still uses the 25 Hz fallback because any-motion is not a per-sample source.
 - The BNO055 is read in separate I2C transactions (Euler, accel, gyro), so a sample is not one atomic burst.
+- **WPA2-Enterprise** needs `esp_wifi_sta_enterprise_enable()` after the `esp_eap_client_*` setters and before `esp_wifi_start()`, plus a CA chain (not the server leaf) in `kEnterpriseCaPem`. See `docs/WIFI_ENTERPRISE_BRINGUP.md`.
 - LVGL adds substantial flash/RAM; currently ~502 KB image and 32.3% DRAM. Watch memory when Wi-Fi/BLE is added.
 - The LVGL flush and sensor reads share the I2C bus; an `I2cBus` mutex serializes them.
 - The display alone runs at `kDisplayI2cFreqHz` (1 MHz) because a full-frame
@@ -459,7 +476,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
-| Wi-Fi association | ❌ never completed on the test AP (`AUTH_EXPIRE`, even open); retest pending the 8.5 dBm TX cap |
+| Wi-Fi association | ✅ `eduroam` WPA2-Enterprise (PEAP/MSCHAPv2), DHCP + SNTP; occasional RF-driven retries at -70 to -84 dBm |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |
 | Power bank runtime | ❌ not tested |
 | Server/protocol integration | ⚠️ frames are emitted and relayed; no server yet |
@@ -492,11 +509,12 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
 4. **BLE command path**
    - Decode `set_zone` / `set_exercise` / `cue`, act on them, reply
      `command_ack` (including `ignored` for unknown `cmd`).
-5. **Wi-Fi revisit**
-   - `AUTH_EXPIRE` on every AP, including open ones, while scanning the same APs
-     works: the Super Mini rail cannot sustain the chip's ~20 dBm auth burst, so
-     `kWifiMaxTxPowerQdbm` caps the STA at 8.5 dBm. Re-test on hardware; raise
-     the cap to 10 dBm (40) if range suffers.
+5. **Wi-Fi hardening**
+   - The eduroam association is verified (`docs/WIFI_ENTERPRISE_BRINGUP.md`).
+     Remaining work: turn off `kScanOnBoot` after bring-up, add
+     `esp_eap_client_set_domain_name()` hostname pinning, and re-test after
+     GlobalSign rotates the RADIUS certificate chain. Raise
+     `kWifiMaxTxPowerQdbm` to 10 dBm (40) only if range suffers.
 6. **Perfusion index rework**
    - Detrended RMS over 2–4 s, computed independently of the HR algorithm's 8 s
      warm-up; drives the "signal weak" state.
