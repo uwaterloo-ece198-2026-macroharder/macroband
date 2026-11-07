@@ -40,9 +40,14 @@ inline constexpr EapMethod kEnterpriseMethod = EapMethod::PeapMschapv2;
 // accepts any RADIUS server, which an evil-twin AP can exploit.
 inline constexpr bool kEnterpriseUseDefaultBundle = false;
 
-// Which uplink the band uses. BLE relays through a host (protocol §5) and needs
-// no Wi-Fi credentials or TLS on the device; Wi-Fi talks to the server directly.
-inline constexpr bool kUseBleRelay = false;
+// Transports. Wi-Fi is preferred; the BLE relay is started only when Wi-Fi is
+// unavailable: no credentials/init failure at boot, or no association within
+// kBleFallbackAfterMs. They are not run together on purpose: the NimBLE host
+// task (priority configMAX_PRIORITIES - 4) outranks the WPA2 supplicant and
+// breaks the enterprise handshake while both are active during association.
+inline constexpr bool kEnableWifi = true;
+inline constexpr bool kEnableBleRelay = true;
+inline constexpr uint32_t kBleFallbackAfterMs = 20000;
 inline constexpr const char *kBleDeviceName = "MacroBand-BLE";
 
 // Empty means "not configured yet": Wi-Fi still connects, but the authoritative

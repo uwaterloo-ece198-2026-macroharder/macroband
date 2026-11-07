@@ -93,8 +93,9 @@ cd tools && uv run ble_scan.py MacroBand # is the band advertising at all?
 cd tools && uv run ble_relay.py          # BLE frames -> host (protocol §5)
 ```
 
-The band must be built with `net_cfg::kUseBleRelay = true` for the relay path.
-macOS needs Bluetooth permission for the host app on first use.
+The relay starts automatically when Wi-Fi is unavailable (`kEnableBleRelay`);
+no build switch is needed. macOS needs Bluetooth permission for the host app on
+first use.
 
 `main/core/` is ESP-IDF-free so it can be tested on the host:
 

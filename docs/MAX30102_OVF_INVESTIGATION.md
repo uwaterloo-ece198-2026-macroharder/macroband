@@ -62,7 +62,7 @@ The overflow branch is original code from the first commit (`912e4a0`); commit
 
 | Configuration | Wi-Fi | `wpa2T` (prio 7) | Overflow |
 | --- | --- | --- | --- |
-| BLE relay (`kUseBleRelay = true`, `08588ea`) | not started | — | 0 |
+| BLE relay only (historical `kUseBleRelay = true`, `08588ea`) | not started | — | 0 |
 | PSK/open (`kEnterprise = false`, the default until this week) | yes | not created | 0 |
 | Enterprise attempts that failed before association (`edu2`–`edu4`) | yes | created, quick failure | 0 |
 | Enterprise association success (`edu-clean`, `edu5`) | yes | full PEAP handshake | 1000+/30 s |

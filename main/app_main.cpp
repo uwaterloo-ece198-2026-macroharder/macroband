@@ -26,6 +26,42 @@
 namespace {
 constexpr const char *TAG = "MAIN";
 
+// Wi-Fi is preferred. This task starts the BLE relay when the station has not
+// associated within net_cfg::kBleFallbackAfterMs, and also after a long outage
+// once the band is running. It never stops the relay again: the two radios are
+// not meant to be active together during an enterprise handshake.
+constexpr uint32_t kBleFallbackPollMs = 1000;
+
+struct BleFallbackArgs {
+    band::TimeBase *time = nullptr;
+    band::SensorStore *sensors = nullptr;
+    band::NetTask *net = nullptr;
+};
+
+void bleFallbackTask(void *arg)
+{
+    auto *ctx = static_cast<BleFallbackArgs *>(arg);
+    uint32_t down_ms = 0;
+    bool started = false;
+    for (;;) {
+        if (ctx->net->connected()) {
+            down_ms = 0;
+        } else if (!started) {
+            down_ms += kBleFallbackPollMs;
+            if (down_ms >= band::net_cfg::kBleFallbackAfterMs) {
+                started = true;
+                const esp_err_t err = band::bleStart(*ctx->time, *ctx->sensors);
+                if (err == ESP_OK) {
+                    ESP_LOGI(TAG, "Wi-Fi unavailable; BLE relay started");
+                } else {
+                    ESP_LOGW(TAG, "BLE relay failed to start: %s", esp_err_to_name(err));
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(kBleFallbackPollMs));
+    }
+}
+
 // BNO055 interrupt hook. Runs in irq_task, so it only posts an app event.
 // Data-ready is per-sample; keep it off the app queue and let the sensor task
 // consume it. Any-motion / no-motion / high-G are low-rate and app-visible.
@@ -161,19 +197,34 @@ extern "C" void app_main(void)
     // captured during boot are already sitting in the IRQ queue.
     ESP_ERROR_CHECK(irq.startTask(band::kIrqTaskPriority, band::kIrqTaskStackBytes));
 
-    // Network last: Wi-Fi init allocates and can take a moment, and the band
-    // must be usable without it. net_task owns connect/backoff and time sync.
-    if (band::net_cfg::kUseBleRelay) {
-        esp_err_t ble_err = band::bleStart(time, sensors);
-        if (ble_err != ESP_OK) {
-            ESP_LOGW(TAG, "BLE relay failed to start: %s", esp_err_to_name(ble_err));
-        }
-    } else {
+    // Transports last: both allocate and can take a moment, and everything above
+    // must keep running without them. Wi-Fi is preferred; the BLE relay is the
+    // fallback when the station has no credentials or cannot associate.
+    bool wifi_started = false;
+    if (band::net_cfg::kEnableWifi) {
         esp_err_t net_err = net.init(time);
         if (net_err != ESP_OK) {
             ESP_LOGW(TAG, "network init failed: %s", esp_err_to_name(net_err));
         } else if (net.start() != ESP_OK) {
             ESP_LOGW(TAG, "net task not started");
+        } else {
+            wifi_started = true;
+        }
+    }
+
+    if (band::net_cfg::kEnableBleRelay) {
+        if (!wifi_started || !net.enabled()) {
+            // No Wi-Fi path at all: the relay is the only uplink.
+            esp_err_t ble_err = band::bleStart(time, sensors);
+            if (ble_err != ESP_OK) {
+                ESP_LOGW(TAG, "BLE relay failed to start: %s", esp_err_to_name(ble_err));
+            }
+        } else {
+            static BleFallbackArgs fallback{&time, &sensors, &net};
+            if (xTaskCreate(bleFallbackTask, "ble_fallback", 4096, &fallback, 3, nullptr) !=
+                pdPASS) {
+                ESP_LOGW(TAG, "BLE fallback task not started");
+            }
         }
     }
 

@@ -23,6 +23,11 @@ public:
     esp_err_t init(TimeBase &time, bool enabled = true);
     esp_err_t start();
 
+    // Wi-Fi is usable: credentials were found and the stack initialised.
+    bool enabled() const { return enabled_; }
+    // The station currently holds a DHCP lease.
+    bool connected() const { return connected_; }
+
 private:
     // The event task owns the Wi-Fi event payload, so it copies what net_task
     // needs into the queue and mutates nothing itself.

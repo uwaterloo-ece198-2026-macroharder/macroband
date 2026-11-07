@@ -36,7 +36,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Shared sensor state | ✅ | `SensorStore`: per-group locks, value snapshots, staleness |
 | Time / `boot_id` | ✅ | Monotonic→epoch clock, 63-bit boot id, slew/step; host-tested |
 | 5 s frame emission | ✅ BLE relay | Protocol-shaped frame per window; aggregation pending |
-| BLE relay transport | ✅ verified | GATT + host relay: connect, time write, frames notified |
+| BLE relay transport | ✅ verified | Automatic fallback when Wi-Fi is unavailable; GATT + host relay: connect, time write, frames notified |
 | Wi-Fi station | ✅ enterprise verified | PEAP/MSCHAPv2 to `eduroam`: associated, DHCP, SNTP; STA TX capped at 8.5 dBm for the Super Mini rail; see `docs/WIFI_ENTERPRISE_BRINGUP.md` |
 | WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ❌ | Not implemented |
@@ -134,7 +134,7 @@ idf.py build
 
 **Result:** success.
 
-**Image size (`idf.py size`, BLE relay build):**
+**Image size (`idf.py size`, Wi-Fi + BLE fallback):**
 
 | Region | Used | Notes |
 | --- | ---: | --- |
@@ -144,7 +144,7 @@ idf.py build
 | DRAM | 141,365 bytes (44.0%) | 180 KB remain of 321,296 |
 | RTC slow | 60 bytes | |
 
-The app partition is 2 MB, so ~59% is free. This build links BLE and **not** Wi-Fi: with `kUseBleRelay = false` the Wi-Fi/TLS path adds roughly 400 KB of flash. Flash is configured for 4 MB (the module has 4 MB) with the custom `partitions.csv`.
+The app partition is 2 MB and both transports are linked: the image is ~1.78 MB, leaving ~15% free. Flash is configured for 4 MB (the module has 4 MB) with the custom `partitions.csv`.
 
 **Build configuration of note:**
 
@@ -321,7 +321,7 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 - `core::Clock` keeps frames on a monotonic timeline: `epochMs()` returns 0 until
   synced, corrections below 1 s are slewed at 20 ms/s, and larger jumps step the
   timeline (reported to the caller so the frame builder can restart its window).
-- Two clock writers exist, one per build: the BLE relay's `time` write and the
+- Two clock writers exist: the BLE relay's `time` write and the Wi-Fi path's
   Wi-Fi path's `GET /api/time` (SNTP fallback). `test/clock_test.cpp` covers the
   mapping, slew, step, and boot-id rules on the host.
 - Local time comes from IP geolocation (`http://ip-api.com/json/?fields=33615871`)
@@ -329,7 +329,8 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   `app/time_zone.*` and shifts the status-bar clock and the Diagnostics `TZ`
   row. Fetched once per association, refreshed every 6 h so a DST transition is
   picked up eventually. Best-effort: on failure the clock stays on UTC and the
-  lookup retries every 15 s. The BLE relay build has no lookup.
+  lookup retries every 15 s. The BLE relay fallback makes no lookup, so a band
+  running on the relay keeps the UTC clock unless Wi-Fi resolved it earlier.
 
 ### 6.6 BLE relay path (bring-up, verified)
 
@@ -351,9 +352,17 @@ cd tools && uv run ble_relay.py --seconds 30
 | `time` | `0xFFF3` | host → band, 8-byte big-endian epoch ms |
 | `command` | `0xFFF4` | host → band (logged) |
 
-`net_cfg::kUseBleRelay` selects this path at boot; it replaces the Wi-Fi stack
-entirely, which is why that build is ~400 KB smaller (the unlinking is the
-linker dropping `esp_wifi`, not a config regression).
+`net_cfg::kEnableBleRelay` makes the relay a fallback rather than a separate
+build: Wi-Fi starts first, and the relay comes up automatically when the station
+is unusable (no credentials/init failure, or no DHCP lease within
+`kBleFallbackAfterMs` = 20 s). The two radios are deliberately not started
+together during association: the NimBLE host task outranks the WPA2 supplicant,
+and the shared radio makes an enterprise handshake unreliable while BLE is
+active. Both stacks are linked, so the image is ~1.78 MB with ~15% of the 2 MB
+app partition free.
+
+Verified end-to-end with Wi-Fi unavailable: `ble_scan.py` finds
+`MacroBand-BLE`, `ble_relay.py` connects, writes `time`, and receives frames.
 
 Known gaps: `ts` is sampled at send time rather than aligned to a 5000 ms
 boundary, `seq` is not yet backed by a ring buffer, and `ack` does not free
@@ -362,7 +371,7 @@ shortcut; production uses the 128-bit values the protocol specifies.
 
 ### 6.7 Wi-Fi enterprise path (verified)
 
-With `kUseBleRelay = false` the station connects to `eduroam` using
+With Wi-Fi enabled the station connects to `eduroam` using
 PEAP/MSCHAPv2: association, DHCP, and SNTP are confirmed on-target. Two
 non-obvious requirements are documented in
 [`WIFI_ENTERPRISE_BRINGUP.md`](WIFI_ENTERPRISE_BRINGUP.md):
@@ -488,6 +497,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
+| BLE fallback | ✅ starts 20 s after Wi-Fi is unavailable; host connect, time write, 3 frames received |
 | Wi-Fi association | ✅ `eduroam` WPA2-Enterprise (PEAP/MSCHAPv2), DHCP + SNTP; occasional RF-driven retries at -70 to -84 dBm |
 | Local time zone lookup | ✅ `NET: timezone: America/Toronto (UTC-05:00)`; status clock and `TZ` row are local |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |

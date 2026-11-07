@@ -17,14 +17,14 @@ A small fitness band firmware for the **ESP32-C3 Super Mini**:
 - MAX30102 heart-rate / SpO₂ sensor
 - Two status LEDs and a passive piezo buzzer
 - Deferred GPIO interrupt bus for buttons and sensors
-- BLE relay transport (protocol §5) next to the Wi-Fi path
+- BLE relay transport (protocol §5) with automatic fallback when Wi-Fi is unavailable
 - USB Serial/JTAG console for logs and telemetry
 
 It boots, starts the LVGL UI, reads the sensors, and runs the buttons on
-interrupts. It emits one protocol-shaped frame every 5 s, either over BLE to a
-host relay or over Wi-Fi once that path is working. The 5 s aggregation (reps,
-quality), the frame ring buffer and acks, server commands, and HR-zone logic are
-still to come.
+interrupts. It emits one protocol-shaped frame every 5 s, over Wi-Fi when the
+station is connected or over BLE to a host relay when Wi-Fi is unavailable. The
+5 s aggregation (reps, quality), the frame ring buffer and acks, server
+commands, and HR-zone logic are still to come.
 
 ---
 
@@ -145,7 +145,9 @@ Technical detail lives in `docs/`, not here:
 | MAX30102 (`PPG_RDY` IRQ) | ✅ |
 | BNO055 data | ✅ 25 Hz fallback; any-motion IRQ on SW 3.8 |
 | Heart rate | ✅ |
-| 5 s frame emission | ✅ BLE relay path (Wi-Fi transport pending) |
+| Wi-Fi (eduroam) | ✅ association, DHCP, SNTP, local time zone |
+| BLE relay fallback | ✅ starts 20 s after Wi-Fi is unavailable |
+| 5 s frame emission | ✅ over BLE (Wi-Fi frame transport pending) |
 | Frame ring buffer / acks | ❌ not yet |
 | Server commands / zones / RPE value | ❌ not yet |
 

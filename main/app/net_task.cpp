@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_sntp.h"
+#include "esp_system.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 
@@ -480,9 +481,10 @@ void NetTask::onDisconnected(wifi_err_reason_t reason)
     }
 
     scheduleReconnect();
-    ESP_LOGW(TAG, "Wi-Fi down: reason=%u (%s), retry in %lu ms",
+    ESP_LOGW(TAG, "Wi-Fi down: reason=%u (%s), retry in %lu ms, heap=%u",
              static_cast<unsigned>(reason), reasonName(static_cast<uint8_t>(reason)),
-             static_cast<unsigned long>(backoff_ms_));
+             static_cast<unsigned long>(backoff_ms_),
+             static_cast<unsigned>(esp_get_free_heap_size()));
 }
 
 void NetTask::scheduleReconnect()
