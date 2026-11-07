@@ -19,4 +19,11 @@ namespace band {
 // task. Call start() once from app_main. `time` and `store` must outlive it.
 esp_err_t bleStart(TimeBase &time, SensorStore &store);
 
+// Pause/resume advertising around a Wi-Fi association window. The NimBLE host
+// task outranks the WPA2 supplicant, and the shared 2.4 GHz radio makes an
+// enterprise handshake unreliable while BLE is advertising. Both calls are
+// no-ops until bleStart() has run, and they never touch an active connection.
+void blePauseAdvertising();
+void bleResumeAdvertising();
+
 }  // namespace band

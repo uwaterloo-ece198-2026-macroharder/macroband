@@ -129,7 +129,7 @@ Diagnostics pages (all list-style, `O` advances the page, `V` scrolls):
 2. **Oximeter** — BPM, raw IR, contact state, perfusion index
 3. **LED test** — pattern list (`Alt`, `Strobe`, `Solid`, `Off`); `V` selects
    and applies immediately (the cursor *is* the running pattern, no confirm step)
-4. **System** — battery (including `--` when unknown), BT, Wi-Fi, clock, UTC offset
+4. **System** — battery (including `--` when unknown), BT, Wi-Fi, clock, time source (`Wi-Fi`/`BLE`/`--`), UTC offset
 
 ---
 

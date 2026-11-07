@@ -149,6 +149,11 @@ if (ovf != 0) {
 - The Wi-Fi driver task (priority 23) can still preempt `sensor_task`; a very
   long driver-side stall could overflow the FIFO again. The drain fix makes that
   a gap rather than a wedge, and the priority bump removes the known EAP cause.
+- **Priority A/B (2026-11-06):** 5 fresh boots at `sensor_task` priority 8 and 5
+  at priority 6 all associated, with 0 disconnect events, 0 FIFO overflows and
+  no BLE fallback. The enterprise `AUTH_FAIL` burst seen earlier was a transient
+  RADIUS/AP condition, not the priority change; priority 8 is kept for the FIFO
+  margin.
 - A gap costs ~1.3 s of PPG and resets the HR window; `esp_health` needs ~8–10 s
   of contact afterwards.
 - `OVF_COUNTER` is deliberately unused; do not reintroduce gating on it without

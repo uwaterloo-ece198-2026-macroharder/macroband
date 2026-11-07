@@ -377,10 +377,21 @@ void buildLedRows(RowList &rows)
     }
 }
 
+// Which transport set the clock for this boot, or `--` before the first sync.
+const char *timeSourceName(TimeSource source)
+{
+    switch (source) {
+        case TimeSource::Wifi: return "Wi-Fi";
+        case TimeSource::Ble: return "BLE";
+        case TimeSource::None: break;
+    }
+    return ui_cfg::kUnknownNumber;
+}
+
 // Everything the status bar hides or cannot fit: the battery stays visible here
 // even when it is unknown, and the clock row shows whether time is synced.
 void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &status,
-                     uint64_t epoch_ms)
+                     uint64_t epoch_ms, TimeSource source)
 {
     char battery[8]{};
     char clock[8]{};
@@ -393,12 +404,13 @@ void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &stat
     rows.addf("BT %c", status.bt_up ? '+' : '-');
     rows.addf("Wi %c", status.wifi_up ? '+' : '-');
     rows.addf("Clock %s", clock);
+    rows.addf("Clk src %s", timeSourceName(source));
     rows.addf("TZ %s", zone);
 }
 
 void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData &data,
                         const UiStatus &status, uint32_t now_ms, uint64_t epoch_ms,
-                        bool imu_ready, bool ppg_ready)
+                        TimeSource time_source, bool imu_ready, bool ppg_ready)
 {
     const uint8_t page = static_cast<uint8_t>(ui.diag_page % kUiDiagPageCount);
     RowList rows;
@@ -414,7 +426,7 @@ void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData 
             buildLedRows(rows);
             break;
         case UiDiagPage::System:
-            buildSystemRows(rows, data, status, epoch_ms);
+            buildSystemRows(rows, data, status, epoch_ms, time_source);
             break;
     }
 
@@ -458,6 +470,8 @@ void composeScreen(void *ctx, UiFrame &frame)
     const UiStatus status = uiStatusSnapshot();
     const BandUiState &ui = *screen->ui;
     const uint64_t epoch_ms = screen->time != nullptr ? screen->time->epochMs() : 0;
+    const TimeSource time_source =
+        screen->time != nullptr ? screen->time->source() : TimeSource::None;
 
     // The driver draws the bar over the hint line while a button is held.
     frame.hold_percent = ui.hold_percent;
@@ -481,8 +495,8 @@ void composeScreen(void *ctx, UiFrame &frame)
             composeAbout(frame, status);
             break;
         case UiScreen::Diagnostics:
-            composeDiagnostics(frame, ui, data, status, now, epoch_ms, screen->imu_ready,
-                               screen->ppg_ready);
+            composeDiagnostics(frame, ui, data, status, now, epoch_ms, time_source,
+                               screen->imu_ready, screen->ppg_ready);
             break;
     }
 }

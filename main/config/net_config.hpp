@@ -40,14 +40,32 @@ inline constexpr EapMethod kEnterpriseMethod = EapMethod::PeapMschapv2;
 // accepts any RADIUS server, which an evil-twin AP can exploit.
 inline constexpr bool kEnterpriseUseDefaultBundle = false;
 
-// Transports. Wi-Fi is preferred; the BLE relay is started only when Wi-Fi is
-// unavailable: no credentials/init failure at boot, or no association within
-// kBleFallbackAfterMs. They are not run together on purpose: the NimBLE host
-// task (priority configMAX_PRIORITIES - 4) outranks the WPA2 supplicant and
-// breaks the enterprise handshake while both are active during association.
+// Transports. Wi-Fi is preferred; the BLE relay starts once the station's boot
+// outcome is settled (connected, or gave up after kWifiMaxConnectAttempts).
+// Neither radio is used during association on purpose: the NimBLE host task
+// (priority configMAX_PRIORITIES - 4) outranks the WPA2 supplicant and breaks
+// the enterprise handshake while BLE is active. Once the relay is up, NetTask
+// pauses advertising around each Wi-Fi retry for the same reason.
 inline constexpr bool kEnableWifi = true;
 inline constexpr bool kEnableBleRelay = true;
-inline constexpr uint32_t kBleFallbackAfterMs = 20000;
+// Boot association attempts, including the first. The first attempt also runs
+// the diagnostic scan (kScanOnBoot). After the last one fails, the relay takes
+// over and NetTask retries every kWifiRetryAfterBleMs instead of backing off.
+inline constexpr uint8_t kWifiMaxConnectAttempts = 3;
+// Retry cadence once the boot attempts are exhausted and the relay is up. BLE
+// advertising is paused only for the seconds each attempt is in flight.
+inline constexpr uint32_t kWifiRetryAfterBleMs = 5 * 60 * 1000;
+// One attempt is bounded so a stalled association still counts as a failure;
+// without this a DHCP/4-way-handshake stall would leave the retry loop idle.
+inline constexpr uint32_t kWifiAttemptTimeoutMs = 15000;
+// Settle time before the BLE controller powers up. It applies after the Wi-Fi
+// outcome (connected or failed) as well as on the no-Wi-Fi path (disabled, no
+// credentials, or the boot chord), so the radios are never brought up
+// back-to-back on the Super Mini rail.
+inline constexpr uint32_t kBleStartDelayMs = 2000;
+// Safety cap for the Wi-Fi-first path. The three timed attempts and their
+// backoff fit inside this; only a pathological driver stall reaches the cap.
+inline constexpr uint32_t kBleStartMaxWaitMs = 60000;
 inline constexpr const char *kBleDeviceName = "MacroBand-BLE";
 
 // Empty means "not configured yet": Wi-Fi still connects, but the authoritative

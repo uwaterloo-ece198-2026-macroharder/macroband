@@ -22,6 +22,11 @@ public:
     // Called periodically for debounce, long-press and chord timing.
     void tick();
 
+    // Consume a hold that was already handled before the IRQ dispatcher started
+    // (the boot splash Wi-Fi chord). Buttons that are down now stay out of the
+    // app event stream until they are released.
+    void suppressUntilRelease();
+
     // 0..1000 progress of a held button towards the long-press threshold, 0
     // when it is not pressed. The composer draws this without owning a timer.
     uint16_t holdPermille(size_t index) const;
@@ -53,6 +58,8 @@ private:
     uint8_t chord_mask_ = 0;
     uint32_t chord_start_ms_ = 0;
     bool chord_armed_ = false;
+    // Buttons whose current press was consumed before the dispatcher ran.
+    uint8_t suppress_mask_ = 0;
 };
 
 }  // namespace band

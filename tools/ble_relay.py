@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """MacroBand BLE relay (bring-up).
 
-Connects to the band over BLE, writes it the current time, then receives
-`frames` notifications and (optionally) forwards them to the server, writing
-the server's `ack` back. This plays the role the participant phone app will
-play later (protocol §5).
+Connects to the band over BLE, asks whether it already has a clock, writes the
+current time and UTC offset only when it does not, then receives `frames`
+notifications and (optionally) forwards them to the server, writing the server's
+`ack` back. This plays the role the participant phone app will play later
+(protocol §5).
 
     cd tools && uv run ble_relay.py
     cd tools && uv run ble_relay.py --server http://192.168.1.10:8080 --token abc
@@ -52,6 +53,30 @@ def post_frames(url: str, token: str, payload: bytes) -> bytes | None:
         return None
 
 
+def utc_offset_seconds() -> int:
+    """Local UTC offset in seconds east of UTC, including DST when available."""
+    local = time.localtime()
+    gmtoff = getattr(local, "tm_gmtoff", None)
+    if gmtoff is not None:
+        return int(gmtoff)
+    # time.timezone is seconds west of UTC on POSIX.
+    return -time.timezone
+
+
+async def sync_time(client: BleakClient) -> None:
+    """Send time only if the band reports that it has no clock yet."""
+    status = await client.read_gatt_char(TIME)
+    if status and status[0] != 0:
+        print("band already has a synced clock; skipping the time write")
+        return
+
+    now_ms = int(time.time() * 1000)
+    offset = utc_offset_seconds()
+    payload = struct.pack(">Qi", now_ms, offset)
+    await client.write_gatt_char(TIME, payload, response=False)
+    print(f"wrote time {now_ms} offset {offset:+d}s")
+
+
 async def run(args) -> int:
     device = await find_device(args.name, args.scan_seconds)
     if device is None:
@@ -61,11 +86,10 @@ async def run(args) -> int:
     async with BleakClient(device, timeout=20) as client:
         print(f"connected, mtu={client.mtu_size}")
 
-        # Clock first: the band refuses to produce frames until it is synced,
-        # exactly like the Wi-Fi path.
-        now_ms = int(time.time() * 1000)
-        await client.write_gatt_char(TIME, struct.pack(">Q", now_ms), response=False)
-        print(f"wrote time {now_ms}")
+        # Clock first: the band refuses to produce frames until it is synced.
+        # A Wi-Fi association may already have done it, in which case the band's
+        # read-only status byte tells us to leave the clock alone.
+        await sync_time(client)
 
         count = 0
 

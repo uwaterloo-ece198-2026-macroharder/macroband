@@ -36,7 +36,7 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | Shared sensor state | ✅ | `SensorStore`: per-group locks, value snapshots, staleness |
 | Time / `boot_id` | ✅ | Monotonic→epoch clock, 63-bit boot id, slew/step; host-tested |
 | 5 s frame emission | ✅ BLE relay | Protocol-shaped frame per window; aggregation pending |
-| BLE relay transport | ✅ verified | Automatic fallback when Wi-Fi is unavailable; GATT + host relay: connect, time write, frames notified |
+| BLE relay transport | ✅ verified | Starts after Wi-Fi resolves (connected or 3 failed attempts), then Wi-Fi retries every 5 min; GATT + host relay: connect, time-status read, conditional time+offset write, frames notified |
 | Wi-Fi station | ✅ enterprise verified | PEAP/MSCHAPv2 to `eduroam`: associated, DHCP, SNTP; STA TX capped at 8.5 dBm for the Super Mini rail; see `docs/WIFI_ENTERPRISE_BRINGUP.md` |
 | WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ❌ | Not implemented |
@@ -261,11 +261,11 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   number; only `<` leaves it.
 - Diagnostics is a pager of four list pages — IMU (yaw/roll/pitch/temp/calib),
   Oximeter (BPM/IR/contact/perfusion), LED test, and System (battery, BT, Wi,
-  clock, `TZ` offset). `O` advances the page (wrapping), `V` scrolls the rows,
-  and `<` backs out to the Menu; the screen always reopens on the IMU page. The
-  LED page has no confirm step: the cursor is the running pattern, so `V`
-  selects and applies in one go (Alt/Strobe/Solid/Off) and `app_task` drives the
-  LEDs while the page is open and no cue owns them.
+  clock, time source, `TZ` offset). `O` advances the page (wrapping), `V` scrolls
+  the rows, and `<` backs out to the Menu; the screen always reopens on the IMU
+  page. The LED page has no confirm step: the cursor is the running pattern, so
+  `V` selects and applies in one go (Alt/Strobe/Solid/Off) and `app_task` drives
+  the LEDs while the page is open and no cue owns them.
 - Settings: the buzzer row really mutes operation sounds (`CueEngine` gates the
   buzzer; over-zone and low-battery cues stay audible). Brightness has no
   backlight control on this board, so the row reads `Brightness N/A`. The
@@ -321,16 +321,20 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 - `core::Clock` keeps frames on a monotonic timeline: `epochMs()` returns 0 until
   synced, corrections below 1 s are slewed at 20 ms/s, and larger jumps step the
   timeline (reported to the caller so the frame builder can restart its window).
-- Two clock writers exist: the BLE relay's `time` write and the Wi-Fi path's
-  Wi-Fi path's `GET /api/time` (SNTP fallback). `test/clock_test.cpp` covers the
-  mapping, slew, step, and boot-id rules on the host.
+- Two clock writers exist: the Wi-Fi path (`GET /api/time`, with SNTP as the
+  fallback) and the BLE `time` characteristic. The first accepted sample owns
+  the clock for the boot (`TimeSource::Wifi` or `TimeSource::Ble`), and a sample
+  from the other transport is rejected, so neither can override the other. The
+  owning transport may still refresh its own clock. `test/clock_test.cpp` covers
+  the mapping, slew, step, and boot-id rules on the host.
 - Local time comes from IP geolocation (`http://ip-api.com/json/?fields=33615871`)
   once the station is online: the returned `offset` (seconds from UTC) is kept in
   `app/time_zone.*` and shifts the status-bar clock and the Diagnostics `TZ`
   row. Fetched once per association, refreshed every 6 h so a DST transition is
   picked up eventually. Best-effort: on failure the clock stays on UTC and the
-  lookup retries every 15 s. The BLE relay fallback makes no lookup, so a band
-  running on the relay keeps the UTC clock unless Wi-Fi resolved it earlier.
+  lookup retries every 15 s. If the BLE relay set the clock, its `time` write
+  carries the offset and the Wi-Fi path skips both the time sync and the
+  geolocation lookup, so one source sets the clock and its zone once.
 
 ### 6.6 BLE relay path (bring-up, verified)
 
@@ -349,20 +353,40 @@ cd tools && uv run ble_relay.py --seconds 30
 | service | `0xFFF0` | — |
 | `frames` | `0xFFF1` | band → host (notify) |
 | `ack` | `0xFFF2` | host → band (logged, not yet applied) |
-| `time` | `0xFFF3` | host → band, 8-byte big-endian epoch ms |
+| `time` | `0xFFF3` | host → band: 8-byte BE epoch ms + 4-byte BE signed UTC offset (s); band → host: 1-byte "already synced" flag |
 | `command` | `0xFFF4` | host → band (logged) |
 
-`net_cfg::kEnableBleRelay` makes the relay a fallback rather than a separate
-build: Wi-Fi starts first, and the relay comes up automatically when the station
-is unusable (no credentials/init failure, or no DHCP lease within
-`kBleFallbackAfterMs` = 20 s). The two radios are deliberately not started
-together during association: the NimBLE host task outranks the WPA2 supplicant,
-and the shared radio makes an enterprise handshake unreliable while BLE is
-active. Both stacks are linked, so the image is ~1.78 MB with ~15% of the 2 MB
-app partition free.
+`net_cfg::kEnableBleRelay` makes the relay a separate transport that always
+comes up once the station's boot outcome is settled: Wi-Fi gets
+`kWifiMaxConnectAttempts` (3) timed attempts; the relay starts as soon as the
+station either associates (success) or exhausts those attempts (failure), after
+a `kBleStartDelayMs` (2 s) settle. A build with no Wi-Fi path at all (disabled,
+no credentials, init failure, or the boot chord) waits the same settle.
+
+Once the boot attempts are exhausted, `NetTask` retries Wi-Fi every
+`kWifiRetryAfterBleMs` (5 min) instead of backing off indefinitely. Because the
+NimBLE host task outranks the WPA2 supplicant and the radio is shared, each
+attempt pauses BLE advertising (or, if a relay is connected, frame
+notifications) for the seconds the handshake is in flight; everything resumes
+on `connected`/`disconnected`. Both stacks are linked, so the image is ~1.78 MB
+with ~15% of the 2 MB app partition free.
+
+**Runtime Wi-Fi escape hatch:** holding SW1 (GPIO7) and SW2 (GPIO5) together for
+800 ms while the boot logo is on screen disables Wi-Fi for that boot only and
+shows `WI-FI OFF`; nothing is persisted. The splash samples the GPIOs directly
+because the IRQ dispatcher has not started yet, and `ButtonManager` swallows the
+resulting hold so it does not page the UI afterwards. SW1+SW2 is also the
+runtime lock chord, but the two contexts do not overlap.
+
+The relay reads the `time` status byte first. A non-zero byte means the band
+already has a clock (Wi-Fi/SNTP got there first), so the relay skips the write;
+otherwise it writes the 12-byte payload and the band sets both the clock and its
+UTC offset. A write that arrives after another transport already owns the clock
+is ignored in `TimeBase::syncToServer`, so the two paths cannot fight.
 
 Verified end-to-end with Wi-Fi unavailable: `ble_scan.py` finds
-`MacroBand-BLE`, `ble_relay.py` connects, writes `time`, and receives frames.
+`MacroBand-BLE`, `ble_relay.py` connects, reads the status (0), writes time +
+offset, and receives frames.
 
 Known gaps: `ts` is sampled at send time rather than aligned to a 5000 ms
 boundary, `seq` is not yet backed by a ring buffer, and `ack` does not free
@@ -497,7 +521,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
-| BLE fallback | ✅ starts 20 s after Wi-Fi is unavailable; host connect, time write, 3 frames received |
+| BLE fallback | ✅ starts after Wi-Fi resolves; host connect, time-status read, 12-byte time write (only when needed), 3 frames received |
 | Wi-Fi association | ✅ `eduroam` WPA2-Enterprise (PEAP/MSCHAPv2), DHCP + SNTP; occasional RF-driven retries at -70 to -84 dBm |
 | Local time zone lookup | ✅ `NET: timezone: America/Toronto (UTC-05:00)`; status clock and `TZ` row are local |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |

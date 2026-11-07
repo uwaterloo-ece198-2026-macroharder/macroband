@@ -38,6 +38,16 @@ uint64_t buildEpochMs()
     return static_cast<uint64_t>(seconds) * 1000ull;
 }
 
+const char *sourceName(TimeSource source)
+{
+    switch (source) {
+        case TimeSource::Wifi: return "Wi-Fi";
+        case TimeSource::Ble: return "BLE";
+        case TimeSource::None: break;
+    }
+    return "none";
+}
+
 }  // namespace
 
 uint64_t TimeBase::monoUs()
@@ -78,6 +88,14 @@ uint32_t TimeBase::lastRttMs() const
     return rtt_ms;
 }
 
+TimeSource TimeBase::source() const
+{
+    portENTER_CRITICAL(&lock_);
+    const TimeSource value = source_;
+    portEXIT_CRITICAL(&lock_);
+    return value;
+}
+
 uint64_t TimeBase::epochMs() const
 {
     const uint64_t now_us = monoUs();
@@ -115,14 +133,25 @@ void TimeBase::applySystemClock(uint64_t epoch_ms)
     }
 }
 
-Clock::Sync TimeBase::syncToServer(uint64_t server_epoch_ms, uint32_t rtt_ms, uint64_t mono_us)
+Clock::Sync TimeBase::syncToServer(uint64_t server_epoch_ms, uint32_t rtt_ms,
+                                   TimeSource source, uint64_t mono_us)
 {
     const uint64_t sample_us = mono_us == 0 ? monoUs() : mono_us;
     const uint64_t now_us = monoUs();
 
     portENTER_CRITICAL(&lock_);
+    if (source_ != TimeSource::None && source_ != source) {
+        const TimeSource holder = source_;
+        portEXIT_CRITICAL(&lock_);
+        ESP_LOGW(TAG, "%s time ignored: %s already set the clock", sourceName(source),
+                 sourceName(holder));
+        return Clock::Sync{};
+    }
     const bool first_fix = !clock_.synced();
     const Clock::Sync result = clock_.syncTo(server_epoch_ms, rtt_ms, sample_us);
+    if (result.accepted && source_ == TimeSource::None) {
+        source_ = source;
+    }
     const uint64_t epoch_ms = clock_.epochMs(now_us);
     portEXIT_CRITICAL(&lock_);
 
@@ -142,6 +171,9 @@ Clock::Sync TimeBase::syncToServer(uint64_t server_epoch_ms, uint32_t rtt_ms, ui
              first_fix || result.stepped ? "step" : "slew",
              static_cast<unsigned long>(rtt_ms), static_cast<long>(result.delta_ms),
              static_cast<unsigned long long>(epoch_ms));
+    if (first_fix) {
+        ESP_LOGI(TAG, "time source: %s", sourceName(source));
+    }
     return result;
 }
 

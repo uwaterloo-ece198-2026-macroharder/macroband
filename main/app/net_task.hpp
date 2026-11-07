@@ -27,6 +27,9 @@ public:
     bool enabled() const { return enabled_; }
     // The station currently holds a DHCP lease.
     bool connected() const { return connected_; }
+    // The station exhausted kWifiMaxConnectAttempts and is waiting for the next
+    // periodic retry. The relay transport starts on this edge (or on connect).
+    bool failed() const { return wifi_failed_; }
 
 private:
     // The event task owns the Wi-Fi event payload, so it copies what net_task
@@ -51,6 +54,8 @@ private:
     void onDisconnected(wifi_err_reason_t reason);
     void scheduleReconnect();
     void maybeConnect(uint32_t now_ms);
+    void maybeCheckAttempt(uint32_t now_ms);
+    void giveUp();
     void scanAndLog();
     void maybeSyncTime(uint32_t now_ms);
     bool syncTimeFromServer();
@@ -67,7 +72,10 @@ private:
     bool started_ = false;
     bool sntp_running_ = false;
     bool scanned_ = false;
+    volatile bool wifi_failed_ = false;
+    uint8_t connect_attempts_ = 0;
     uint32_t backoff_ms_ = 0;
+    uint32_t attempt_started_ms_ = 0;
     uint32_t next_connect_ms_ = 0;
     uint32_t next_sync_ms_ = 0;
     uint32_t next_tz_ms_ = 0;

@@ -22,9 +22,14 @@ uv run ble_scan.py MacroBand  # filter by name substring
 ## `ble_relay.py`
 
 Plays the role the participant phone app will play (data protocol §5). It
-connects to the band, writes the `time` characteristic so the band's clock gets
-synced, subscribes to `frames`, and optionally forwards each frame to the
-server's ingest endpoint and writes the `ack` back.
+connects to the band, reads the `time` status byte, writes the clock and UTC
+offset only if the band does not have one yet, subscribes to `frames`, and
+optionally forwards each frame to the server's ingest endpoint and writes the
+`ack` back.
+
+The `time` write is 12 bytes: 8-byte big-endian Unix epoch milliseconds plus a
+4-byte big-endian signed UTC offset in seconds. The band ignores the write when
+Wi-Fi or SNTP already owns the clock for that boot.
 
 ```bash
 uv run ble_relay.py                                   # print frames only

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "app/ble_service.hpp"
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/net_config.hpp"
@@ -410,7 +411,8 @@ void NetTask::run()
                     const uint64_t server_ms = static_cast<uint64_t>(tv.tv_sec) * 1000ull +
                                                static_cast<uint64_t>(tv.tv_usec) / 1000ull;
                     const Clock::Sync result =
-                        time_->syncToServer(server_ms, net_cfg::kSntpNominalRttMs);
+                        time_->syncToServer(server_ms, net_cfg::kSntpNominalRttMs,
+                                            TimeSource::Wifi);
                     if (!result.accepted) {
                         ESP_LOGW(TAG, "sntp: sample rejected");
                     } else {
@@ -424,6 +426,7 @@ void NetTask::run()
         }
 
         const uint32_t now = nowMs();
+        maybeCheckAttempt(now);
         maybeConnect(now);
         maybeSyncTime(now);
         maybeFetchTimeZone(now);
@@ -450,8 +453,15 @@ void NetTask::run()
 void NetTask::onConnected()
 {
     connected_ = true;
+    wifi_failed_ = false;
+    connect_attempts_ = 0;
+    attempt_started_ms_ = 0;
     backoff_ms_ = 0;
     next_connect_ms_ = 0;
+    if (net_cfg::kEnableBleRelay) {
+        // The association window is over; the relay may advertise again.
+        bleResumeAdvertising();
+    }
     uiStatusSetWifi(true);
 
     // Modem sleep for power-bank runtime; DTIM latency is irrelevant at 1 frame / 5 s.
@@ -475,15 +485,30 @@ void NetTask::onConnected()
 void NetTask::onDisconnected(wifi_err_reason_t reason)
 {
     connected_ = false;
+    attempt_started_ms_ = 0;
     uiStatusSetWifi(false);
     if (!started_) {
         return;
     }
 
+    if (net_cfg::kEnableBleRelay) {
+        // This attempt is over; keep the relay reachable during the backoff.
+        bleResumeAdvertising();
+    }
+
+    if (connect_attempts_ >= net_cfg::kWifiMaxConnectAttempts) {
+        ESP_LOGW(TAG, "Wi-Fi down: reason=%u (%s), attempts exhausted",
+                 static_cast<unsigned>(reason), reasonName(static_cast<uint8_t>(reason)));
+        giveUp();
+        return;
+    }
+
     scheduleReconnect();
-    ESP_LOGW(TAG, "Wi-Fi down: reason=%u (%s), retry in %lu ms, heap=%u",
+    ESP_LOGW(TAG, "Wi-Fi down: reason=%u (%s), retry in %lu ms (attempt %u/%u), heap=%u",
              static_cast<unsigned>(reason), reasonName(static_cast<uint8_t>(reason)),
              static_cast<unsigned long>(backoff_ms_),
+             static_cast<unsigned>(connect_attempts_),
+             static_cast<unsigned>(net_cfg::kWifiMaxConnectAttempts),
              static_cast<unsigned>(esp_get_free_heap_size()));
 }
 
@@ -506,17 +531,80 @@ void NetTask::maybeConnect(uint32_t now_ms)
     }
 
     next_connect_ms_ = 0;
+
+    if (wifi_failed_) {
+        // The boot attempts were exhausted. The relay is up by now, so take a
+        // fresh burst of attempts; a failure lands back here 5 min later.
+        wifi_failed_ = false;
+        connect_attempts_ = 0;
+        ESP_LOGI(TAG, "periodic Wi-Fi retry (%lu s after giving up)",
+                 static_cast<unsigned long>(net_cfg::kWifiRetryAfterBleMs / 1000));
+    }
+
     if (net_cfg::kScanOnBoot && !scanned_) {
         scanned_ = true;
         scanAndLog();
     }
+
+    if (net_cfg::kEnableBleRelay) {
+        // NimBLE outranks the supplicant; quiet the shared radio while the
+        // WPA2/EAP handshake runs.
+        blePauseAdvertising();
+    }
+
+    ++connect_attempts_;
+    attempt_started_ms_ = nowMs();
     const esp_err_t err = esp_wifi_connect();
     if (err != ESP_OK) {
-        // A failed call produces no disconnect event, so arm the retry here.
-        scheduleReconnect();
-        ESP_LOGW(TAG, "connect call: %s, retry in %lu ms", esp_err_to_name(err),
-                 static_cast<unsigned long>(backoff_ms_));
+        // A failed call produces no disconnect event, so account for it here.
+        attempt_started_ms_ = 0;
+        if (net_cfg::kEnableBleRelay) {
+            bleResumeAdvertising();
+        }
+        ESP_LOGW(TAG, "connect call: %s (attempt %u/%u)", esp_err_to_name(err),
+                 static_cast<unsigned>(connect_attempts_),
+                 static_cast<unsigned>(net_cfg::kWifiMaxConnectAttempts));
+        if (connect_attempts_ >= net_cfg::kWifiMaxConnectAttempts) {
+            giveUp();
+        } else {
+            scheduleReconnect();
+        }
     }
+}
+
+// The driver reports a failed association with a disconnect event, but a stall
+// (radio wedged before association, no DHCP) produces no event at all. Bound
+// each attempt so "3 attempts" is a real limit rather than an open wait.
+void NetTask::maybeCheckAttempt(uint32_t now_ms)
+{
+    if (connected_ || attempt_started_ms_ == 0) {
+        return;
+    }
+    if (now_ms - attempt_started_ms_ < net_cfg::kWifiAttemptTimeoutMs) {
+        return;
+    }
+
+    attempt_started_ms_ = 0;
+    ESP_LOGW(TAG, "association attempt timed out after %lu ms",
+             static_cast<unsigned long>(net_cfg::kWifiAttemptTimeoutMs));
+    const esp_err_t err = esp_wifi_disconnect();
+    if (err != ESP_OK) {
+        // No disconnect event will follow this call; count the failure here.
+        onDisconnected(WIFI_REASON_ASSOC_FAIL);
+    }
+}
+
+void NetTask::giveUp()
+{
+    if (wifi_failed_) {
+        return;
+    }
+    wifi_failed_ = true;
+    attempt_started_ms_ = 0;
+    next_connect_ms_ = nowMs() + net_cfg::kWifiRetryAfterBleMs;
+    ESP_LOGW(TAG, "Wi-Fi unavailable after %u attempts; next retry in %lu s",
+             static_cast<unsigned>(connect_attempts_),
+             static_cast<unsigned long>(net_cfg::kWifiRetryAfterBleMs / 1000));
 }
 
 void NetTask::scanAndLog()
@@ -588,6 +676,16 @@ void NetTask::scanAndLog()
 void NetTask::maybeSyncTime(uint32_t now_ms)
 {
     if (!connected_) {
+        return;
+    }
+
+    if (time_->source() == TimeSource::Ble) {
+        // The relay gave the clock and its UTC offset for this boot. Do not ask
+        // the server or SNTP to set it again.
+        if (sntp_running_) {
+            esp_sntp_stop();
+            sntp_running_ = false;
+        }
         return;
     }
 
@@ -714,13 +812,18 @@ bool NetTask::syncTimeFromServer()
         return false;
     }
 
-    const Clock::Sync result = time_->syncToServer(best_server_ms, best_rtt_ms, best_mono_us);
+    const Clock::Sync result = time_->syncToServer(best_server_ms, best_rtt_ms, TimeSource::Wifi,
+                                                  best_mono_us);
     return result.accepted;
 }
 
 void NetTask::maybeFetchTimeZone(uint32_t now_ms)
 {
     if (!connected_) {
+        return;
+    }
+    if (time_->source() == TimeSource::Ble) {
+        // The relay carried the offset together with the timestamp.
         return;
     }
     if (static_cast<int32_t>(now_ms - next_tz_ms_) < 0) {
@@ -730,6 +833,11 @@ void NetTask::maybeFetchTimeZone(uint32_t now_ms)
     int32_t offset_seconds = 0;
     char name[48]{};
     if (fetchTimeZone(offset_seconds, name, sizeof(name))) {
+        if (time_->source() == TimeSource::Ble) {
+            // The relay supplied the offset while the lookup was in flight; the
+            // BLE sample owns both the clock and its zone.
+            return;
+        }
         timeZoneSetOffsetSeconds(offset_seconds);
         char label[16]{};
         timeZoneFormatOffset(label, sizeof(label));

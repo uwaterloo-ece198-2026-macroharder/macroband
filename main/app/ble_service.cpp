@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/band_config.hpp"
 #include "config/net_config.hpp"
@@ -36,6 +37,11 @@ uint8_t g_own_addr_type = 0;
 uint16_t g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 uint16_t g_frames_handle = 0;
 uint32_t g_seq = 0;
+bool g_started = false;
+// Set while a Wi-Fi attempt is in flight. Every restart path goes through
+// startAdvertising(), so one flag covers adv_complete, disconnect, and a failed
+// connect; sendFrame() also skips notifications while it is set.
+volatile bool g_radio_quiet = false;
 
 TimeBase *g_time = nullptr;
 SensorStore *g_store = nullptr;
@@ -106,34 +112,78 @@ int timeAccess(uint16_t conn_handle, uint16_t attr_handle,
     (void)conn_handle;
     (void)attr_handle;
     (void)arg;
+
+    // Read: 1 byte, non-zero when the band already has a clock. The host reads
+    // this first so it does not send time that another transport already set.
+    if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        const uint8_t status = (g_time != nullptr && g_time->synced()) ? 1 : 0;
+        if (os_mbuf_append(ctxt->om, &status, sizeof(status)) != 0) {
+            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
+        return 0;
+    }
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR || g_time == nullptr) {
         return BLE_ATT_ERR_UNLIKELY;
     }
 
-    uint8_t data[8] = {};
+    // Write: 8-byte big-endian Unix epoch ms + 4-byte big-endian signed UTC
+    // offset in seconds. The offset travels with the clock so a relay-only boot
+    // never needs the IP-geolocation lookup.
+    constexpr uint16_t kPayloadLen = 12;
+    constexpr uint64_t kMinEpochMs = 1'600'000'000'000ull;  // 2020-09-13
+    constexpr uint64_t kMaxEpochMs = 4'102'444'800'000ull;  // 2100-01-01
+
+    if (OS_MBUF_PKTLEN(ctxt->om) != kPayloadLen) {
+        ESP_LOGW(TAG, "time write must be %u bytes, got %u",
+                 static_cast<unsigned>(kPayloadLen),
+                 static_cast<unsigned>(OS_MBUF_PKTLEN(ctxt->om)));
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+
+    uint8_t data[kPayloadLen] = {};
     uint16_t len = sizeof(data);
-    if (ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &len) != 0 || len < sizeof(data)) {
-        ESP_LOGW(TAG, "time write too short (%u bytes)", static_cast<unsigned>(len));
+    if (ble_hs_mbuf_to_flat(ctxt->om, data, sizeof(data), &len) != 0 ||
+        len != sizeof(data)) {
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
 
     uint64_t epoch_ms = 0;
-    for (uint8_t byte : data) {
-        epoch_ms = (epoch_ms << 8) | byte;
+    for (uint8_t i = 0; i < 8; ++i) {
+        epoch_ms = (epoch_ms << 8) | data[i];
+    }
+    uint32_t raw_offset = 0;
+    for (uint8_t i = 8; i < 12; ++i) {
+        raw_offset = (raw_offset << 8) | data[i];
+    }
+    const int32_t offset_seconds = static_cast<int32_t>(raw_offset);
+
+    if (epoch_ms < kMinEpochMs || epoch_ms >= kMaxEpochMs) {
+        ESP_LOGW(TAG, "time write rejected (epoch=%llu out of range)",
+                 static_cast<unsigned long long>(epoch_ms));
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    }
+    if (offset_seconds < -net_cfg::kTimeZoneMaxOffsetSeconds ||
+        offset_seconds > net_cfg::kTimeZoneMaxOffsetSeconds) {
+        ESP_LOGW(TAG, "time write rejected (offset=%ld s out of range)",
+                 static_cast<long>(offset_seconds));
+        return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
 
-    // Runs in the NimBLE host task. In relay builds this is the only clock
-    // writer, so no lock is needed; with Wi-Fi also enabled, route this through
-    // net_task instead.
-    const Clock::Sync result = g_time->syncToServer(epoch_ms, 0);
+    // Runs in the NimBLE host task. syncToServer rejects this sample when Wi-Fi
+    // or SNTP already owns the clock for this boot.
+    const Clock::Sync result = g_time->syncToServer(epoch_ms, 0, TimeSource::Ble);
     if (!result.accepted) {
-        ESP_LOGW(TAG, "time write rejected (epoch=%llu)",
+        ESP_LOGW(TAG, "time write ignored (epoch=%llu)",
                  static_cast<unsigned long long>(epoch_ms));
-    } else {
-        ESP_LOGI(TAG, "time write accepted (epoch=%llu, delta %ld ms%s)",
-                 static_cast<unsigned long long>(epoch_ms),
-                 static_cast<long>(result.delta_ms), result.stepped ? ", stepped" : "");
+        return 0;
     }
+
+    timeZoneSetOffsetSeconds(offset_seconds);
+    char label[16]{};
+    timeZoneFormatOffset(label, sizeof(label));
+    ESP_LOGI(TAG, "time write accepted (epoch=%llu, offset %ld s %s, delta %ld ms%s)",
+             static_cast<unsigned long long>(epoch_ms), static_cast<long>(offset_seconds), label,
+             static_cast<long>(result.delta_ms), result.stepped ? ", stepped" : "");
     return 0;
 }
 
@@ -182,7 +232,7 @@ const ble_gatt_chr_def kCharacteristics[] = {
     {
         .uuid = &kTimeUuidDef.u,
         .access_cb = timeAccess,
-        .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+        .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
     },
     {
         .uuid = &kCommandUuidDef.u,
@@ -208,6 +258,12 @@ const ble_gatt_svc_def kServices[] = {
 void sendFrame()
 {
     if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || g_time == nullptr || g_store == nullptr) {
+        return;
+    }
+    if (g_radio_quiet) {
+        // The NimBLE host outranks the WPA2 supplicant; skip one frame rather
+        // than break a handshake. The next 5 s tick resumes normally.
+        ESP_LOGI(TAG, "frame skipped while Wi-Fi associates");
         return;
     }
     if (!g_time->synced()) {
@@ -317,6 +373,10 @@ int gapEvent(ble_gap_event *event, void *arg)
 
 void startAdvertising()
 {
+    if (g_radio_quiet) {
+        return;
+    }
+
     ble_svc_gap_device_name_set(net_cfg::kBleDeviceName);
 
     ble_hs_adv_fields fields{};
@@ -415,7 +475,42 @@ esp_err_t bleStart(TimeBase &time, SensorStore &store)
     }
 
     ESP_LOGI(TAG, "BLE relay starting (name \"%s\")", net_cfg::kBleDeviceName);
+    g_started = true;
     return ESP_OK;
+}
+
+void blePauseAdvertising()
+{
+    if (!g_started || g_radio_quiet) {
+        return;
+    }
+    g_radio_quiet = true;
+    if (g_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        // A connected relay does not advertise anyway; the flag keeps the next
+        // disconnect from restarting it mid-association and gates notifications.
+        ESP_LOGI(TAG, "notifications paused for a Wi-Fi attempt");
+        return;
+    }
+    const int rc = ble_gap_adv_stop();
+    if (rc == 0) {
+        ESP_LOGI(TAG, "advertising paused for a Wi-Fi attempt");
+    } else if (rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "adv_stop rc=%d", rc);
+    }
+}
+
+void bleResumeAdvertising()
+{
+    if (!g_started || !g_radio_quiet) {
+        return;
+    }
+    g_radio_quiet = false;
+    if (g_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        ESP_LOGI(TAG, "notifications resumed");
+        return;
+    }
+    ESP_LOGI(TAG, "advertising resumed");
+    startAdvertising();
 }
 
 }  // namespace band

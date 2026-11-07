@@ -118,11 +118,33 @@ void ButtonManager::tick()
             // The edge ISR owns raw sampling; only advance the debounce and
             // long-press timers here.
             update(i, now, false, false);
+            // A suppressed hold that was released before the dispatcher ran
+            // never produces a stable transition, so clear it from the pin.
+            const uint8_t bit = static_cast<uint8_t>(1u << i);
+            if ((suppress_mask_ & bit) != 0 && !buttons_[i].stable &&
+                buttons_[i].pin != GPIO_NUM_NC &&
+                gpio_get_level(buttons_[i].pin) == 0) {
+                suppress_mask_ = static_cast<uint8_t>(suppress_mask_ & ~bit);
+            }
         } else {
             update(i, now, true, gpio_get_level(buttons_[i].pin) != 0);
         }
     }
     updateChord(now);
+}
+
+void ButtonManager::suppressUntilRelease()
+{
+    suppress_mask_ = 0;
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+        if (buttons_[i].pin != GPIO_NUM_NC && gpio_get_level(buttons_[i].pin) != 0) {
+            suppress_mask_ |= static_cast<uint8_t>(1u << i);
+        }
+    }
+    if (suppress_mask_ != 0) {
+        ESP_LOGI(TAG, "boot hold consumed, swallowing mask 0x%02x until release",
+                 static_cast<unsigned>(suppress_mask_));
+    }
 }
 
 uint16_t ButtonManager::holdPermille(size_t index) const
@@ -131,7 +153,8 @@ uint16_t ButtonManager::holdPermille(size_t index) const
         return 0;
     }
     const ButtonState &state = buttons_[index];
-    if (state.pin == GPIO_NUM_NC || !state.stable) {
+    if (state.pin == GPIO_NUM_NC || !state.stable ||
+        (suppress_mask_ & static_cast<uint8_t>(1u << index)) != 0) {
         return 0;
     }
     const uint32_t held_ms = nowMs() - state.pressed_ms;
@@ -166,12 +189,22 @@ void ButtonManager::update(size_t index, uint32_t now_ms, bool have_raw, bool ra
 
     if (state.raw != state.stable && (now_ms - state.raw_change_ms) >= kButtonDebounceMs) {
         state.stable = state.raw;
+        const uint8_t bit = static_cast<uint8_t>(1u << index);
         if (state.raw) {
             state.pressed_ms = now_ms;
             state.long_sent = false;
+            if ((suppress_mask_ & bit) != 0) {
+                // Already handled before the app/IRQ tasks existed.
+                state.long_sent = true;
+                return;
+            }
             onStableDown(index, now_ms);
             emit(AppEventType::ButtonDown, static_cast<uint8_t>(index), now_ms);
         } else {
+            if ((suppress_mask_ & bit) != 0) {
+                suppress_mask_ = static_cast<uint8_t>(suppress_mask_ & ~bit);
+                return;
+            }
             emit(AppEventType::ButtonUp, static_cast<uint8_t>(index), now_ms);
         }
     }

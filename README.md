@@ -17,11 +17,13 @@ A small fitness band firmware for the **ESP32-C3 Super Mini**:
 - MAX30102 heart-rate / SpO₂ sensor
 - Two status LEDs and a passive piezo buzzer
 - Deferred GPIO interrupt bus for buttons and sensors
-- BLE relay transport (protocol §5) with automatic fallback when Wi-Fi is unavailable
+- BLE relay transport (protocol §5), started when Wi-Fi resolves (connected or 3 failed attempts)
 - USB Serial/JTAG console for logs and telemetry
 
 It boots, starts the LVGL UI, reads the sensors, and runs the buttons on
-interrupts. It emits one protocol-shaped frame every 5 s, over Wi-Fi when the
+interrupts. It tries Wi-Fi first (3 attempts), then brings up the BLE relay
+whether the station associated or gave up; when Wi-Fi failed, it retries every
+5 minutes. It emits one protocol-shaped frame every 5 s, over Wi-Fi when the
 station is connected or over BLE to a host relay when Wi-Fi is unavailable. The
 5 s aggregation (reps, quality), the frame ring buffer and acks, server
 commands, and HR-zone logic are still to come.
@@ -61,6 +63,7 @@ the alignment status is in [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.
 | SW1 / GPIO7 (`V`) | Scroll down; on Home, next page |
 | SW2 / GPIO5 (`<`) | Back/cancel; next page on Home |
 | SW3 / GPIO6 (`O`) | OK; opens the menu (placeholder until M2) |
+| SW1 + SW2 during boot | Hold for 800 ms on the splash logo to disable Wi-Fi for this boot |
 
 Home has four pages: heart rate, assignment, reps, status. Pages 2–4 and the
 status values are placeholders until the session/protocol producers exist. The
@@ -103,8 +106,9 @@ failure never blocks sensing or the UI.
   firmware makes one request per association plus one every 6 h.
 - Configured in `main/config/net_config.hpp` (`kIpInfoUrl`, `kIpInfoRetryMs`,
   `kIpInfoRefreshMs`); the offset is stored in `main/app/time_zone.*`.
-- The BLE-relay build does not start Wi-Fi and makes no lookup; its clock stays
-  on UTC.
+- A boot with no Wi-Fi path (no credentials or the SW1+SW2 splash chord) makes
+  no lookup; its clock stays on UTC. If the BLE relay supplied the clock and
+  offset, the lookup is skipped as well.
 
 ---
 
@@ -146,7 +150,7 @@ Technical detail lives in `docs/`, not here:
 | BNO055 data | ✅ 25 Hz fallback; any-motion IRQ on SW 3.8 |
 | Heart rate | ✅ |
 | Wi-Fi (eduroam) | ✅ association, DHCP, SNTP, local time zone |
-| BLE relay fallback | ✅ starts 20 s after Wi-Fi is unavailable |
+| BLE relay | ✅ starts after Wi-Fi resolves; Wi-Fi retried every 5 min |
 | 5 s frame emission | ✅ over BLE (Wi-Fi frame transport pending) |
 | Frame ring buffer / acks | ❌ not yet |
 | Server commands / zones / RPE value | ❌ not yet |
