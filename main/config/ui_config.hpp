@@ -75,14 +75,9 @@ inline constexpr int16_t kStatusBatteryWidth = 32;
 inline constexpr int16_t kStatusSlotGap = 4;
 inline constexpr int16_t kHintBarHeight = 8;
 
-// The held-button bar stays hidden for the first tenth of the long-press
-// threshold (1.5 s), i.e. ~150 ms, so a quick tap never flashes it.
+// The held-button bar stays hidden for the first fifth of the long-press
+// threshold (1.5 s), i.e. 300 ms, so a quick tap never flashes it.
 inline constexpr uint8_t kHoldBarMinPercent = 20;
-
-// Fixed offset for the status-bar clock. The system clock is UTC and this
-// firmware has no timezone database, so DST is not applied: set the standard
-// offset for the deployment (e.g. -300 for EST) or leave 0 to show UTC.
-inline constexpr int32_t kClockUtcOffsetMinutes = 0;
 
 // Hint slots, left to right under V, O and `<`. The widths keep the three from
 // colliding: left and right hold 5 glyphs, the centre 6 ("O:Menu").

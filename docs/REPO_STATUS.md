@@ -62,6 +62,8 @@ MacroBand/
 │   ├── BAND_PIN_DEFINITIONS.md    # pin map + Super Mini board notes
 │   ├── BAND_ISR_ARCHITECTURE.md   # interrupt/event design + implementation map
 │   ├── IRQ_BUS_INVESTIGATION.md   # IRQ failure history + restoration record
+│   ├── MAX30102_OVF_INVESTIGATION.md  # PPG FIFO overflow + task-priority findings
+│   ├── WIFI_ENTERPRISE_BRINGUP.md # eduroam/WPA2-Enterprise bring-up record
 │   ├── CPP_GUIDELINES.md          # C++ subset and concurrency rules
 │   ├── UI_ALIGNMENT_PLAN.md       # UI spec gap analysis, screens, placeholders
 │   └── REPO_STATUS.md             # this file
@@ -230,7 +232,7 @@ The participant UI follows [`MacroBand UI & Interaction Design.md`](MacroBand%20
 the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md).
 
 - Layout is four regions: status bar, body, task line, and hint bar. The status
-  bar is `HH:MM`, then `BT` and `Wi` badges that invert when the link is up, and
+  bar is local `HH:MM`, then `BT` and `Wi` badges that invert when the link is up, and
   the battery percentage right-aligned when a gauge exists (absent otherwise;
   the Diagnostics Sys page reports it as unknown). The hint bar has one slot per
   button, positioned to match the hardware: `V` on the left, `O` in the centre,
@@ -259,11 +261,11 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   number; only `<` leaves it.
 - Diagnostics is a pager of four list pages — IMU (yaw/roll/pitch/temp/calib),
   Oximeter (BPM/IR/contact/perfusion), LED test, and System (battery, BT, Wi,
-  clock). `O` advances the page (wrapping), `V` scrolls the rows, and `<` backs
-  out to the Menu; the screen always reopens on the IMU page. The LED page has
-  no confirm step: the cursor is the running pattern, so `V` selects and applies
-  in one go (Alt/Strobe/Solid/Off) and `app_task` drives the LEDs while the page
-  is open and no cue owns them.
+  clock, `TZ` offset). `O` advances the page (wrapping), `V` scrolls the rows,
+  and `<` backs out to the Menu; the screen always reopens on the IMU page. The
+  LED page has no confirm step: the cursor is the running pattern, so `V`
+  selects and applies in one go (Alt/Strobe/Solid/Off) and `app_task` drives the
+  LEDs while the page is open and no cue owns them.
 - Settings: the buzzer row really mutes operation sounds (`CueEngine` gates the
   buzzer; over-zone and low-battery cues stay audible). Brightness has no
   backlight control on this board, so the row reads `Brightness N/A`. The
@@ -322,6 +324,12 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 - Two clock writers exist, one per build: the BLE relay's `time` write and the
   Wi-Fi path's `GET /api/time` (SNTP fallback). `test/clock_test.cpp` covers the
   mapping, slew, step, and boot-id rules on the host.
+- Local time comes from IP geolocation (`http://ip-api.com/json/?fields=33615871`)
+  once the station is online: the returned `offset` (seconds from UTC) is kept in
+  `app/time_zone.*` and shifts the status-bar clock and the Diagnostics `TZ`
+  row. Fetched once per association, refreshed every 6 h so a DST transition is
+  picked up eventually. Best-effort: on failure the clock stays on UTC and the
+  lookup retries every 15 s. The BLE relay build has no lookup.
 
 ### 6.6 BLE relay path (bring-up, verified)
 
@@ -432,6 +440,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 - **IRQ path is active** and verified for buttons, MAX30102 `PPG_RDY`, and BNO055 any-motion. IMU data still uses the 25 Hz fallback because any-motion is not a per-sample source.
 - The BNO055 is read in separate I2C transactions (Euler, accel, gyro), so a sample is not one atomic burst.
 - **WPA2-Enterprise** needs `esp_wifi_sta_enterprise_enable()` after the `esp_eap_client_*` setters and before `esp_wifi_start()`, plus a CA chain (not the server leaf) in `kEnterpriseCaPem`. See `docs/WIFI_ENTERPRISE_BRINGUP.md`.
+- **MAX30102 `OVF_COUNTER` is unreliable** on this part: it reports a spurious 1–2 with a single sample in the FIFO and is not cleared by a read or a pointer reset. The driver ignores it and drains by the FIFO pointers; a long stall (e.g. the Wi-Fi/EAP association) can still drop samples, which just leaves a gap in the HR window. `sensor_task` runs at priority 8, above the WPA2 supplicant (7), so enterprise association no longer starves the PPG read. See `docs/MAX30102_OVF_INVESTIGATION.md`.
 - LVGL adds substantial flash/RAM; currently ~502 KB image and 32.3% DRAM. Watch memory when Wi-Fi/BLE is added.
 - The LVGL flush and sensor reads share the I2C bus; an `I2cBus` mutex serializes them.
 - The display alone runs at `kDisplayI2cFreqHz` (1 MHz) because a full-frame
@@ -474,11 +483,13 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | BNO055 app hook | ✅ `APP: sensor irq any-motion` events, no drops |
 | BNO055 live data in IMU mode | ⚠️ polled at 25 Hz; data-ready INT unavailable (SW 3.8) |
 | MAX30102 INT | ✅ `PPG_RDY` at ~25 Hz (`isr=224` over 20 s, no drops) |
+| MAX30102 FIFO drain | ✅ 25–26 samples/s sustained; `OVF_COUNTER` ignored; one-second telemetry stays continuous across an enterprise association (sensor task priority 8) |
 | HR BPM | ⚠️ needs sustained contact |
 | Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
 | Wi-Fi association | ✅ `eduroam` WPA2-Enterprise (PEAP/MSCHAPv2), DHCP + SNTP; occasional RF-driven retries at -70 to -84 dBm |
+| Local time zone lookup | ✅ `NET: timezone: America/Toronto (UTC-05:00)`; status clock and `TZ` row are local |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |
 | Power bank runtime | ❌ not tested |
 | Server/protocol integration | ⚠️ frames are emitted and relayed; no server yet |
@@ -547,6 +558,8 @@ gitignored. `dependencies.lock` and `tools/uv.lock` must be committed with
 - `docs/BAND_PIN_DEFINITIONS.md` — pin map and Super Mini board notes.
 - `docs/BAND_ISR_ARCHITECTURE.md` — interrupt/event design, decisions, implementation map.
 - `docs/IRQ_BUS_INVESTIGATION.md` — parked IRQ-bus failure and restoration checklist.
+- `docs/WIFI_ENTERPRISE_BRINGUP.md` — eduroam/WPA2-Enterprise bring-up, reason 210, CA-chain rules.
+- `docs/MAX30102_OVF_INVESTIGATION.md` — PPG FIFO overflow, `OVF_COUNTER` errata, task priorities.
 - `../azrust/docs/Product Design.md` — product requirements.
 - `../azrust/docs/Server Client Data Protocol.md` — frame/message/transport contract.
 - `../azrust/docs/Data Protocol v3 Delta.md` — `battery`, `activity.rpe`.

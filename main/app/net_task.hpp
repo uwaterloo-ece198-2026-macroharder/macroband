@@ -2,6 +2,7 @@
 
 #include <sys/time.h>
 
+#include <cstddef>
 #include <cstdint>
 
 #include "app/time_base.hpp"
@@ -48,6 +49,8 @@ private:
     void scanAndLog();
     void maybeSyncTime(uint32_t now_ms);
     bool syncTimeFromServer();
+    void maybeFetchTimeZone(uint32_t now_ms);
+    bool fetchTimeZone(int32_t &offset_seconds, char *name, size_t name_len);
     esp_err_t configureEnterprise();
     void startSntp(bool no_server_url);
 
@@ -62,6 +65,7 @@ private:
     uint32_t backoff_ms_ = 0;
     uint32_t next_connect_ms_ = 0;
     uint32_t next_sync_ms_ = 0;
+    uint32_t next_tz_ms_ = 0;
     uint32_t failed_syncs_ = 0;
     uint32_t last_status_log_ms_ = 0;
 };

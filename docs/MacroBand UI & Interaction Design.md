@@ -141,7 +141,7 @@ The screen dims and then turns off after a timeout to save battery and reduce OL
 
 | Region | Rows (y) | Content |
 | --- | --- | --- |
-| Status bar | 0 to 9 | HH:MM clock on the left, Bluetooth and Wi-Fi badges in the centre (inverted while the link is up), battery on the right when a gauge exists |
+| Status bar | 0 to 9 | Local HH:MM clock on the left, Bluetooth and Wi-Fi badges in the centre (inverted while the link is up), battery on the right when a gauge exists |
 | Main | 12 to 44 | Heart icon and large heart rate number, zone arrow and word on the right |
 | Task line | 46 to 55 | Current assignment |
 | Hint line | 56 to 63 | Button hints |

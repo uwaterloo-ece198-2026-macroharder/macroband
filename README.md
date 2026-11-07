@@ -82,6 +82,32 @@ See [`tools/README.md`](tools/README.md).
 
 ---
 
+## Third-party services
+
+The band calls these external services at runtime. Every call is best-effort: a
+failure never blocks sensing or the UI.
+
+| Service | Endpoint | Protocol | Used for | On failure |
+| --- | --- | --- | --- | --- |
+| ip-api (geolocation) | `http://ip-api.com/json/?fields=33615871` | HTTP GET | Local time-zone offset for the status clock and the Diagnostics `TZ` row | Clock stays on UTC; retried every 15 s |
+
+### ip-api
+
+- Looked up after `IP_EVENT_STA_GOT_IP`, then refreshed every 6 h so a DST
+  change is picked up while the band stays online.
+- Only `offset` (seconds from UTC) and `timezone` (IANA name) are used. The
+  request carries no device identifier or credentials; the provider sees the
+  egress IP of the network the band is on (a campus NAT resolves to the campus
+  location).
+- The free tier is HTTP-only and rate-limited to ~45 requests/minute; the
+  firmware makes one request per association plus one every 6 h.
+- Configured in `main/config/net_config.hpp` (`kIpInfoUrl`, `kIpInfoRetryMs`,
+  `kIpInfoRefreshMs`); the offset is stored in `main/app/time_zone.*`.
+- The BLE-relay build does not start Wi-Fi and makes no lookup; its clock stays
+  on UTC.
+
+---
+
 ## Docs
 
 Technical detail lives in `docs/`, not here:
@@ -98,6 +124,10 @@ Technical detail lives in `docs/`, not here:
   Super Mini board notes.
 - [`docs/IRQ_BUS_INVESTIGATION.md`](docs/IRQ_BUS_INVESTIGATION.md) — the IRQ
   bring-up story, the watchdog failure, and the restoration checklist.
+- [`docs/WIFI_ENTERPRISE_BRINGUP.md`](docs/WIFI_ENTERPRISE_BRINGUP.md) — the
+  eduroam/WPA2-Enterprise bring-up and the CA-chain requirement.
+- [`docs/MAX30102_OVF_INVESTIGATION.md`](docs/MAX30102_OVF_INVESTIGATION.md) —
+  the PPG FIFO overflow, the `OVF_COUNTER` errata, and the task-priority fix.
 - [`docs/MacroBand UI & Interaction Design.md`](docs/MacroBand%20UI%20&%20Interaction%20Design.md)
   — the on-band UI specification.
 - [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.md) — how the firmware

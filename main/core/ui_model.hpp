@@ -83,7 +83,7 @@ enum class UiDiagPage : uint8_t {
     System,
 };
 inline constexpr uint8_t kUiDiagPageCount = 4;
-inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 4};
+inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 5};
 
 // LED test patterns, in list order. `O` applies the selected row.
 enum class UiLedPattern : uint8_t {

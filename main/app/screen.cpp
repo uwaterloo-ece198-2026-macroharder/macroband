@@ -3,6 +3,7 @@
 #include <cstdarg>
 #include <cstdio>
 
+#include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/band_config.hpp"
 #include "config/ui_config.hpp"
@@ -26,8 +27,8 @@ void formatBattery(char *out, size_t len, const BatteryState &battery)
     std::snprintf(out, len, "%s", ui_cfg::kUnknownNumber);
 }
 
-// HH:MM from the synced clock. The system clock is UTC; ui_cfg carries a fixed
-// offset rather than a timezone database, so DST is not applied here.
+// HH:MM from the synced clock, shifted by the IP-derived local offset. The
+// offset is 0 (UTC) until the geolocation lookup succeeds.
 void formatClock(char *out, size_t len, uint64_t epoch_ms)
 {
     if (epoch_ms == 0) {
@@ -35,7 +36,7 @@ void formatClock(char *out, size_t len, uint64_t epoch_ms)
         return;
     }
     int64_t minutes =
-        static_cast<int64_t>(epoch_ms / 60000) + ui_cfg::kClockUtcOffsetMinutes;
+        (static_cast<int64_t>(epoch_ms / 1000) + timeZoneOffsetSeconds()) / 60;
     minutes %= 1440;
     if (minutes < 0) {
         minutes += 1440;
@@ -240,7 +241,7 @@ void composeMenu(UiFrame &frame, const BandUiState &ui)
         rows.addf("%s", label);
     }
     writeRows(frame, rows, ui.list_index, ui.list_top);
-    std::snprintf(frame.task, sizeof(frame.task), "Menu");
+    std::snprintf(frame.task, sizeof(frame.task), "# Menu");
     setHint(frame, ui_cfg::kHintList);
 }
 
@@ -257,7 +258,7 @@ void composeConnection(UiFrame &frame, const BandUiState &ui, const UiStatus &st
     rows.addf("Re-pair %s", ui_cfg::kNotAvailable);
 
     writeRows(frame, rows, ui.list_index, ui.list_top);
-    std::snprintf(frame.task, sizeof(frame.task), "Connection");
+    std::snprintf(frame.task, sizeof(frame.task), "# Connection");
     setHint(frame, ui_cfg::kHintList);
 }
 
@@ -269,7 +270,7 @@ void composeSettings(UiFrame &frame, const BandUiState &ui)
     rows.addf("Brightness %s", ui_cfg::kNotAvailable);
 
     writeRows(frame, rows, ui.list_index, ui.list_top);
-    std::snprintf(frame.task, sizeof(frame.task), "Settings");
+    std::snprintf(frame.task, sizeof(frame.task), "# Settings");
     setHint(frame, ui_cfg::kHintList);
 }
 
@@ -284,7 +285,7 @@ void composeAbout(UiFrame &frame, const UiStatus &status)
                               : ui_cfg::kUnknownNumber;
 
     std::snprintf(frame.main, sizeof(frame.main), "MacroBand\n%s\n%s", version, band);
-    std::snprintf(frame.task, sizeof(frame.task), "About");
+    std::snprintf(frame.task, sizeof(frame.task), "# About");
     setHint(frame, ui_cfg::kHintAbout);
 }
 
@@ -383,13 +384,16 @@ void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &stat
 {
     char battery[8]{};
     char clock[8]{};
+    char zone[16]{};
     formatBattery(battery, sizeof(battery), data.battery);
     formatClock(clock, sizeof(clock), epoch_ms);
+    timeZoneFormatOffset(zone, sizeof(zone));
 
     rows.addf("BAT %s", battery);
     rows.addf("BT %c", status.bt_up ? '+' : '-');
     rows.addf("Wi %c", status.wifi_up ? '+' : '-');
     rows.addf("Clock %s", clock);
+    rows.addf("TZ %s", zone);
 }
 
 void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData &data,
@@ -417,12 +421,12 @@ void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData 
     writeRows(frame, rows, ui.list_index, ui.list_top);
 
     // The task line carries the page identity, which the rows cannot show.
-    static constexpr const char *kPageNames[kUiDiagPageCount] = {"IMU", "Oxy", "LED", "Sys"};
+    static constexpr const char *kPageNames[kUiDiagPageCount] = {"# IMU", "# Oxy", "# LED", "# Sys"};
     if (static_cast<UiDiagPage>(page) == UiDiagPage::LedTest) {
         static constexpr const char *kPatterns[kUiLedPatternCount] = {
             "Alt", "Strobe", "Solid", "Off",
         };
-        std::snprintf(frame.task, sizeof(frame.task), "LED %u/%u %s",
+        std::snprintf(frame.task, sizeof(frame.task), "%s %u/%u %s", kPageNames[page],
                       static_cast<unsigned>(page + 1), static_cast<unsigned>(kUiDiagPageCount),
                       kPatterns[ui.led_pattern % kUiLedPatternCount]);
     } else {

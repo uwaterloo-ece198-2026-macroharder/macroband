@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/net_config.hpp"
 #include "cJSON.h"
@@ -424,6 +425,7 @@ void NetTask::run()
         const uint32_t now = nowMs();
         maybeConnect(now);
         maybeSyncTime(now);
+        maybeFetchTimeZone(now);
 
         if (now - last_status_log_ms_ >= net_cfg::kStatusLogMs) {
             last_status_log_ms_ = now;
@@ -463,6 +465,9 @@ void NetTask::onConnected()
     failed_syncs_ = 0;
     // Give DHCP and DNS a moment before the first request.
     next_sync_ms_ = nowMs() + 500;
+    // Local-time lookup rides the same connection; it is independent of the
+    // authoritative clock and can fail without affecting time sync.
+    next_tz_ms_ = nowMs() + 500;
     ESP_LOGI(TAG, "Wi-Fi connected");
 }
 
@@ -709,6 +714,103 @@ bool NetTask::syncTimeFromServer()
 
     const Clock::Sync result = time_->syncToServer(best_server_ms, best_rtt_ms, best_mono_us);
     return result.accepted;
+}
+
+void NetTask::maybeFetchTimeZone(uint32_t now_ms)
+{
+    if (!connected_) {
+        return;
+    }
+    if (static_cast<int32_t>(now_ms - next_tz_ms_) < 0) {
+        return;
+    }
+
+    int32_t offset_seconds = 0;
+    char name[48]{};
+    if (fetchTimeZone(offset_seconds, name, sizeof(name))) {
+        timeZoneSetOffsetSeconds(offset_seconds);
+        char label[16]{};
+        timeZoneFormatOffset(label, sizeof(label));
+        ESP_LOGI(TAG, "timezone: %s (%s)", name, label);
+        // Refresh periodically so a DST transition is picked up the next time
+        // the band is online.
+        next_tz_ms_ = now_ms + net_cfg::kIpInfoRefreshMs;
+    } else {
+        ESP_LOGW(TAG, "timezone lookup failed, retry in %lu ms",
+                 static_cast<unsigned long>(net_cfg::kIpInfoRetryMs));
+        next_tz_ms_ = now_ms + net_cfg::kIpInfoRetryMs;
+    }
+}
+
+bool NetTask::fetchTimeZone(int32_t &offset_seconds, char *name, size_t name_len)
+{
+    esp_http_client_config_t config{};
+    config.url = net_cfg::kIpInfoUrl;
+    config.timeout_ms = net_cfg::kHttpTimeoutMs;
+    config.method = HTTP_METHOD_GET;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == nullptr) {
+        ESP_LOGE(TAG, "tz: http client alloc failed");
+        return false;
+    }
+
+    char body[768]{};
+    int total = 0;
+    if (esp_http_client_open(client, 0) != ESP_OK) {
+        ESP_LOGW(TAG, "tz: http open failed");
+    } else {
+        // The response is small; read until the client reports no more data.
+        (void)esp_http_client_fetch_headers(client);
+        while (total < static_cast<int>(sizeof(body) - 1)) {
+            const int read = esp_http_client_read(client, body + total,
+                                                  static_cast<int>(sizeof(body) - 1) - total);
+            if (read <= 0) {
+                break;
+            }
+            total += read;
+        }
+    }
+    const int status = esp_http_client_get_status_code(client);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    if (total <= 0 || status != 200) {
+        ESP_LOGW(TAG, "tz request: status=%d bytes=%d", status, total);
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(body);
+    if (root == nullptr) {
+        ESP_LOGW(TAG, "tz response is not JSON");
+        return false;
+    }
+
+    const cJSON *state = cJSON_GetObjectItemCaseSensitive(root, "status");
+    const cJSON *offset = cJSON_GetObjectItemCaseSensitive(root, "offset");
+    const cJSON *zone = cJSON_GetObjectItemCaseSensitive(root, "timezone");
+    const bool ok = cJSON_IsString(state) && state->valuestring != nullptr &&
+                    std::strcmp(state->valuestring, "success") == 0 && cJSON_IsNumber(offset);
+    int32_t value = 0;
+    if (ok) {
+        value = static_cast<int32_t>(offset->valuedouble);
+        if (cJSON_IsString(zone) && zone->valuestring != nullptr) {
+            std::snprintf(name, name_len, "%s", zone->valuestring);
+        }
+    }
+    cJSON_Delete(root);
+
+    if (!ok) {
+        ESP_LOGW(TAG, "tz response: status/offset missing");
+        return false;
+    }
+    if (value < -net_cfg::kTimeZoneMaxOffsetSeconds || value > net_cfg::kTimeZoneMaxOffsetSeconds) {
+        ESP_LOGW(TAG, "tz offset out of range: %ld s", static_cast<long>(value));
+        return false;
+    }
+
+    offset_seconds = value;
+    return true;
 }
 
 void NetTask::startSntp(bool no_server_url)

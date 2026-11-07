@@ -58,6 +58,19 @@ inline constexpr uint32_t kTimeSamples = 3;
 inline constexpr uint32_t kTimeSyncRetryMs = 10000;
 inline constexpr uint32_t kTimeResyncMs = 300000;
 
+// Local-time lookup. The free ip-api endpoint is plain HTTP and returns
+// "offset" (seconds from UTC) plus an IANA timezone name; the default field set
+// omits offset, so the request carries the documented bitmask for the usual
+// fields plus offset. Fetched once per association then refreshed periodically
+// so a DST change is picked up the next time the band is online. Only the clock
+// offset is used; the lookup is best-effort and leaves the clock on UTC when it
+// fails.
+inline constexpr const char *kIpInfoUrl = "http://ip-api.com/json/?fields=33615871";
+inline constexpr uint32_t kIpInfoRetryMs = 15000;
+inline constexpr uint32_t kIpInfoRefreshMs = 6 * 60 * 60 * 1000;  // 6 h
+// Sanity bound for the returned offset (UTC-12 .. UTC+14).
+inline constexpr int32_t kTimeZoneMaxOffsetSeconds = 14 * 60 * 60;
+
 // Fallback only. Once the server answers, it is the authority and SNTP stops.
 inline constexpr const char *kSntpServer = "pool.ntp.org";
 inline constexpr uint32_t kSntpNominalRttMs = 20;

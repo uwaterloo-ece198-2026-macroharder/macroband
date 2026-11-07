@@ -11,6 +11,8 @@ flash / monitor commands**; everything else lives in the linked docs.
 - `docs/BAND_PIN_DEFINITIONS.md` — pin map and Super Mini caveats.
 - `docs/BAND_ISR_ARCHITECTURE.md` — IRQ/event design and task layout.
 - `docs/IRQ_BUS_INVESTIGATION.md` — IRQ failure/fix history and on-target results.
+- `docs/WIFI_ENTERPRISE_BRINGUP.md` — enterprise Wi-Fi/eduroam bring-up and CA-chain rules.
+- `docs/MAX30102_OVF_INVESTIGATION.md` — PPG FIFO overflow and task-priority findings.
 
 Do not restate those docs here. If a rule or fact belongs there, update that file.
 

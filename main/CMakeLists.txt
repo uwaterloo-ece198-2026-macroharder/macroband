@@ -8,6 +8,7 @@ idf_component_register(
         "app/sensor_hub.cpp"
         "app/sensor_state.cpp"
         "app/time_base.cpp"
+        "app/time_zone.cpp"
         "app/ui_status.cpp"
         "core/clock.cpp"
         "core/ui_model.cpp"
