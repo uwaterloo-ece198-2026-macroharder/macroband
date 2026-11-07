@@ -45,6 +45,7 @@ private:
     esp_err_t readReg(uint8_t reg, uint8_t *value, size_t len);
 
     I2cBus *bus_ = nullptr;
+    int64_t last_read_us_ = 0;
     i2c_master_dev_handle_t dev_ = nullptr;
     TaskHandle_t *sensor_task_ = nullptr;
     volatile uint32_t *irq_mask_ = nullptr;

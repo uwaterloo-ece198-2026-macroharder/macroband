@@ -69,7 +69,11 @@ esp_err_t SensorHub::init(I2cBus &bus, SensorStore &store, bool enable_irq)
 
 esp_err_t SensorHub::start(IrqBus *irq)
 {
-    BaseType_t ok = xTaskCreate(taskEntry, "sensor_task", 8192, this, 6, &task_);
+    // Priority 8: above the WPA2 supplicant task (wpa2T, priority 7) so an
+    // enterprise association cannot starve the PPG read past the 32-sample
+    // MAX30102 FIFO (1.3 s); still well below the Wi-Fi driver (23). The task
+    // runs ~1 ms every 40 ms, so the preemption cost is negligible.
+    BaseType_t ok = xTaskCreate(taskEntry, "sensor_task", 8192, this, 8, &task_);
     if (ok != pdPASS) {
         task_ = nullptr;
         return ESP_ERR_NO_MEM;

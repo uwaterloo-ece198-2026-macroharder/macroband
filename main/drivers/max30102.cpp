@@ -1,6 +1,7 @@
 #include "drivers/max30102.hpp"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/task.h"
 
 namespace band {
@@ -32,6 +33,9 @@ constexpr uint8_t MODE_SPO2 = 0x03;
 constexpr uint8_t MODE_SHUTDOWN = 0x80;
 
 constexpr size_t FIFO_DEPTH = 32;
+// 32 samples at ~25 Hz fill the FIFO in 1.3 s, so an empty-looking FIFO after
+// a longer stall is actually full (wr == rd is ambiguous).
+constexpr int64_t kFifoStallUs = 1'500'000;
 
 }  // namespace
 
@@ -198,23 +202,26 @@ esp_err_t Max30102::readFifo(uint32_t *red, uint32_t *ir, size_t max_samples, si
 
     uint8_t wr = 0;
     uint8_t rd = 0;
-    uint8_t ovf = 0;
     err = readReg(REG_FIFO_WR_PTR, &wr, 1);
     if (err != ESP_OK) return err;
     err = readReg(REG_FIFO_RD_PTR, &rd, 1);
     if (err != ESP_OK) return err;
-    err = readReg(REG_OVF_COUNTER, &ovf, 1);
-    if (err != ESP_OK) return err;
 
-    if (ovf != 0) {
-        ESP_LOGW(TAG, "FIFO overflow (%u), resetting", ovf);
-        resetFifo();
-        return ESP_ERR_INVALID_STATE;
-    }
-
+    // OVF_COUNTER is not used: on this part it reports a spurious nonzero value
+    // (observed 1-2 with a single sample in the FIFO, cfg verified at 25 Hz)
+    // and is not cleared reliably by a read or a pointer reset. Gating on it
+    // discarded half the samples and, once latched, wedged the data path.
+    // Drain by the pointers instead; a real overflow only shows up as a gap.
+    const int64_t now_us = esp_timer_get_time();
     size_t available = static_cast<size_t>((wr - rd) & (FIFO_DEPTH - 1));
     if (available == 0 && (status1 & 0x80) != 0) {
-        available = FIFO_DEPTH;  // full FIFO has wr == rd
+        available = FIFO_DEPTH;  // full FIFO has wr == rd and A_FULL set
+    } else if (available == 0 && last_read_us_ != 0 &&
+               now_us - last_read_us_ > kFifoStallUs) {
+        // wr == rd is also a full FIFO, and A_FULL does not always re-latch.
+        // Treat an empty-looking FIFO after a long stall as full so the first
+        // samples after a starved period are not lost.
+        available = FIFO_DEPTH;
     }
     if (available == 0) {
         return ESP_OK;
@@ -241,6 +248,7 @@ esp_err_t Max30102::readFifo(uint32_t *red, uint32_t *ir, size_t max_samples, si
     }
 
     *got = available;
+    last_read_us_ = now_us;
     return ESP_OK;
 }
 

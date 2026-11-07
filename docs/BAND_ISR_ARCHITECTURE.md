@@ -142,7 +142,7 @@ app_task
 | Task | Priority | Responsibility | Notes |
 | --- | --- | --- | --- |
 | `irq_task` | 5 | IRQ dispatcher; records button edges; sets per-sensor pending bits and notifies `sensor_task` | **Active**; blocks on `irq_q` with a 100 ms timeout and runs `tickIdle()` after every event |
-| `sensor_task` | 6 | Sensor I2C owner; reads BNO055/MAX30102; HR; LVGL label update | 40 ms notification timeout (~25 Hz); 30 ms per-sensor fallback |
+| `sensor_task` | 8 | Sensor I2C owner; reads BNO055/MAX30102; HR; LVGL label update | 40 ms notification timeout (~25 Hz); 30 ms per-sensor fallback. Above the WPA2 supplicant task (7) so enterprise association does not starve the PPG FIFO; see `docs/MAX30102_OVF_INVESTIGATION.md`. |
 | `app_task` | 5 | Button debounce/long-press tick, actions, RPE hook, cue engine | Blocks on `app_q` with a 10 ms timeout |
 | `lvgl_task` | 4 | LVGL timer handler + SSD1306 flush | 10–20 ms loop; panel I2C under the bus mutex |
 | `net_task` | — | Future WebSocket/BLE upload and command receive | Not implemented |
