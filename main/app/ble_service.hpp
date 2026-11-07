@@ -19,6 +19,10 @@ namespace band {
 // task. Call start() once from app_main. `time` and `store` must outlive it.
 esp_err_t bleStart(TimeBase &time, SensorStore &store);
 
+// True while a host/relay is connected. The app uses this to fail a request
+// immediately instead of waiting for the frame timeout when there is no link.
+bool bleRelayConnected();
+
 // Pause/resume advertising around a Wi-Fi association window. The NimBLE host
 // task outranks the WPA2 supplicant, and the shared 2.4 GHz radio makes an
 // enterprise handshake unreliable while BLE is advertising. Both calls are

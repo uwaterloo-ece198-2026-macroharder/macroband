@@ -17,12 +17,14 @@ enum class AppEventType : uint8_t {
     // Two or more buttons held past the long-press threshold. `source` is a
     // bitmask of ButtonManager indices (bit0 = V, bit1 = <, bit2 = O).
     Combo,
+    // BLE protocol notice. `source` is a ProtocolNotice value.
+    Protocol,
 };
 
 struct AppEvent {
     AppEventType type;
     // Button index for Down/Up/Long, button bitmask for Combo, sensor source
-    // id for SensorIrq.
+    // id for SensorIrq, ProtocolNotice for Protocol.
     uint8_t source;
     uint32_t timestamp_ms;
 };

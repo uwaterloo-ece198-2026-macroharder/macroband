@@ -1,4 +1,5 @@
 #include "app/band_app.hpp"
+#include "app/band_protocol.hpp"
 #include "app/band_ui.hpp"
 #include "app/ble_service.hpp"
 #include "app/boot_logo.hpp"
@@ -183,6 +184,9 @@ extern "C" void app_main(void)
     // Clock and session identity come first: every later log line, TLS
     // connection, and frame timestamp depends on them.
     ESP_ERROR_CHECK(time.init());
+    // Commands, acks and frame assembly share the event bus, clock and sensor
+    // store. The pointers are captured here; BLE starts later.
+    band::protocolInit(events, time, sensors);
 
     ESP_ERROR_CHECK(leds.init());
     ESP_ERROR_CHECK(buzzer.init(band::kPinBuzzer, band::kBuzzerPassive, band::kBuzzerFreqHz));
@@ -252,7 +256,7 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(err));
     }
 
-    ESP_ERROR_CHECK(app.init(events, cue, hub.battery(), ui_state, leds, buttons, time));
+    ESP_ERROR_CHECK(app.init(events, cue, hub.battery(), ui_state, leds, buttons, time, sensors));
     ESP_ERROR_CHECK(app.start(5, 4096));
 
     // Start the dispatcher last: both consumer tasks now exist, and any edges

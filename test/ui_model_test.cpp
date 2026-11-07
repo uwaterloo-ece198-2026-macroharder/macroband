@@ -66,11 +66,17 @@ UiInput combo(uint8_t mask, uint32_t now_ms)
     return UiInput{UiInputKind::Combo, mask, now_ms};
 }
 
+// Drives a full short press (down + release) and returns the release action.
+UiAction shortPressFor(UiState &state, uint8_t source, uint32_t now_ms)
+{
+    band::uiHandle(state, down(source, now_ms));
+    return band::uiHandle(state, up(source, now_ms + 50));
+}
+
 // Drives a full short press (down + release) and drops the returned action.
 void shortPress(UiState &state, uint8_t source, uint32_t now_ms)
 {
-    band::uiHandle(state, down(source, now_ms));
-    band::uiHandle(state, up(source, now_ms + 50));
+    (void)shortPressFor(state, source, now_ms);
 }
 
 // A short `O` and the action it resolves on release.
@@ -244,10 +250,17 @@ void testPlaceholderCombos()
 {
     UiState state;
     expect(band::uiHandle(state, combo(0b110, 1'000)) == UiAction::Placeholder, "O+< placeholder");
-    expect(band::uiHandle(state, combo(0b101, 1'500)) == UiAction::Placeholder, "O+V placeholder");
     expect(band::uiHandle(state, combo(0b111, 2'000)) == UiAction::Placeholder,
            "all-three placeholder");
     expect(!state.locked, "placeholders do not lock");
+
+    // O+V is the urgent request, not a placeholder.
+    state = UiState{};
+    expect(band::uiHandle(state, combo(0b101, 3'000)) == UiAction::UrgentRequest,
+           "O+V sends an urgent request");
+    expect(band::uiScreen(state) == band::UiScreen::Call, "the urgent request opens Call");
+    expect(state.request_kind == band::UiRequestKind::Urgent, "request is urgent");
+    expect(state.request_state == band::UiRequestState::Sent, "urgent request is sent");
 }
 
 void testSleepTimeout()
@@ -255,29 +268,38 @@ void testSleepTimeout()
     UiState state;
     band::uiHandle(state, down(kV, 1'000));
 
-    expect(!band::uiTick(state, 1'000 + kSleepMs - 1, kSleepMs), "still awake just before timeout");
-    expect(band::uiTick(state, 1'000 + kSleepMs, kSleepMs), "sleeps exactly at the timeout");
+    expect((band::uiTick(state, 1'000 + kSleepMs - 1, kSleepMs) & band::kUiTickSleep) == 0,
+           "still awake just before timeout");
+    expect((band::uiTick(state, 1'000 + kSleepMs, kSleepMs) & band::kUiTickSleep) != 0,
+           "sleeps exactly at the timeout");
     expect(state.asleep, "state is asleep");
 
     // Only the transition reports true.
-    expect(!band::uiTick(state, 1'000 + 2 * kSleepMs, kSleepMs), "no repeated transitions");
-    expect(!band::uiTick(state, 1'000 + 3 * kSleepMs, kSleepMs), "still no repeated transitions");
+    expect((band::uiTick(state, 1'000 + 2 * kSleepMs, kSleepMs) & band::kUiTickSleep) == 0,
+           "no repeated transitions");
+    expect((band::uiTick(state, 1'000 + 3 * kSleepMs, kSleepMs) & band::kUiTickSleep) == 0,
+           "still no repeated transitions");
 
     // Input resets the inactivity timer.
     expect(band::uiHandle(state, up(kV, 40'000)) == UiAction::None, "up wakes and is ignored");
     expect(!state.asleep, "input woke the screen");
-    expect(!band::uiTick(state, 40'000 + kSleepMs - 1, kSleepMs), "timer restarted from the input");
-    expect(band::uiTick(state, 40'000 + kSleepMs, kSleepMs), "sleeps again after the new timeout");
+    expect((band::uiTick(state, 40'000 + kSleepMs - 1, kSleepMs) & band::kUiTickSleep) == 0,
+           "timer restarted from the input");
+    expect((band::uiTick(state, 40'000 + kSleepMs, kSleepMs) & band::kUiTickSleep) != 0,
+           "sleeps again after the new timeout");
 }
 
 void testInputResetsTimerWithoutWake()
 {
     UiState state;
     band::uiHandle(state, down(kV, 5'000));
-    expect(!band::uiTick(state, 20'000, kSleepMs), "20 s of a 30 s timeout");
+    expect((band::uiTick(state, 20'000, kSleepMs) & band::kUiTickSleep) == 0,
+           "20 s of a 30 s timeout");
     band::uiHandle(state, up(kV, 20'000));
-    expect(!band::uiTick(state, 45'000, kSleepMs), "the up reset the inactivity timer");
-    expect(band::uiTick(state, 50'000, kSleepMs), "sleeps 30 s after the last input");
+    expect((band::uiTick(state, 45'000, kSleepMs) & band::kUiTickSleep) == 0,
+           "the up reset the inactivity timer");
+    expect((band::uiTick(state, 50'000, kSleepMs) & band::kUiTickSleep) != 0,
+           "sleeps 30 s after the last input");
 }
 
 void testRestingSurvivesLock()
@@ -331,21 +353,29 @@ void testMenuActivation()
     openMenu(state, 1'000);
     const auto menu = band::UiScreen::Menu;
 
-    // Rate effort: the RPE state machine is M3.
-    expect(activate(state, 2'000) == UiAction::Placeholder,
-           "rate effort is a placeholder");
-    expect(band::uiScreen(state) == menu, "a placeholder keeps the menu open");
+    // Rate effort opens the RPE screen.
+    expect(activate(state, 2'000) == UiAction::None, "rate effort opens silently");
+    expect(band::uiScreen(state) == band::UiScreen::Rpe, "rate effort pushes RPE");
+    band::uiHandle(state, longPress(kNext, 2'050));
+    expect(band::uiScreen(state) == menu, "long < leaves RPE on the menu path");
 
-    // I'm resting toggles the local flag (upload is a placeholder).
+    // I'm resting toggles the local flag (upload is real when the relay runs).
     moveTo(state, menu, 1, 2'100);
     expect(activate(state, 2'200) == UiAction::ToggleResting, "menu row 2 toggles resting");
     expect(state.resting, "resting on");
     expect(activate(state, 2'300) == UiAction::ToggleResting, "menu row 2 toggles back");
     expect(!state.resting, "resting off");
 
-    // Call instructor.
+    // Call instructor asks for confirmation, then O sends.
     moveTo(state, menu, 2, 2'400);
-    expect(activate(state, 2'500) == UiAction::CallInstructor, "menu row 3 calls");
+    expect(activate(state, 2'500) == UiAction::None, "menu row 3 opens confirmation");
+    expect(band::uiScreen(state) == band::UiScreen::Call, "call confirmation is on screen");
+    expect(state.request_state == band::UiRequestState::Confirm, "request waits for confirm");
+    expect(activate(state, 2'550) == UiAction::CallInstructor, "O confirms the call");
+    expect(state.request_state == band::UiRequestState::Sent, "the call is sent");
+    shortPress(state, kNext, 2'600);
+    expect(band::uiScreen(state) == menu, "< returns to the menu");
+    expectEq(indexOf(state, menu), 2, "the menu cursor is preserved");
 
     // The sub-screens open on their first row.
     moveTo(state, menu, 3, 2'600);
@@ -505,6 +535,234 @@ void testLockBlocksMenu()
     expectEq(state.home_page, 0, "locked V does not page");
 }
 
+void testRpeFlow()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    expect(activate(state, 1'100) == UiAction::None, "RPE opens from the menu");
+    expect(band::uiScreen(state) == band::UiScreen::Rpe, "RPE screen is open");
+    expectEq(state.rpe_draft, band::ui_cfg::kRpeDefault, "RPE starts at the default");
+
+    shortPress(state, kV, 1'200);
+    shortPress(state, kV, 1'300);
+    expectEq(state.rpe_draft, band::ui_cfg::kRpeDefault + 2, "V adds one");
+    shortPress(state, kNext, 1'400);
+    expectEq(state.rpe_draft, band::ui_cfg::kRpeDefault + 1, "< subtracts one");
+
+    expect(activate(state, 1'500) == UiAction::SaveRpe, "O saves the RPE");
+    expectEq(state.rpe_value, band::ui_cfg::kRpeDefault + 1, "the value is stored");
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "saving returns to the menu");
+
+    // Reopening starts on the saved value, and long < leaves without saving.
+    expect(activate(state, 1'600) == UiAction::None, "RPE reopens");
+    expectEq(state.rpe_draft, state.rpe_value, "the draft starts on the saved value");
+    shortPress(state, kV, 1'700);
+    expect(band::uiHandle(state, longPress(kNext, 1'800)) == UiAction::None,
+           "long < leaves RPE without saving");
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "RPE popped to the menu");
+    expectEq(state.rpe_value, band::ui_cfg::kRpeDefault + 1, "the saved value is unchanged");
+}
+
+void testCallStateMachine()
+{
+    UiState state;
+    expect(band::uiHandle(state, longPress(kOk, 1'000)) == UiAction::CallInstructor,
+           "long O sends a call");
+    expect(band::uiScreen(state) == band::UiScreen::Call, "the call screen is open");
+    expect(state.request_state == band::UiRequestState::Sent, "the call is sent");
+
+    // Acknowledgement keeps the confirmation up for a short dwell.
+    band::uiRequestAcknowledged(state, 2'000);
+    expect(state.request_state == band::UiRequestState::Acknowledged, "ack is recorded");
+    expect(!band::uiTick(state, 2'000 + band::ui_cfg::kAckDwellMs - 1, kSleepMs),
+           "the confirmation still shows just before the dwell");
+    expect((band::uiTick(state, 2'000 + band::ui_cfg::kAckDwellMs, kSleepMs) &
+            band::kUiTickRequestDone) != 0,
+           "the confirmation expires after the dwell");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "Home returns after the ack");
+
+    // No ack: the request fails, O retries, < inside the undo window cancels.
+    expect(band::uiHandle(state, longPress(kOk, 10'000)) == UiAction::CallInstructor,
+           "long O sends again");
+    expect((band::uiTick(state, 10'000 + band::ui_cfg::kRequestTimeoutMs, kSleepMs) &
+            band::kUiTickRequestFailed) != 0,
+           "an unacknowledged request fails");
+    expect(state.request_state == band::UiRequestState::Failed, "request failed");
+    expect(activate(state, 21'000) == UiAction::CallInstructor, "O retries the call");
+    expect(state.request_state == band::UiRequestState::Sent, "retry is sent");
+    expect(activate(state, 21'100) == UiAction::None, "O on a sent call is silent");
+    expect(shortPressFor(state, kNext, 21'200) == UiAction::CancelRequest,
+           "< inside the undo window retracts the call");
+    expect(state.request_state == band::UiRequestState::Idle, "the request is cancelled");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "cancel returns Home");
+}
+
+void testCallConfirmation()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 2, 1'100);
+    expect(activate(state, 1'200) == UiAction::None, "the call row asks first");
+    expect(state.request_state == band::UiRequestState::Confirm, "request is pending confirm");
+    expect(shortPressFor(state, kNext, 1'300) == UiAction::CancelRequest,
+           "< cancels the confirmation");
+    expect(band::uiScreen(state) == band::UiScreen::Menu, "the menu is still open");
+    expect(state.request_state == band::UiRequestState::Idle, "nothing was sent");
+}
+
+void testUrgentReplacesCall()
+{
+    UiState state;
+    expect(band::uiHandle(state, longPress(kOk, 1'000)) == UiAction::CallInstructor,
+           "a normal call is sent");
+    expect((band::uiTick(state, 2'000, kSleepMs) & band::kUiTickSleep) == 0,
+           "a live request keeps the screen on");
+
+    // A repeated long O must not restart the request timer.
+    expect(band::uiHandle(state, longPress(kOk, 2'100)) == UiAction::None,
+           "long O on a live request is ignored");
+    expect(state.request_state == band::UiRequestState::Sent, "the request is unchanged");
+
+    // The urgent chord always starts a fresh urgent send.
+    expect(band::uiHandle(state, combo(0b101, 3'000)) == UiAction::UrgentRequest,
+           "O+V sends urgent even while a call waits");
+    expect(state.request_kind == band::UiRequestKind::Urgent, "the request is urgent");
+    expect(state.request_state == band::UiRequestState::Sent, "the urgent request is sent");
+    expect((band::uiTick(state, 3'000 + band::ui_cfg::kRequestTimeoutMs, kSleepMs) &
+            band::kUiTickRequestFailed) != 0,
+           "the urgent request still times out if unacked");
+}
+
+void testCallLeaveAfterUndo()
+{
+    UiState state;
+    expect(band::uiHandle(state, longPress(kOk, 1'000)) == UiAction::CallInstructor,
+           "the call is sent");
+    // Past the undo window, leaving must still cancel the queued upload.
+    expect(shortPressFor(state, kNext, 1'000 + band::ui_cfg::kUndoWindowMs + 1) ==
+               UiAction::CancelRequest,
+           "< after the undo window cancels the upload");
+    expect(state.request_state == band::UiRequestState::Idle, "the request is cancelled");
+}
+
+void testAlertHoldsScreen()
+{
+    UiState state;
+    band::uiRaiseAlert(state, band::UiAlert::AboveZone, 1'000);
+    expect((band::uiTick(state, 1'000 + kSleepMs, kSleepMs) & band::kUiTickSleep) == 0,
+           "an alert keeps the panel awake");
+    expect(!state.asleep, "the screen is still on");
+
+    // Dismissing restarts the idle timer from that moment.
+    expect(activate(state, 40'000) == UiAction::DismissAlert, "O dismisses the alert");
+    expect((band::uiTick(state, 40'050 + kSleepMs - 1, kSleepMs) & band::kUiTickSleep) == 0,
+           "the idle timer restarts after dismissal");
+    expect((band::uiTick(state, 40'050 + kSleepMs, kSleepMs) & band::kUiTickSleep) != 0,
+           "the screen sleeps one timeout later");
+}
+
+void testAlertBlocksLongPress()
+{
+    UiState state;
+    band::uiRaiseAlert(state, band::UiAlert::LinkLost, 1'000);
+    expect(band::uiHandle(state, longPress(kOk, 2'000)) == UiAction::None,
+           "long O is ignored while an alert is up");
+    expect(state.request_state == band::UiRequestState::Idle, "no call was started");
+    // The urgent chord stays available as a safety action.
+    expect(band::uiHandle(state, combo(0b101, 3'000)) == UiAction::UrgentRequest,
+           "the urgent chord still works behind an alert");
+}
+
+void testAlertWakesPanel()
+{
+    UiState state;
+    expect((band::uiTick(state, 40'000, kSleepMs) & band::kUiTickSleep) != 0,
+           "the idle screen sleeps");
+    expect(state.asleep, "asleep before the alert");
+
+    band::uiRaiseAlert(state, band::UiAlert::LinkLost, 41'000);
+    expect(!state.asleep, "an alert wakes the panel");
+    expect(!state.dimmed, "an alert restores full contrast");
+    expect((band::uiTick(state, 41'000 + kSleepMs - 1, kSleepMs) & band::kUiTickSleep) == 0,
+           "the alert holds the panel awake");
+}
+
+void testLockedSafetyActions()
+{
+    UiState state;
+    expect(band::uiHandle(state, combo(0b011, 1'000)) == UiAction::ToggleLock, "V+< locks");
+    band::uiRaiseAlert(state, band::UiAlert::LinkLost, 1'100);
+    expect(activate(state, 1'200) == UiAction::DismissAlert,
+           "a locked band can still dismiss an alert with O");
+    expect(state.alert == band::UiAlert::None, "the alert is cleared");
+
+    expect(band::uiHandle(state, combo(0b101, 1'300)) == UiAction::UrgentRequest,
+           "a locked band can still send urgent help");
+    expect(state.request_kind == band::UiRequestKind::Urgent, "the request is urgent");
+    expect(state.request_state == band::UiRequestState::Sent, "the urgent request is sent");
+}
+
+void testConfirmCanSleep()
+{
+    UiState state;
+    openMenu(state, 1'000);
+    moveTo(state, band::UiScreen::Menu, 2, 1'100);
+    expect(activate(state, 1'200) == UiAction::None, "the call row asks first");
+    expect(state.request_state == band::UiRequestState::Confirm, "confirmation is open");
+    // 1'250 is the release time of the activation press above.
+    expect((band::uiTick(state, 1'250 + kSleepMs, kSleepMs) & band::kUiTickSleep) != 0,
+           "a forgotten confirmation still sleeps");
+}
+
+void testAlertPriority()
+{
+    UiState state;
+    band::uiRaiseAlert(state, band::UiAlert::AboveZone, 1'000);
+    expect(state.alert == band::UiAlert::AboveZone, "above-zone alert is raised");
+    band::uiRaiseAlert(state, band::UiAlert::Assignment, 1'100);
+    expect(state.alert == band::UiAlert::Assignment, "assignment outranks above-zone");
+    band::uiRaiseAlert(state, band::UiAlert::LinkLost, 1'200);
+    expect(state.alert == band::UiAlert::Assignment, "a lower alert cannot replace it");
+
+    // O dismisses the alert instead of opening the Menu.
+    expect(activate(state, 1'300) == UiAction::DismissAlert, "O dismisses the alert");
+    expect(state.alert == band::UiAlert::None, "the alert is cleared");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "dismissing does not open the menu");
+
+    // A ttl alert expires on its own.
+    band::uiRaiseAlert(state, band::UiAlert::LowBattery, 2'000, 1'000);
+    expect(!(band::uiTick(state, 2'999, kSleepMs) & band::kUiTickAlertExpired),
+           "the alert is still up just before its ttl");
+    expect((band::uiTick(state, 3'000, kSleepMs) & band::kUiTickAlertExpired) != 0,
+           "the alert expires at its ttl");
+    expect(state.alert == band::UiAlert::None, "the expired alert is gone");
+
+    band::uiRaiseAlert(state, band::UiAlert::SignalWeak, 4'000);
+    band::uiClearAlert(state, band::UiAlert::SignalWeak);
+    expect(state.alert == band::UiAlert::None, "the app can clear a condition alert");
+}
+
+void testDimThenSleep()
+{
+    UiState state;
+    band::uiHandle(state, down(kV, 1'000));
+    expect(!(band::uiTick(state, 1'000 + band::ui_cfg::kDimTimeoutMs - 1, kSleepMs) &
+             band::kUiTickDim),
+           "no dim just before the timeout");
+    expect((band::uiTick(state, 1'000 + band::ui_cfg::kDimTimeoutMs, kSleepMs) &
+            band::kUiTickDim) != 0,
+           "the screen dims at the dim timeout");
+    expect(state.dimmed, "dimmed state is set");
+    expect(!state.asleep, "dim does not sleep");
+    expect((band::uiTick(state, 1'000 + kSleepMs, kSleepMs) & band::kUiTickSleep) != 0,
+           "the screen sleeps at the sleep timeout");
+    expect(state.asleep, "asleep state is set");
+
+    expect(band::uiHandle(state, down(kV, 40'000)) == UiAction::None, "the first press wakes");
+    expect(!state.asleep, "input wakes the screen");
+    expect(!state.dimmed, "waking also restores full contrast");
+}
+
 }  // namespace
 
 int main()
@@ -529,6 +787,18 @@ int main()
     testDiagnosticsPager();
     testLongCancelPopsEverything();
     testLockBlocksMenu();
+    testRpeFlow();
+    testCallStateMachine();
+    testCallConfirmation();
+    testUrgentReplacesCall();
+    testCallLeaveAfterUndo();
+    testAlertHoldsScreen();
+    testAlertBlocksLongPress();
+    testAlertWakesPanel();
+    testLockedSafetyActions();
+    testConfirmCanSleep();
+    testAlertPriority();
+    testDimThenSleep();
 
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);

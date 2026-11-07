@@ -1,7 +1,9 @@
 # MacroBand UI Alignment Plan
 
 Source spec: [`MacroBand UI & Interaction Design.md`](MacroBand%20UI%20&%20Interaction%20Design.md) (draft v0.1)
-Status: M0–M2 implemented; M3–M5 outstanding.
+Status: M0–M5 implemented; the band-side protocol hooks are live. The local
+Azrust server still ignores the additive `activity.resting` / `activity.request`
+fields until the matching server protocol delta lands (see §9).
 
 This plan maps the current on-band UI to the interaction spec and marks every
 feature that has no producer yet as an explicit placeholder. Sensing, the data
@@ -57,21 +59,21 @@ candidate is dropped. Without this, long `O` fires before `O`+`<` can exist.
 
 | Spec area | Today | Plan |
 | --- | --- | --- |
-| Three buttons, short/long/combo | short + one 900 ms long press, no combos | chord engine, 1.5 s threshold |
-| Home pages (4) | one screen per dev mode | pager + fixed layout |
-| Status bar (clock / BT / Wi-Fi / battery) | none | layout + status source; HH:MM clock, inverted link badges, battery slot only when known |
-| Heart rate screen (big value, zone) | raw IR/perfusion screen | HR composer; zone placeholder |
-| Assignment / reps / quality | not implemented | pages with placeholder copy |
-| Menu (7 rows) | not implemented | list with navigation; items mostly placeholder |
-| RPE 1–10 | not implemented | local selection; submit placeholder |
-| Call / urgent / resting | not implemented; BLE `command` is inbound and only logged | local state; send placeholder |
-| Alerts (inverted) | cue patterns only | alert renderer; connection-lost real |
-| Sleep / lock / wake-only press | not implemented | implemented |
-| Press progress + threshold tick | not implemented | held-button progress in the composer |
-| Hint line | absent | part of every frame |
+| Three buttons, short/long/combo | chord engine, 1.5 s threshold, wake-only press, 5 s undo on requests | done |
+| Home pages (4) | pager + fixed layout | done |
+| Status bar (clock / BT / Wi-Fi / battery) | HH:MM clock, inverted link badges, battery slot only when known | done |
+| Heart rate screen (big value, zone) | HR + zone word/arrow from `set_zone`; `--` until the zone arrives | done |
+| Assignment / reps / quality | assignment + target from `set_exercise`; reps/quality still placeholders | assignment done, reps/quality pending sensing |
+| Menu (7 rows) | list with navigation; RPE/call/resting are real | done |
+| RPE 1–10 | local selection, `activity.rpe` upload | done |
+| Call / urgent / resting | local state machine, 5 s undo, retry; upload rides `frames` | band-side done; server interpretation pending |
+| Alerts (inverted) | assignment, above zone, link lost, low battery, signal weak | done |
+| Sleep / lock / wake-only press | dim 20 s, panel off 30 s, V+< lock | done |
+| Press progress + threshold tick | held-button progress + 20 ms tick | done |
+| Hint line | one slot per physical button on every screen | done |
 | Icons | none | 4 bitmaps, text fallback |
-| Buzzer patterns / rate limit | 4 LED+buzzer patterns | extended cue set + 30 s over-zone limit |
-| Dev screens | bound to buttons SW1/SW2/SW3 | moved under Menu → Diagnostics |
+| Buzzer patterns / rate limit | assignment 2 beeps, over-zone 30 s / 4 repeats, call-ack, send-failed | done |
+| Dev screens | under Menu → Diagnostics | done |
 
 ---
 
@@ -129,7 +131,7 @@ Diagnostics pages (all list-style, `O` advances the page, `V` scrolls):
 2. **Oximeter** — BPM, raw IR, contact state, perfusion index
 3. **LED test** — pattern list (`Alt`, `Strobe`, `Solid`, `Off`); `V` selects
    and applies immediately (the cursor *is* the running pattern, no confirm step)
-4. **System** — battery (including `--` when unknown), BT, Wi-Fi, clock, time source (`Wi-Fi`/`BLE`/`--`), UTC offset
+4. **System** — battery (including `--` when unknown), BT, Wi-Fi, clock, time source (`Wi-Fi`/`BLE`/`--`), UTC offset, last ack seq (`--` until the first ack)
 
 ---
 
@@ -146,14 +148,14 @@ Placeholders are rendered, never blank, and never look like an error.
 | Home 3 | reps/quality aggregator | `-- reps`, `Not tracking` |
 | Home 4 | band number / participant code | `Band ----`, `P ----` |
 | Home 4 | Wi-Fi state | `Wi -` |
-| Menu 3 | outbound request path | state machine runs, then `Failed - O to retry` with `No link` |
+| Menu 3 | outbound request path | state machine runs; `activity.request` rides the next frame (current server ignores the field) |
 | Menu 4 | pairing stack | row reads `Re-pair N/A`; activating it logs only |
 | Menu 5 | brightness control | `Brightness N/A` (buzzer mute is real) |
 | Menu 6 | band number | `Band ----` |
 | Menu 4 → Connection | peer name | `Peer ----` |
-| RPE | server submission | value stored; `Saved (no link)` |
-| Resting | upload | flag toggles; `RESTING` in task line |
-| Alerts | assignment / above zone / low battery producers | not raised until the producers exist |
+| RPE | server submission | value stored and sent as `activity.rpe` |
+| Resting | upload | flag toggles and `activity.resting` rides the next frame; `RESTING` in task line |
+| Alerts | low battery / signal weak producers | local battery/HR quality; no fuel gauge on the current board |
 | Staff gestures | pairing / factory reset | log only |
 
 Conventions: `--` for unknown numbers, `----` for unknown identifiers, `No link`
@@ -169,7 +171,9 @@ New modules:
 | File | Responsibility |
 | --- | --- |
 | `main/core/ui_model.hpp/.cpp` | Pure state machine, no ESP headers: screen stack, pager/list selection and scroll, RPE, call/resting/alert state, lock/sleep, undo window. `uiHandle(state, input, nowMs) -> UiAction`. Lives in `main/core` so the host test links it without ESP-IDF. M1 implements the Home pager, lock/unlock, long/combo mapping and sleep. |
-| `main/app/ui_status.hpp/.cpp` | `UiStatus`: BT/Wi-Fi link state from `ble_service`/`net_task`, plus the band number and participant code slots the About/Connection/status screens render as `----` until pairing fills them. Battery stays in `SensorStore`. |
+| `main/app/band_protocol.hpp/.cpp` | Command/ack ingress, frame assembly, and the upload queue (resting, RPE, call/urgent). Uses cJSON; runs from the NimBLE host task and the frame task. |
+| `main/app/fitness_zone.hpp` | Local below/in/above classification from `UiStatus` zone bounds and a fresh HR reading, shared by the composer and the frame builder. |
+| `main/app/ui_status.hpp/.cpp` | `UiStatus`: BT/Wi-Fi link state from `ble_service`/`net_task`, plus the band number, participant code, assignment, target reps, zone bounds and last ack seq. Battery stays in `SensorStore`. |
 | `main/app/ui_icons.hpp` | 8×8 1-bit BT, Wi-Fi, heart, warning bitmaps. |
 | `main/config/ui_config.hpp` | Layout rows, timings (1.5 s long press, sleep/undo/alert dwell), button indices, hint copy, placeholder tokens. |
 
@@ -182,7 +186,8 @@ Modified modules:
 | --- | --- |
 | `main/drivers/display_ui.*` | Composer fills `UiFrame`; four region labels plus one per list row (the selected row is an inverted band); hold bar; invert style; only changed regions are pushed; contrast for dim/off. |
 | `main/irq/app_event.hpp`, `main/drivers/button.*` | `Combo` event with a button bitmask, hold progress, 1.5 s threshold, 250 ms chord window. There is no `Wake` event: the button driver cannot see sleep, so wake is a UI-model state. |
-| `main/app/band_app.cpp` | Event router: `AppEvent -> UiInput -> UiModel`, sleep tick, `UiAction` dispatch, `BandUiState` mirror, threshold tick cue. |
+| `main/app/band_app.cpp` | Event router: `AppEvent -> UiInput -> UiModel`, sleep/dim tick, `UiAction` dispatch, `BandUiState` mirror, threshold tick cue, alert producers, protocol notices. |
+| `main/app/ble_service.cpp` | GATT relay: framed `frames`/`command_ack` notifications, chunked `ack`/`command` writes, time characteristic. |
 | `main/app/band_ui.hpp` | `BandUiState` stays as the one-way mirror the composer reads (`home_page`, `screen`, `list_index`, `list_top`, `diag_page`, `led_pattern`, `hold_percent`, `asleep`, `locked`, `buzzer_on`); the authoritative state is `UiState` in `main/core`. |
 | `main/app/screen.cpp` | Compose the four regions per screen; keep it a pure formatter. |
 | `main/drivers/cue.*` | Tick, call sent/failed, assignment (2 beeps), over-zone with 30 s limit, ~2 kHz pitch. |
@@ -277,15 +282,16 @@ sensor and UI paths stay decoupled as today.
 
 | Event | Pattern | Notes |
 | --- | --- | --- |
-| New assignment | two short beeps | producer is a placeholder |
-| Above zone | three short beeps | at most once per 30 s, capped repeats |
-| Call acknowledged | one clear high beep | producer is a placeholder |
-| Send failed | one long low beep | used by the call/RPE placeholders |
+| New assignment | two short beeps | producer is `set_exercise` / `cue assignment` |
+| Above zone | three short beeps | at most once per 30 s, capped at 4 repeats, reset when in/below zone |
+| Call acknowledged | one clear high beep | currently means the server acked the carrying frame (delivery), not a human ack |
+| Send failed | one long low beep | used by request timeout and no-link failures |
 | Long-press threshold | one very short tick | replaces haptics |
 | Above zone / low battery | keep LED masks | LEDs remain a bring-up aid, not a spec signal |
 
-Pitch moves to ~2 kHz (spec proposal). The passive piezo has no volume control;
-Settings exposes on/off only.
+Pitch is 2 kHz (spec proposal). The passive piezo has no volume control;
+Settings exposes on/off only. Over-zone, low-battery and send-failed cues are
+safety cues and stay audible when operation sounds are muted.
 
 ---
 
@@ -296,17 +302,25 @@ Settings exposes on/off only.
 | M0 | `UiFrame` + 4 regions + status bar + hint line + Home pages 1–4 with placeholders + `V`/`<` paging; dev-mode buttons removed | screen matches the spec layout; `V` and `<` page through Home; static frame does not re-flush |
 | M1 | Input engine: combos, 1.5 s, wake-only press, hold bar + tick, lock/unlock, sleep blanking (dim/off stays in M4) | long/chord/tick behave; `ui_model_test` passes |
 | M2 | Menu, About, Connection, Settings; Diagnostics pager with 3 list pages; band/identity fields in `UiStatus`. Built: fixed screen stack, per-screen list cursors, three-row windows whose selected row is an inverted band, `O` pages Diagnostics / `<` backs out, LED patterns applying on `V`, About pulling the firmware version, identity slots staying `----` until pairing | navigation loops correctly, placeholders visible; `ui_model_test` covers every push/pop, list wrap and activation |
-| M3 | RPE, resting, call/urgent state machines with undo window and placeholder senders | states and copy match the spec table |
-| M4 | Alerts (inverted), sleep/dim/lock, cue rate limits | alerts render; screen sleeps and wakes |
-| M5 | Replace placeholders when protocol/commands land: assignment, zone, ack, call/rest/RPE upload | end-to-end with the relay |
+| M3 | RPE, resting, call/urgent state machines with undo window and placeholder senders | states and copy match the spec table. **Built:** RPE 1–10 with words, menu confirmation for calls, long-O send, O+V urgent, 5 s undo, retry on failure, ack dwell | `ui_model_test` covers RPE, confirm/send/ack/fail/undo, and urgent replacement |
+| M4 | Alerts (inverted), sleep/dim/lock, cue rate limits | alerts render; screen sleeps and wakes. **Built:** priority alert overlay, O dismissal with condition latches, above-zone 2 s hold, dim at 20 s / panel off at 30 s, over-zone 30 s + 4-repeat limit, call-ack and send-failed cues | alerts render; screen sleeps and wakes |
+| M5 | Replace placeholders when protocol/commands land: assignment, zone, ack, call/rest/RPE upload | end-to-end with the relay. **Built:** `set_zone` / `set_exercise` / `cue` parsing, `command_ack` notification, framed BLE messages, ack handling, assignment/zone display, `activity.rpe` / `resting` / `request` upload | relay forwards frames/commands/acks to `POST /api/ingest`, `GET /api/device/commands`, `POST /api/device/command_ack` |
 
 M0 and M1 deliver most of the visible alignment and are independently flashable.
+
+M5 caveat: the current Azrust `Activity` struct understands `rpe` and `battery`
+but not `resting` or `request`. The band and relay send those as additive
+optional fields (`protocol §1`: unknown fields are ignored), so frames still
+ingest and ack end-to-end, but the dashboard will not show call/urgent/resting
+until the server adds the two fields. Assignment, zone, cue and `command_ack`
+are fully understood by the current server.
 
 ## 10. Test plan
 
 - Host (`test/ui_model_test.cpp`): page wrapping, list scroll/selection, menu
   push/pop, long-press and chord resolution, lock/sleep/wake, undo expiry,
-  alert priority, placeholder selection when a status field is unknown.
+  ack dwell, request timeout, urgent replacement, alert priority/dismissal,
+  dim-before-sleep, placeholder selection when a status field is unknown.
 - On target: region layout on the OLED, button feel at 1.5 s, buzzer patterns,
   dim/off timing, and that unchanged frames do not flush.
 

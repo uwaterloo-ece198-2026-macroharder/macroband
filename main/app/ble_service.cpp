@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/band_protocol.hpp"
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/band_config.hpp"
@@ -25,17 +26,19 @@ constexpr const char *TAG = "BLE";
 
 // Bring-up UUIDs. See the header: production uses the 128-bit values.
 constexpr uint16_t kServiceUuid = 0xFFF0;
-constexpr uint16_t kFramesUuid = 0xFFF1;   // notify: `frames` message
-constexpr uint16_t kAckUuid = 0xFFF2;      // write: `ack` message
-constexpr uint16_t kTimeUuid = 0xFFF3;     // write: 8-byte big-endian epoch ms
-constexpr uint16_t kCommandUuid = 0xFFF4;  // write: `command` message
+constexpr uint16_t kFramesUuid = 0xFFF1;     // notify: `frames` message
+constexpr uint16_t kAckUuid = 0xFFF2;        // write: `ack` message
+constexpr uint16_t kTimeUuid = 0xFFF3;       // write: 8-byte BE epoch ms
+constexpr uint16_t kCommandUuid = 0xFFF4;    // write: `command` message
+constexpr uint16_t kCommandAckUuid = 0xFFF5; // notify: `command_ack` message
 
 constexpr uint16_t kPreferredMtu = 247;
-constexpr uint32_t kFramePeriodMs = 5000;
+constexpr uint32_t kFramePeriodMs = kFrameWindowMs;
 
 uint8_t g_own_addr_type = 0;
 uint16_t g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 uint16_t g_frames_handle = 0;
+uint16_t g_command_ack_handle = 0;
 uint32_t g_seq = 0;
 bool g_started = false;
 // Set while a Wi-Fi attempt is in flight. Every restart path goes through
@@ -46,37 +49,162 @@ volatile bool g_radio_quiet = false;
 TimeBase *g_time = nullptr;
 SensorStore *g_store = nullptr;
 
-// Small append-only text buffer: fixed capacity, no heap, truncates instead of
-// overrunning.
-class Text {
-public:
-    explicit Text(size_t capacity) : capacity_(capacity) {}
+void startAdvertising();
+const ble_uuid16_t &serviceUuid();
 
-    void add(const char *format, ...)
+// ---------------------------------------------------------------- framing
+
+// Protocol §5.2: a message is prefixed with a 2-byte big-endian length and then
+// sliced at MTU-3. The relay owns the other end of this contract.
+class MessageAssembler {
+public:
+    static constexpr uint16_t kCapacity = 512;
+
+    bool feed(const uint8_t *data, uint16_t len)
     {
-        if (len_ >= capacity_ - 1) {
-            return;
+        if (data == nullptr || len == 0) {
+            return false;
         }
-        va_list args;
-        va_start(args, format);
-        const int written = std::vsnprintf(buffer_ + len_, capacity_ - len_, format, args);
-        va_end(args);
-        if (written > 0) {
-            const size_t added = static_cast<size_t>(written);
-            len_ = (added < capacity_ - len_) ? len_ + added : capacity_ - 1;
+
+        if (!active_) {
+            if (len < 2) {
+                return false;
+            }
+            const uint16_t announced =
+                static_cast<uint16_t>((static_cast<uint16_t>(data[0]) << 8) | data[1]);
+            if (announced == 0 || announced > kCapacity || (len - 2) > announced) {
+                return false;
+            }
+            active_ = true;
+            expected_ = announced;
+            received_ = 0;
+            const uint16_t payload = static_cast<uint16_t>(len - 2);
+            std::memcpy(buffer_, data + 2, payload);
+            received_ = payload;
+            return finishIfComplete();
+        }
+
+        const uint16_t room = static_cast<uint16_t>(expected_ - received_);
+        const uint16_t take = len < room ? len : room;
+        std::memcpy(buffer_ + received_, data, take);
+        received_ = static_cast<uint16_t>(received_ + take);
+        return finishIfComplete();
+    }
+
+    const char *data() const { return buffer_; }
+    size_t size() const { return expected_; }
+
+    void reset()
+    {
+        active_ = false;
+        expected_ = 0;
+        received_ = 0;
+    }
+
+private:
+    bool finishIfComplete()
+    {
+        if (received_ < expected_) {
+            return false;
+        }
+        buffer_[expected_] = '\0';
+        return true;
+    }
+
+    char buffer_[kCapacity + 1]{};
+    uint16_t expected_ = 0;
+    uint16_t received_ = 0;
+    bool active_ = false;
+};
+
+MessageAssembler g_ack_assembler;
+MessageAssembler g_command_assembler;
+
+void resetAssemblers()
+{
+    g_ack_assembler.reset();
+    g_command_assembler.reset();
+}
+
+// HCI 0x13 = remote user terminated connection. NimBLE does not export the
+// name in a public header, so keep the one value we need local.
+constexpr uint8_t kHciRemoteUserTerm = 0x13;
+
+// Sends one framed message, resolving the value handle on first use. Returns
+// false when any slice could not be notified.
+bool notifyMessage(const ble_uuid16_t &uuid, uint16_t &value_handle, const char *data,
+                   size_t len)
+{
+    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || data == nullptr || len == 0) {
+        return false;
+    }
+
+    if (value_handle == 0) {
+        uint16_t def_handle = 0;
+        if (ble_gatts_find_chr(&serviceUuid().u, &uuid.u, &def_handle, &value_handle) != 0 ||
+            value_handle == 0) {
+            ESP_LOGW(TAG, "characteristic not found");
+            return false;
         }
     }
 
-    const char *c_str() const { return buffer_; }
-    size_t size() const { return len_; }
+    uint16_t mtu = ble_att_mtu(g_conn_handle);
+    if (mtu < 23) {
+        mtu = 23;
+    }
+    uint16_t chunk = static_cast<uint16_t>(mtu - 3);
+    if (chunk > 244) {
+        chunk = 244;
+    }
+    if (chunk < 3) {
+        chunk = 3;
+    }
 
-private:
-    char buffer_[256]{};
-    size_t capacity_ = 0;
-    size_t len_ = 0;
-};
+    uint8_t first[244]{};
+    size_t offset = 0;
+    bool first_slice = true;
+    bool sent_any = false;
+    while (offset < len) {
+        const uint8_t *slice = nullptr;
+        size_t slice_len = 0;
+        if (first_slice) {
+            const size_t payload = (len < static_cast<size_t>(chunk - 2)) ? len : chunk - 2;
+            first[0] = static_cast<uint8_t>((len >> 8) & 0xFF);
+            first[1] = static_cast<uint8_t>(len & 0xFF);
+            std::memcpy(first + 2, data, payload);
+            slice = first;
+            slice_len = payload + 2;
+            offset = payload;
+            first_slice = false;
+        } else {
+            const size_t remaining = len - offset;
+            slice_len = remaining < chunk ? remaining : chunk;
+            slice = reinterpret_cast<const uint8_t *>(data) + offset;
+            offset += slice_len;
+        }
 
-void startAdvertising();
+        os_mbuf *om = ble_hs_mbuf_from_flat(slice, static_cast<uint16_t>(slice_len));
+        if (om == nullptr) {
+            ESP_LOGW(TAG, "notify: no mbuf");
+            if (sent_any) {
+                // A partial framed message would desynchronise the host's
+                // reassembler. Drop the link so both ends restart cleanly.
+                ble_gap_terminate(g_conn_handle, kHciRemoteUserTerm);
+            }
+            return false;
+        }
+        const int rc = ble_gatts_notify_custom(g_conn_handle, value_handle, om);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "notify failed rc=%d", rc);
+            if (sent_any) {
+                ble_gap_terminate(g_conn_handle, kHciRemoteUserTerm);
+            }
+            return false;
+        }
+        sent_any = true;
+    }
+    return true;
+}
 
 // ---------------------------------------------------------------- GATT access
 
@@ -92,17 +220,37 @@ int framesAccess(uint16_t conn_handle, uint16_t attr_handle,
     return 0;
 }
 
+int commandAckAccess(uint16_t conn_handle, uint16_t attr_handle,
+                     ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)arg;
+    g_command_ack_handle = attr_handle;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return 0;
+}
+
 int ackAccess(uint16_t conn_handle, uint16_t attr_handle,
               ble_gatt_access_ctxt *ctxt, void *arg)
 {
+    (void)conn_handle;
     (void)attr_handle;
     (void)arg;
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    // The relay owns the ring buffer; the band only needs to free acked frames.
-    // Wire this to the frame ring once it exists.
-    ESP_LOGI(TAG, "ack received (%u bytes)", static_cast<unsigned>(OS_MBUF_PKTLEN(ctxt->om)));
+
+    uint8_t chunk[256] = {};
+    uint16_t len = sizeof(chunk);
+    if (ble_hs_mbuf_to_flat(ctxt->om, chunk, sizeof(chunk), &len) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    if (g_ack_assembler.feed(chunk, len)) {
+        protocolHandleAck(g_ack_assembler.data(), g_ack_assembler.size());
+        g_ack_assembler.reset();
+    }
     return 0;
 }
 
@@ -169,6 +317,12 @@ int timeAccess(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
 
+    // The offset travels with the clock update, but it is still useful when
+    // another transport owns the clock for this boot. Apply it before the
+    // sync acceptance check so a rejected BLE time sample does not drop the
+    // relay's local offset.
+    timeZoneSetOffsetSeconds(offset_seconds);
+
     // Runs in the NimBLE host task. syncToServer rejects this sample when Wi-Fi
     // or SNTP already owns the clock for this boot.
     const Clock::Sync result = g_time->syncToServer(epoch_ms, 0, TimeSource::Ble);
@@ -177,8 +331,6 @@ int timeAccess(uint16_t conn_handle, uint16_t attr_handle,
                  static_cast<unsigned long long>(epoch_ms));
         return 0;
     }
-
-    timeZoneSetOffsetSeconds(offset_seconds);
     char label[16]{};
     timeZoneFormatOffset(label, sizeof(label));
     ESP_LOGI(TAG, "time write accepted (epoch=%llu, offset %ld s %s, delta %ld ms%s)",
@@ -186,6 +338,8 @@ int timeAccess(uint16_t conn_handle, uint16_t attr_handle,
              static_cast<long>(result.delta_ms), result.stepped ? ", stepped" : "");
     return 0;
 }
+
+void sendCommandAck(int32_t cmd_id, bool applied);
 
 int commandAccess(uint16_t conn_handle, uint16_t attr_handle,
                   ble_gatt_access_ctxt *ctxt, void *arg)
@@ -196,13 +350,20 @@ int commandAccess(uint16_t conn_handle, uint16_t attr_handle,
     if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    uint8_t buffer[192] = {};
-    uint16_t len = sizeof(buffer) - 1;
-    if (ble_hs_mbuf_to_flat(ctxt->om, buffer, sizeof(buffer) - 1, &len) != 0) {
+
+    uint8_t chunk[256] = {};
+    uint16_t len = sizeof(chunk);
+    if (ble_hs_mbuf_to_flat(ctxt->om, chunk, sizeof(chunk), &len) != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    buffer[len] = '\0';
-    ESP_LOGI(TAG, "command: %s", reinterpret_cast<const char *>(buffer));
+    if (g_command_assembler.feed(chunk, len)) {
+        const ProtocolCommandResult result =
+            protocolHandleCommand(g_command_assembler.data(), g_command_assembler.size());
+        g_command_assembler.reset();
+        if (result.cmd_id != 0) {
+            sendCommandAck(result.cmd_id, result.known);
+        }
+    }
     return 0;
 }
 
@@ -217,6 +378,12 @@ static const ble_uuid16_t kFramesUuidDef = BLE_UUID16_INIT(kFramesUuid);
 static const ble_uuid16_t kAckUuidDef = BLE_UUID16_INIT(kAckUuid);
 static const ble_uuid16_t kTimeUuidDef = BLE_UUID16_INIT(kTimeUuid);
 static const ble_uuid16_t kCommandUuidDef = BLE_UUID16_INIT(kCommandUuid);
+static const ble_uuid16_t kCommandAckUuidDef = BLE_UUID16_INIT(kCommandAckUuid);
+
+const ble_uuid16_t &serviceUuid()
+{
+    return kServiceUuidDef;
+}
 
 const ble_gatt_chr_def kCharacteristics[] = {
     {
@@ -238,6 +405,11 @@ const ble_gatt_chr_def kCharacteristics[] = {
         .uuid = &kCommandUuidDef.u,
         .access_cb = commandAccess,
         .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+    },
+    {
+        .uuid = &kCommandAckUuidDef.u,
+        .access_cb = commandAckAccess,
+        .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ,
     },
     {0},
 };
@@ -266,59 +438,39 @@ void sendFrame()
         ESP_LOGI(TAG, "frame skipped while Wi-Fi associates");
         return;
     }
-    if (!g_time->synced()) {
-        return;  // protocol §6.4: no frames before the clock is synced
+
+    char message[384]{};
+    const size_t len = protocolBuildFrame(message, sizeof(message), g_seq,
+                                          static_cast<uint32_t>(g_time->monoMs()));
+    if (len == 0) {
+        return;  // clock not synced yet, or the frame did not fit
     }
 
-    // The attribute table only exists after ble_gatts_start(), which runs after
-    // the sync callback, so resolve the value handle on first use.
-    if (g_frames_handle == 0) {
-        uint16_t def_handle = 0;
-        if (ble_gatts_find_chr(&kServiceUuidDef.u, &kFramesUuidDef.u, &def_handle,
-                               &g_frames_handle) != 0) {
-            ESP_LOGW(TAG, "frames characteristic not found");
-            return;
-        }
-    }
-
-    const uint32_t now_ms = static_cast<uint32_t>(g_time->monoMs());
-    const SensorData snap = g_store->snapshot();
-    const bool hr_ok = SensorStore::hrFresh(snap.hr, now_ms, kHrMaxAgeMs);
-
-    Text activity(96);
-    if (hr_ok) {
-        activity.add("\"hr\":%u", static_cast<unsigned>(snap.hr.reading.bpm));
-    }
-    if (snap.battery.percent >= 0) {
-        activity.add("%s\"battery\":%d", activity.size() > 0 ? "," : "",
-                     static_cast<int>(snap.battery.percent));
-    }
-
-    Text message(256);
-    message.add("{\"type\":\"frames\",\"boot_id\":%llu,\"frames\":[",
-                static_cast<unsigned long long>(g_time->bootId()));
-    message.add("{\"seq\":%lu,\"ts\":%llu,\"dur\":%u,\"v\":2",
-                static_cast<unsigned long>(g_seq),
-                static_cast<unsigned long long>(g_time->epochMs()), kFrameWindowMs);
-    if (activity.size() > 0) {
-        message.add(",\"activity\":{%s}", activity.c_str());
-    }
-    message.add("}]}");
-
-    os_mbuf *om = ble_hs_mbuf_from_flat(message.c_str(), static_cast<uint16_t>(message.size()));
-    if (om == nullptr) {
-        ESP_LOGW(TAG, "notify: no mbuf");
-        return;
-    }
-    const int rc = ble_gatts_notify_custom(g_conn_handle, g_frames_handle, om);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "notify failed rc=%d", rc);
+    if (!notifyMessage(kFramesUuidDef, g_frames_handle, message, len)) {
         return;
     }
 
+    protocolFrameSent(g_seq);
     ESP_LOGI(TAG, "frame %lu sent (%u bytes)", static_cast<unsigned long>(g_seq),
-             static_cast<unsigned>(message.size()));
+             static_cast<unsigned>(len));
     ++g_seq;
+}
+
+void sendCommandAck(int32_t cmd_id, bool applied)
+{
+    char message[96]{};
+    const int written = std::snprintf(message, sizeof(message),
+                                      "{\"type\":\"command_ack\",\"cmd_id\":%ld,\"status\":\"%s\"}",
+                                      static_cast<long>(cmd_id), applied ? "applied" : "ignored");
+    if (written <= 0) {
+        return;
+    }
+    const size_t len = static_cast<size_t>(written) < sizeof(message)
+                           ? static_cast<size_t>(written)
+                           : sizeof(message) - 1;
+    (void)notifyMessage(kCommandAckUuidDef, g_command_ack_handle, message, len);
+    ESP_LOGI(TAG, "command_ack id=%ld %s", static_cast<long>(cmd_id),
+             applied ? "applied" : "ignored");
 }
 
 void frameTask(void *arg)
@@ -340,6 +492,7 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
                 g_conn_handle = event->connect.conn_handle;
+                resetAssemblers();
                 uiStatusSetBt(LinkState::Up);
                 ESP_LOGI(TAG, "relay connected; waiting for the time characteristic");
             } else {
@@ -352,6 +505,8 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGW(TAG, "relay disconnected, reason=%d", event->disconnect.reason);
             g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            resetAssemblers();
+            protocolRequestLinkLost();
             uiStatusSetBt(LinkState::Standby);
             startAdvertising();
             break;
@@ -481,6 +636,11 @@ esp_err_t bleStart(TimeBase &time, SensorStore &store)
     ESP_LOGI(TAG, "BLE relay starting (name \"%s\")", net_cfg::kBleDeviceName);
     g_started = true;
     return ESP_OK;
+}
+
+bool bleRelayConnected()
+{
+    return g_conn_handle != BLE_HS_CONN_HANDLE_NONE;
 }
 
 void blePauseAdvertising()

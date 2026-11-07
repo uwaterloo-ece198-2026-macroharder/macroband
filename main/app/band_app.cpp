@@ -1,5 +1,10 @@
 #include "app/band_app.hpp"
 
+#include "app/band_protocol.hpp"
+#include "app/ble_service.hpp"
+#include "app/fitness_zone.hpp"
+#include "app/sensor_state.hpp"
+#include "app/ui_status.hpp"
 #include "config/band_config.hpp"
 #include "config/ui_config.hpp"
 #include "esp_log.h"
@@ -30,6 +35,8 @@ const char *screenName(UiScreen screen)
         case UiScreen::Settings: return "settings";
         case UiScreen::About: return "about";
         case UiScreen::Diagnostics: return "diagnostics";
+        case UiScreen::Rpe: return "rpe";
+        case UiScreen::Call: return "call";
     }
     return "?";
 }
@@ -48,7 +55,7 @@ static_assert(kUiChordWindowMs == kButtonChordWindowMs,
 
 esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
                         BandUiState &ui_state, StatusLeds &leds, ButtonManager &buttons,
-                        TimeBase &time)
+                        TimeBase &time, SensorStore &sensors)
 {
     events_ = &events;
     cue_ = &cue;
@@ -57,6 +64,7 @@ esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
     leds_ = &leds;
     buttons_ = &buttons;
     time_ = &time;
+    sensors_ = &sensors;
 
     ui_ = UiState{};
     ui_.last_input_ms = nowMs();
@@ -98,8 +106,32 @@ void BandApp::run()
             handle(ev);
         }
 
-        if (uiTick(ui_, nowMs(), ui_cfg::kSleepTimeoutMs)) {
-            ESP_LOGI(TAG, "idle, screen blanked");
+        const uint32_t now = nowMs();
+        const uint8_t tick_flags = uiTick(ui_, now, ui_cfg::kSleepTimeoutMs);
+        if ((tick_flags & kUiTickDim) != 0) {
+            ESP_LOGI(TAG, "idle, screen dimmed");
+        }
+        if ((tick_flags & kUiTickSleep) != 0) {
+            ESP_LOGI(TAG, "idle, panel off");
+        }
+        if ((tick_flags & kUiTickRequestFailed) != 0) {
+            ESP_LOGW(TAG, "request not acknowledged");
+            // The request is no longer on screen; do not let a stale one ride a
+            // much later frame.
+            protocolCancelRequest();
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::SendFailed);
+            }
+        }
+        if ((tick_flags & kUiTickRequestDone) != 0) {
+            ESP_LOGI(TAG, "request acknowledged, screen returns");
+        }
+
+        // Alert producers run at 2 Hz: fast enough for HR/link changes, far
+        // slower than the composer's 5 Hz pass.
+        if ((now - last_poll_ms_) >= 500) {
+            last_poll_ms_ = now;
+            pollConditions(now);
         }
 
         syncUiState();
@@ -108,7 +140,7 @@ void BandApp::run()
             cue_->tick();
         }
 
-        serviceLedTest(nowMs());
+        serviceLedTest(now);
     }
 }
 
@@ -117,6 +149,11 @@ void BandApp::handle(const AppEvent &ev)
     if (ev.type == AppEventType::SensorIrq) {
         ESP_LOGI(TAG, "sensor irq %s at %lu ms", bnoSourceName(ev.source),
                  static_cast<unsigned long>(ev.timestamp_ms));
+        return;
+    }
+
+    if (ev.type == AppEventType::Protocol) {
+        handleProtocol(ev.source);
         return;
     }
 
@@ -136,13 +173,33 @@ void BandApp::handle(const AppEvent &ev)
     }
 
     const UiScreen before = uiScreen(ui_);
-    dispatch(uiHandle(ui_, UiInput{kind, ev.source, ev.timestamp_ms}));
+    const UiAlert before_alert = ui_.alert;
+    const UiAction action = uiHandle(ui_, UiInput{kind, ev.source, ev.timestamp_ms});
+    if (action == UiAction::DismissAlert && before_alert != UiAlert::None) {
+        latchAlertDismissed(before_alert);
+    }
+    dispatch(action);
     syncUiState();
 
     // Navigation is silent on purpose; the screen is the feedback. Log the
     // transition so a display-less bring-up can still follow the stack.
     if (uiScreen(ui_) != before) {
         ESP_LOGI(TAG, "screen %s", screenName(uiScreen(ui_)));
+    }
+}
+
+void BandApp::latchAlertDismissed(UiAlert alert)
+{
+    // The participant dismissed a live condition; keep it quiet until the
+    // condition clears rather than letting the 2 Hz producer bring it back.
+    switch (alert) {
+        case UiAlert::AboveZone: above_zone_dismissed_ = true; break;
+        case UiAlert::LinkLost: link_lost_dismissed_ = true; break;
+        case UiAlert::SignalWeak: signal_weak_dismissed_ = true; break;
+        case UiAlert::LowBattery:
+        case UiAlert::Assignment:
+        case UiAlert::None:
+            break;
     }
 }
 
@@ -156,13 +213,37 @@ void BandApp::dispatch(UiAction action)
             ESP_LOGI(TAG, "screen %s", ui_.locked ? "locked" : "unlocked");
             break;
         case UiAction::ToggleResting:
-            // Local flag only; the upload is a placeholder until M5.
+            protocolSetResting(ui_.resting);
             ESP_LOGI(TAG, "resting %s", ui_.resting ? "on" : "off");
             break;
         case UiAction::CallInstructor:
-            ESP_LOGI(TAG, "call instructor (placeholder, no link)");
+        case UiAction::UrgentRequest: {
+            const bool urgent = action == UiAction::UrgentRequest;
+            if (!bleRelayConnected()) {
+                uiRequestFailed(ui_, nowMs());
+                if (cue_ != nullptr) {
+                    cue_->play(CueKind::SendFailed);
+                }
+                ESP_LOGW(TAG, "%s request failed: no relay", urgent ? "urgent" : "call");
+            } else {
+                protocolQueueRequest(urgent);
+                ESP_LOGI(TAG, "%s request sent", urgent ? "urgent" : "call");
+            }
+            break;
+        }
+        case UiAction::CancelRequest:
+            protocolCancelRequest();
+            ESP_LOGI(TAG, "request cancelled");
+            break;
+        case UiAction::SaveRpe:
+            protocolSetRpe(ui_.rpe_value);
+            ESP_LOGI(TAG, "rpe saved: %u", static_cast<unsigned>(ui_.rpe_value));
+            break;
+        case UiAction::DismissAlert:
+            ESP_LOGI(TAG, "alert dismissed");
             break;
         case UiAction::Cancel:
+            protocolCancelRequest();
             ESP_LOGI(TAG, "cancel -> home");
             break;
         case UiAction::ToggleBuzzer:
@@ -180,6 +261,143 @@ void BandApp::dispatch(UiAction action)
             break;
         case UiAction::None:
             break;
+    }
+}
+
+void BandApp::handleProtocol(uint8_t notice)
+{
+    const uint32_t now = nowMs();
+    switch (static_cast<ProtocolNotice>(notice)) {
+        case ProtocolNotice::Assignment:
+            uiRaiseAlert(ui_, UiAlert::Assignment, now);
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::Assignment);
+            }
+            ESP_LOGI(TAG, "new assignment");
+            break;
+        case ProtocolNotice::Zone:
+            break;
+        case ProtocolNotice::CueOverZone:
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::OverZone);
+            }
+            break;
+        case ProtocolNotice::CueAssignment:
+            uiRaiseAlert(ui_, UiAlert::Assignment, now);
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::Assignment);
+            }
+            break;
+        case ProtocolNotice::CueEaseOff:
+            uiClearAlert(ui_, UiAlert::AboveZone);
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::EaseOff);
+            }
+            break;
+        case ProtocolNotice::RequestAcked:
+            uiRequestAcknowledged(ui_, now);
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::CallAck);
+            }
+            ESP_LOGI(TAG, "request delivered");
+            break;
+    }
+}
+
+// Alert producers. The UI model only owns priority and dismissal; the app
+// decides when a condition exists and clears it with hysteresis.
+void BandApp::pollConditions(uint32_t now_ms)
+{
+    const SensorData data = sensors_ != nullptr ? sensors_->snapshot() : SensorData{};
+    const UiStatus status = uiStatusSnapshot();
+
+    // HR zone: the condition has to hold briefly before it takes over the
+    // screen. The cue engine applies the 30 s / capped-repeat limit itself, so
+    // calling it every poll while above zone produces the intended repeats.
+    const ZoneState zone = zoneState(status, data.hr, now_ms);
+    if (zone == ZoneState::Above) {
+        if (above_zone_ms_ == 0) {
+            above_zone_ms_ = now_ms;
+        }
+        in_zone_ms_ = 0;
+        if ((now_ms - above_zone_ms_) >= ui_cfg::kAboveZoneHoldMs) {
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::OverZone);
+            }
+            if (!above_zone_dismissed_) {
+                uiRaiseAlert(ui_, UiAlert::AboveZone, now_ms);
+            }
+        }
+    } else {
+        if (above_zone_ms_ != 0) {
+            if (in_zone_ms_ == 0) {
+                in_zone_ms_ = now_ms;
+            } else if ((now_ms - in_zone_ms_) >= 1000) {
+                above_zone_ms_ = 0;
+                in_zone_ms_ = 0;
+                above_zone_dismissed_ = false;
+                uiClearAlert(ui_, UiAlert::AboveZone);
+                if (cue_ != nullptr) {
+                    cue_->resetOverZone();
+                }
+            }
+        } else {
+            above_zone_dismissed_ = false;
+        }
+    }
+
+    // Link lost: frames upload over BLE, so the alert follows the relay link,
+    // not Wi-Fi (Wi-Fi only supplies time). It also only fires after a relay
+    // actually existed, so a relay-only boot does not greet the participant
+    // with a connection alert.
+    const bool link_up = status.btUp();
+    if (link_up) {
+        had_link_ = true;
+        link_lost_ms_ = 0;
+        link_lost_dismissed_ = false;
+        uiClearAlert(ui_, UiAlert::LinkLost);
+    } else if (had_link_) {
+        if (link_lost_ms_ == 0) {
+            link_lost_ms_ = now_ms;
+        } else if ((now_ms - link_lost_ms_) >= ui_cfg::kLinkLostHoldMs &&
+                   !link_lost_dismissed_) {
+            uiRaiseAlert(ui_, UiAlert::LinkLost, now_ms);
+        }
+    }
+
+    // Low battery: latch until the cell recovers above 25 % so dismissing the
+    // alert does not immediately bring it back.
+    if (data.battery.percent >= 0 && data.battery.percent <= 20) {
+        if (!low_battery_raised_) {
+            uiRaiseAlert(ui_, UiAlert::LowBattery, now_ms);
+            // A higher-priority alert may still own the screen. Do not latch
+            // this one until it is actually visible, so it can follow later.
+            if (ui_.alert == UiAlert::LowBattery) {
+                low_battery_raised_ = true;
+                if (cue_ != nullptr) {
+                    cue_->play(CueKind::LowBattery);
+                }
+            }
+        }
+    } else if (data.battery.percent > 25) {
+        low_battery_raised_ = false;
+    }
+
+    // Signal quality: weak contact has to persist briefly before it replaces the
+    // screen; a good reading clears it again.
+    const bool weak = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs) &&
+                      data.hr.reading.contact == ContactState::Weak;
+    if (weak) {
+        if (weak_ms_ == 0) {
+            weak_ms_ = now_ms;
+        } else if ((now_ms - weak_ms_) >= ui_cfg::kSignalWeakHoldMs &&
+                   !signal_weak_dismissed_) {
+            uiRaiseAlert(ui_, UiAlert::SignalWeak, now_ms);
+        }
+    } else {
+        weak_ms_ = 0;
+        signal_weak_dismissed_ = false;
+        uiClearAlert(ui_, UiAlert::SignalWeak);
     }
 }
 
@@ -247,9 +465,16 @@ void BandApp::syncUiState()
     ui_state_->list_top = ui_.list_top[slot];
     ui_state_->diag_page = ui_.diag_page;
     ui_state_->led_pattern = ui_.led_pattern;
+    ui_state_->request_kind = static_cast<uint8_t>(ui_.request_kind);
+    ui_state_->request_state = static_cast<uint8_t>(ui_.request_state);
+    ui_state_->request_ms = ui_.request_ms;
+    ui_state_->rpe_draft = ui_.rpe_draft;
+    ui_state_->alert = static_cast<uint8_t>(ui_.alert);
     ui_state_->asleep = ui_.asleep;
+    ui_state_->dimmed = ui_.dimmed;
     ui_state_->locked = ui_.locked;
     ui_state_->buzzer_on = ui_.buzzer_on;
+    ui_state_->resting = ui_.resting;
 
     // The longest hold drives the one progress bar, so a chord shows a single
     // growing bar instead of two overlapping ones.

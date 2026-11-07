@@ -14,7 +14,9 @@ enum class CueKind : uint8_t {
     Assignment,
     EaseOff,
     LowBattery,
-    Tick,  // hold threshold reached; buzzer only, no LEDs
+    CallAck,      // server acked the frame carrying a request (delivery)
+    SendFailed,   // request or upload could not be delivered
+    Tick,         // hold threshold reached; buzzer only, no LEDs
 };
 
 class CueEngine {
@@ -30,6 +32,11 @@ public:
     void tick();
     void stop();
     bool active() const { return pattern_ != nullptr; }
+
+    // Over-zone cues are rate limited (at most once per 30 s, capped repeats).
+    // The app calls this when the participant is back in or below the zone so
+    // the next excursion can cue again.
+    void resetOverZone();
 
     // Participant-facing mute for operation sounds (Settings). Safety cues
     // (over-zone, low battery) stay audible: their volume is not the
@@ -51,6 +58,8 @@ private:
     size_t pattern_len_ = 0;
     size_t pattern_index_ = 0;
     uint32_t next_step_ms_ = 0;
+    uint32_t last_over_zone_ms_ = 0;
+    uint8_t over_zone_repeats_ = 0;
 };
 
 }  // namespace band

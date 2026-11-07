@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "app/band_app.cpp"
+        "app/band_protocol.cpp"
         "app/ble_service.cpp"
         "app/net_task.cpp"
         "app/screen.cpp"

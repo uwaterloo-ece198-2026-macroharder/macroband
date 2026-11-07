@@ -14,11 +14,13 @@
 
 namespace band {
 
+class SensorStore;
+
 class BandApp {
 public:
     esp_err_t init(AppEventBus &events, CueEngine &cue, Battery &battery,
                    BandUiState &ui_state, StatusLeds &leds, ButtonManager &buttons,
-                   TimeBase &time);
+                   TimeBase &time, SensorStore &sensors);
     esp_err_t start(UBaseType_t priority = 5, uint32_t stack_bytes = 4096);
 
 private:
@@ -26,6 +28,9 @@ private:
     void run();
     void handle(const AppEvent &ev);
     void dispatch(UiAction action);
+    void handleProtocol(uint8_t notice);
+    void pollConditions(uint32_t now_ms);
+    void latchAlertDismissed(UiAlert alert);
     void syncUiState();
     // Diagnostics LED test: a bring-up aid that drives the LEDs directly while
     // the Diagnostics -> LED page is open and no cue owns them.
@@ -38,11 +43,27 @@ private:
     StatusLeds *leds_ = nullptr;
     ButtonManager *buttons_ = nullptr;
     TimeBase *time_ = nullptr;
+    SensorStore *sensors_ = nullptr;
     UiState ui_{};
 
     bool led_test_ = false;
     bool led_on_ = false;
     uint32_t led_step_ms_ = 0;
+
+    // Condition producers for the full-screen alerts. Each one has hysteresis
+    // so a single noisy sample cannot flash the panel.
+    uint32_t last_poll_ms_ = 0;
+    bool had_link_ = false;
+    uint32_t link_lost_ms_ = 0;
+    uint32_t above_zone_ms_ = 0;
+    uint32_t in_zone_ms_ = 0;
+    uint32_t weak_ms_ = 0;
+    bool low_battery_raised_ = false;
+    // A dismissed condition alert stays dismissed until the condition clears,
+    // otherwise the 2 Hz producer would bring it straight back.
+    bool above_zone_dismissed_ = false;
+    bool link_lost_dismissed_ = false;
+    bool signal_weak_dismissed_ = false;
 };
 
 }  // namespace band

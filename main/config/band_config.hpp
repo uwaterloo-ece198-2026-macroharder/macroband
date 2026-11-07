@@ -105,6 +105,8 @@ inline constexpr uint32_t kIrqStatsLogMs = 10000;
 inline constexpr uint32_t kSensorLoopTickMs = 40;
 inline constexpr uint32_t kSensorIrqFallbackMs = 30;
 inline constexpr bool kBuzzerPassive = true;  // working hardware uses a passive piezo + LEDC tone
-inline constexpr uint32_t kBuzzerFreqHz = 2700;
+// Spec §8 proposes a lower pitch (~2 kHz): older adults often lose the high
+// end, and the passive piezo has no volume control.
+inline constexpr uint32_t kBuzzerFreqHz = 2000;
 
 }  // namespace band

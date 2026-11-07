@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/fitness_zone.hpp"
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/band_config.hpp"
@@ -219,8 +220,18 @@ void writeRows(UiFrame &frame, const RowList &rows, uint8_t index, uint8_t top)
 // Home
 // ---------------------------------------------------------------------------
 
-void composeHeartRate(UiFrame &frame, const SensorData &data, uint32_t now_ms, bool ppg_ready)
+void composeHeartRate(UiFrame &frame, const SensorData &data, const UiStatus &status,
+                      const BandUiState &ui, uint32_t now_ms, bool ppg_ready)
 {
+    // The task line always names the assignment, or the deliberate rest flag.
+    if (status.hasAssignment()) {
+        std::snprintf(frame.task, sizeof(frame.task), "%.16s", status.assignment);
+    } else if (ui.resting) {
+        std::snprintf(frame.task, sizeof(frame.task), "RESTING");
+    } else {
+        std::snprintf(frame.task, sizeof(frame.task), "No assignment");
+    }
+
     if (!ppg_ready) {
         std::snprintf(frame.main, sizeof(frame.main), "Sensor offline");
         std::snprintf(frame.task, sizeof(frame.task), "Check strap");
@@ -228,30 +239,62 @@ void composeHeartRate(UiFrame &frame, const SensorData &data, uint32_t now_ms, b
     }
 
     const bool fresh = freshFor(data.hr.updated_ms, now_ms, kHrMaxAgeMs);
-    if (SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs)) {
-        std::snprintf(frame.main, sizeof(frame.main), "%u bpm     --",
-                      static_cast<unsigned>(data.hr.reading.bpm));
+    const bool good = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs) &&
+                      data.hr.reading.contact == ContactState::Good;
+    if (good) {
+        const ZoneState zone = zoneState(status, data.hr, now_ms);
+        if (zone != ZoneState::Unknown) {
+            std::snprintf(frame.main, sizeof(frame.main), "%u bpm\n%s%s",
+                          static_cast<unsigned>(data.hr.reading.bpm), zoneArrow(zone),
+                          zoneWord(zone));
+        } else {
+            // No server zone yet: show the value, keep the zone slot as `--`.
+            std::snprintf(frame.main, sizeof(frame.main), "%u bpm  %s",
+                          static_cast<unsigned>(data.hr.reading.bpm),
+                          ui_cfg::kUnknownNumber);
+        }
     } else if (fresh && data.hr.reading.contact == ContactState::Weak) {
         std::snprintf(frame.main, sizeof(frame.main), "Signal weak");
     } else {
-        std::snprintf(frame.main, sizeof(frame.main), "-- bpm     --");
+        std::snprintf(frame.main, sizeof(frame.main), "-- bpm  %s", ui_cfg::kUnknownNumber);
     }
-    std::snprintf(frame.task, sizeof(frame.task), "No assignment");
 }
 
-void composeAssignment(UiFrame &frame)
+void composeAssignment(UiFrame &frame, const UiStatus &status, const BandUiState &ui)
 {
-    std::snprintf(frame.main, sizeof(frame.main), "No assignment");
-    std::snprintf(frame.task, sizeof(frame.task), "Waiting");
+    if (!status.hasAssignment()) {
+        if (ui.resting) {
+            std::snprintf(frame.main, sizeof(frame.main), "Resting\nSession paused");
+            std::snprintf(frame.task, sizeof(frame.task), "RESTING");
+        } else {
+            std::snprintf(frame.main, sizeof(frame.main), "No assignment");
+            std::snprintf(frame.task, sizeof(frame.task), "Waiting");
+        }
+        return;
+    }
+
+    std::snprintf(frame.main, sizeof(frame.main), "%.16s", status.assignment);
+    if (status.target_reps != 0) {
+        std::snprintf(frame.task, sizeof(frame.task), "Target %u reps",
+                      static_cast<unsigned>(status.target_reps));
+    } else {
+        std::snprintf(frame.task, sizeof(frame.task), "In progress");
+    }
 }
 
-void composeReps(UiFrame &frame)
+void composeReps(UiFrame &frame, const UiStatus &status)
 {
-    std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracking");
-    std::snprintf(frame.task, sizeof(frame.task), "No session");
+    if (status.hasAssignment()) {
+        std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracking");
+        std::snprintf(frame.task, sizeof(frame.task), "%.16s", status.assignment);
+    } else {
+        std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracking");
+        std::snprintf(frame.task, sizeof(frame.task), "No session");
+    }
 }
 
-void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &status)
+void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &status,
+                       uint32_t now_ms)
 {
     char battery[8]{};
     char band[12]{};
@@ -265,26 +308,149 @@ void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &s
     std::snprintf(frame.main, sizeof(frame.main), "%s\nP %.5s  BT%c Wi%c\nBAT %s", band,
                   participant, status.btUp() ? '+' : '-', status.wifiUp() ? '+' : '-',
                   battery);
-    std::snprintf(frame.task, sizeof(frame.task), "HR signal: --");
+    const bool fresh = freshFor(data.hr.updated_ms, now_ms, kHrMaxAgeMs);
+    std::snprintf(frame.task, sizeof(frame.task), "HR signal: %s",
+                  fresh ? contactName(data.hr.reading.contact) : ui_cfg::kUnknownNumber);
 }
 
 void composeHome(UiFrame &frame, const SensorData &data, const UiStatus &status,
-                 uint32_t now_ms, bool ppg_ready, uint8_t page)
+                 const BandUiState &ui, uint32_t now_ms, bool ppg_ready, uint8_t page)
 {
     setHint(frame, ui_cfg::kHintHome);
 
     switch (page % ui_cfg::kHomePageCount) {
         case 0:
-            composeHeartRate(frame, data, now_ms, ppg_ready);
+            composeHeartRate(frame, data, status, ui, now_ms, ppg_ready);
             break;
         case 1:
-            composeAssignment(frame);
+            composeAssignment(frame, status, ui);
             break;
         case 2:
-            composeReps(frame);
+            composeReps(frame, status);
             break;
         default:
-            composeStatusPage(frame, data, status);
+            composeStatusPage(frame, data, status, now_ms);
+            break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporary screens (RPE, call/urgent)
+// ---------------------------------------------------------------------------
+
+const char *rpeWord(uint8_t value)
+{
+    static constexpr const char *kWords[ui_cfg::kRpeMax + 1] = {
+        "",           "Very light", "Light",           "Easy",
+        "Steady",     "Moderate",   "Somewhat hard",   "Hard",
+        "Very hard",  "Very very hard", "Max",
+    };
+    return value <= ui_cfg::kRpeMax ? kWords[value] : ui_cfg::kUnknownNumber;
+}
+
+void composeRpe(UiFrame &frame, const BandUiState &ui)
+{
+    std::snprintf(frame.main, sizeof(frame.main), "%u\n%s",
+                  static_cast<unsigned>(ui.rpe_draft), rpeWord(ui.rpe_draft));
+    std::snprintf(frame.task, sizeof(frame.task), "# Rate effort");
+    setHint(frame, ui_cfg::kHintRpe);
+}
+
+void composeCall(UiFrame &frame, const BandUiState &ui, uint32_t now_ms)
+{
+    const bool urgent = ui.request_kind == static_cast<uint8_t>(UiRequestKind::Urgent);
+    std::snprintf(frame.task, sizeof(frame.task), urgent ? "# Urgent" : "# Call");
+
+    switch (static_cast<UiRequestState>(ui.request_state)) {
+        case UiRequestState::Confirm:
+            std::snprintf(frame.main, sizeof(frame.main), "%s\nO to send\n< to cancel",
+                          urgent ? "Urgent help?" : "Call instructor?");
+            setHint(frame, ui_cfg::kHintCallConfirm);
+            break;
+        case UiRequestState::Sent:
+            if ((now_ms - ui.request_ms) < ui_cfg::kUndoWindowMs) {
+                std::snprintf(frame.main, sizeof(frame.main), "Request sent\n< to undo");
+            } else {
+                std::snprintf(frame.main, sizeof(frame.main), "Request sent\nWaiting...");
+            }
+            setHint(frame, ui_cfg::kHintCallSent);
+            break;
+        case UiRequestState::Acknowledged:
+            // The server ack confirms delivery to the server, not that a human
+            // saw it. Keep the copy honest until a real instructor ack exists.
+            std::snprintf(frame.main, sizeof(frame.main), urgent ? "Urgent sent\nDelivered"
+                                                                 : "Request sent\nDelivered");
+            setHint(frame, ui_cfg::kHintCallDone);
+            break;
+        case UiRequestState::Failed:
+            std::snprintf(frame.main, sizeof(frame.main), "Failed\nNo link");
+            setHint(frame, ui_cfg::kHintCallFailed);
+            break;
+        case UiRequestState::Idle:
+            std::snprintf(frame.main, sizeof(frame.main), "Ready");
+            setHint(frame, ui_cfg::kHintCallConfirm);
+            break;
+    }
+}
+
+// Full-screen inverted alert. The alert itself owns the body; the normal screen
+// resumes as soon as it is dismissed or its condition clears.
+void composeAlert(UiFrame &frame, const BandUiState &ui, const SensorData &data,
+                  const UiStatus &status, uint32_t now_ms)
+{
+    frame.inverted = true;
+    setHint(frame, ui_cfg::kHintAlert);
+
+    switch (static_cast<UiAlert>(ui.alert)) {
+        case UiAlert::Assignment:
+            std::snprintf(frame.task, sizeof(frame.task), "# New assignment");
+            if (status.hasAssignment()) {
+                if (status.target_reps != 0) {
+                    std::snprintf(frame.main, sizeof(frame.main), "%.16s\n%u reps",
+                                  status.assignment,
+                                  static_cast<unsigned>(status.target_reps));
+                } else {
+                    std::snprintf(frame.main, sizeof(frame.main), "%.16s", status.assignment);
+                }
+            } else {
+                std::snprintf(frame.main, sizeof(frame.main), "New assignment");
+            }
+            break;
+
+        case UiAlert::AboveZone: {
+            const bool fresh = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs);
+            if (fresh) {
+                std::snprintf(frame.main, sizeof(frame.main), "Slow down\n%u bpm",
+                              static_cast<unsigned>(data.hr.reading.bpm));
+            } else {
+                std::snprintf(frame.main, sizeof(frame.main), "Slow down\n%s bpm",
+                              ui_cfg::kUnknownNumber);
+            }
+            std::snprintf(frame.task, sizeof(frame.task), "Above zone");
+            break;
+        }
+
+        case UiAlert::LinkLost:
+            std::snprintf(frame.main, sizeof(frame.main), "No link\nBuffering data");
+            std::snprintf(frame.task, sizeof(frame.task), "Check phone");
+            break;
+
+        case UiAlert::LowBattery:
+            if (data.battery.percent >= 0) {
+                std::snprintf(frame.main, sizeof(frame.main), "Low battery\n%d%%",
+                              static_cast<int>(data.battery.percent));
+            } else {
+                std::snprintf(frame.main, sizeof(frame.main), "Low battery");
+            }
+            std::snprintf(frame.task, sizeof(frame.task), "Charge soon");
+            break;
+
+        case UiAlert::SignalWeak:
+            std::snprintf(frame.main, sizeof(frame.main), "Signal weak\nRe-seat sensor");
+            std::snprintf(frame.task, sizeof(frame.task), "Poor contact");
+            break;
+
+        case UiAlert::None:
             break;
     }
 }
@@ -463,9 +629,15 @@ void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &stat
     char battery[8]{};
     char clock[8]{};
     char zone[16]{};
+    char ack[12]{};
     formatBattery(battery, sizeof(battery), data.battery);
     formatClock(clock, sizeof(clock), epoch_ms);
     timeZoneFormatOffset(zone, sizeof(zone));
+    if (status.last_ack_seq >= 0) {
+        std::snprintf(ack, sizeof(ack), "%ld", static_cast<long>(status.last_ack_seq));
+    } else {
+        std::snprintf(ack, sizeof(ack), "%s", ui_cfg::kUnknownNumber);
+    }
 
     addValueRow(rows, "BAT", battery);
     addValueRow(rows, "BLE", status.btUp() ? "+" : "-");
@@ -473,6 +645,7 @@ void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &stat
     addValueRow(rows, "Clock", clock);
     addValueRow(rows, "CLK Src", timeSourceName(source));
     addValueRow(rows, "TZ", zone);
+    addValueRow(rows, "ACK", ack);
 }
 
 void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData &data,
@@ -525,10 +698,11 @@ void composeScreen(void *ctx, UiFrame &frame)
         return;
     }
 
-    // Asleep: leave every region empty so the driver clears the labels once.
-    // Waking repaints because the composed content differs again. Real dim and
-    // panel-off are M4; M1 only blanks the frame.
+    // Asleep: turn the panel off and leave every region empty so the labels
+    // clear once. Waking repaints because the composed content differs again.
     if (screen->ui->asleep) {
+        frame.asleep = true;
+        frame.dim = true;
         return;
     }
 
@@ -542,12 +716,20 @@ void composeScreen(void *ctx, UiFrame &frame)
 
     // The driver draws the bar over the hint line while a button is held.
     frame.hold_percent = ui.hold_percent;
+    frame.dim = ui.dimmed;
 
     composeStatusBar(frame, data, status, epoch_ms, screen->time != nullptr, now);
 
+    // An alert owns the whole body and inverts the frame. It outranks every
+    // normal screen until O dismisses it or its condition clears.
+    if (ui.alert != static_cast<uint8_t>(UiAlert::None)) {
+        composeAlert(frame, ui, data, status, now);
+        return;
+    }
+
     switch (static_cast<UiScreen>(ui.screen)) {
         case UiScreen::Home:
-            composeHome(frame, data, status, now, screen->ppg_ready, ui.home_page);
+            composeHome(frame, data, status, ui, now, screen->ppg_ready, ui.home_page);
             break;
         case UiScreen::Menu:
             composeMenu(frame, ui);
@@ -564,6 +746,12 @@ void composeScreen(void *ctx, UiFrame &frame)
         case UiScreen::Diagnostics:
             composeDiagnostics(frame, ui, data, status, now, epoch_ms, time_source,
                                screen->imu_ready, screen->ppg_ready);
+            break;
+        case UiScreen::Rpe:
+            composeRpe(frame, ui);
+            break;
+        case UiScreen::Call:
+            composeCall(frame, ui, now);
             break;
     }
 }

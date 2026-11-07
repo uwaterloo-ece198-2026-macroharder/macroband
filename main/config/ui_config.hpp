@@ -13,9 +13,24 @@ inline constexpr uint8_t kButtonOk = 2;      // O
 
 inline constexpr uint8_t kHomePageCount = 4;
 
-// Idle time before the frame blanks. M1 only clears the frame; real dim/panel
-// off is M4.
+// Idle time before the panel dims, then blanks. Dim keeps the composed screen
+// readable at low contrast; sleep turns the panel off until the next press.
+inline constexpr uint32_t kDimTimeoutMs = 20000;
 inline constexpr uint32_t kSleepTimeoutMs = 30000;
+
+// Temporary-screen timings. A request can be taken back for this long after it
+// was sent, a delivered request keeps its confirmation on screen for a short
+// dwell, and an unacknowledged request fails after the timeout.
+inline constexpr uint32_t kUndoWindowMs = 5000;
+inline constexpr uint32_t kAckDwellMs = 3000;
+inline constexpr uint32_t kRequestTimeoutMs = 10000;
+
+// Alerts. Above-zone and link-lost conditions have to hold for a moment before
+// the full-screen alert replaces the current screen, so a single noisy sample
+// does not flash the whole panel.
+inline constexpr uint32_t kAboveZoneHoldMs = 2000;
+inline constexpr uint32_t kLinkLostHoldMs = 10000;
+inline constexpr uint32_t kSignalWeakHoldMs = 3000;
 
 // 128 px / 8 px per UNSCII glyph. Every line, including hint copy, stays inside
 // this so LVGL never clips a value away from its label.
@@ -42,6 +57,13 @@ inline constexpr HintSet kHintHome{"V:PG", "O:MENU", "<:PG"};
 inline constexpr HintSet kHintList{"V:DN", "O:OK", "<:BK"};
 inline constexpr HintSet kHintAbout{"", "", "<:Bk"};
 inline constexpr HintSet kHintDiag{"V:DN", "O:PG", "<:BK"};
+inline constexpr HintSet kHintRpe{"V:+", "O:OK", "<:-"};
+inline constexpr HintSet kHintAlert{"", "O:OK", ""};
+// Call copy is state-specific: confirmation and retry share the centre slot.
+inline constexpr HintSet kHintCallConfirm{"", "O:SEND", "<:BK"};
+inline constexpr HintSet kHintCallSent{"", "", "<:BK"};
+inline constexpr HintSet kHintCallDone{"", "O:OK", ""};
+inline constexpr HintSet kHintCallFailed{"", "O:SEND", "<:BK"};
 
 // Placeholder tokens for values without a producer. The interaction spec asks
 // for a rendered placeholder, never a blank field.
@@ -74,6 +96,11 @@ inline constexpr int16_t kStatusBatteryX = 96;
 inline constexpr int16_t kStatusBatteryWidth = 32;
 inline constexpr int16_t kStatusSlotGap = 4;
 inline constexpr int16_t kHintBarHeight = 8;
+
+// RPE scale adopted for the band (spec §6.3): one to ten with a short word.
+inline constexpr uint8_t kRpeMin = 1;
+inline constexpr uint8_t kRpeMax = 10;
+inline constexpr uint8_t kRpeDefault = 5;
 
 // The held-button bar stays hidden for the first fifth of the long-press
 // threshold (1.5 s), i.e. 300 ms, so a quick tap never flashes it.

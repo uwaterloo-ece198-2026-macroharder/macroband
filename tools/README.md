@@ -23,30 +23,41 @@ uv run ble_scan.py MacroBand  # filter by name substring
 
 Plays the role the participant phone app will play (data protocol §5). It
 connects to the band, reads the `time` status byte, writes the clock and UTC
-offset only if the band does not have one yet, subscribes to `frames`, and
-optionally forwards each frame to the server's ingest endpoint and writes the
-`ack` back.
+offset only if the band does not have one yet, subscribes to `frames` and
+`command_ack`, and optionally talks to a local server:
+
+- forwards each `frames` message to `POST /api/ingest` and writes the returned
+  `ack` back;
+- drains `GET /api/device/commands` and the ingest response's piggybacked
+  commands into the BLE `command` characteristic;
+- forwards `command_ack` notifications to `POST /api/device/command_ack`.
 
 The `time` write is 12 bytes: 8-byte big-endian Unix epoch milliseconds plus a
 4-byte big-endian signed UTC offset in seconds. The band ignores the write when
 Wi-Fi or SNTP already owns the clock for that boot.
 
+BLE messages use the 2-byte big-endian length prefix and MTU-3 slices from
+protocol §5.2.
+
 ```bash
-uv run ble_relay.py                                   # print frames only
+uv run ble_relay.py                                   # local server :3000, dev-token-1
 uv run ble_relay.py --seconds 60
-uv run ble_relay.py --server http://HOST:8080/api/ingest --token DEVICE_TOKEN
+uv run ble_relay.py --server http://127.0.0.1:3000 --token dev-token-1
+uv run ble_relay.py --server ""                       # print frames only
 ```
 
-Without `--server`, no network access is needed — the band-to-host path is still
-exercised end to end. `ack` is printed and written back, but the firmware only
-logs it until the frame ring buffer exists.
+Without a server the frames are only printed, which is still enough to prove
+the band-to-host path end to end. With a server, start it first from the
+[Azrust repo](https://github.com/uwaterloo-ece198-2026-macroharder/azrust)
+(`cargo run`) and use a seeded device token such as `dev-token-1`. The relay
+runs until interrupted when `--seconds 0` (the default).
 
 ## Notes
 
 - **macOS** prompts for Bluetooth permission the first time a terminal runs
   these. If `BleakBluetoothNotAvailableError` appears, grant it under
   **System Settings → Privacy & Security → Bluetooth** for the host app.
-- The UUIDs (`0xFFF0`–`0xFFF4`) are the bring-up 16-bit set exposed by
+- The UUIDs (`0xFFF0`–`0xFFF5`) are the bring-up 16-bit set exposed by
   `main/app/ble_service.cpp`; production firmware will use the 128-bit values
   the protocol specifies.
 - `pyproject.toml` deliberately declares itself a uv workspace root. Without

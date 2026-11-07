@@ -26,6 +26,10 @@ public:
     // Paints the whole framebuffer black (on=false) or white (on=true) without
     // touching the panel; flush() pushes it out.
     esp_err_t fill(bool on);
+    // Panel power and contrast. The UI driver uses these for the dim step and
+    // the sleep-off step; both are safe to call repeatedly.
+    esp_err_t setDisplayOn(bool on);
+    esp_err_t setContrast(uint8_t contrast);
     esp_err_t drawText(int x, int y, const char *text);
     // Blits a 1-bit bitmap: row-major, MSB is the leftmost pixel, each row
     // padded to a whole byte. Pixels outside the panel are clipped. With

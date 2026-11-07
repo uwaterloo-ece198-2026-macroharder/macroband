@@ -414,6 +414,16 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     }
 
     lock();
+    // Panel power and contrast follow the sleep/dim state. Both calls are
+    // cheap and only run on a transition, so a static frame never touches I2C
+    // for them.
+    if (!has_frame_ || frame.asleep != last_frame_.asleep) {
+        display_->setDisplayOn(!frame.asleep);
+    }
+    if (!has_frame_ || frame.dim != last_frame_.dim) {
+        display_->setContrast(frame.dim ? 24 : 128);
+    }
+
     const bool invert_changed = !has_frame_ || frame.inverted != last_frame_.inverted;
     if (invert_changed) {
         const lv_color_t bg = frame.inverted ? lv_color_white() : lv_color_black();

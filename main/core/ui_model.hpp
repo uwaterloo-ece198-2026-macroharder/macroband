@@ -4,9 +4,10 @@
 
 namespace band {
 
-// Pure UI state machine: screen stack, pager/list navigation, lock and sleep.
-// No ESP-IDF or FreeRTOS headers: `main/core` builds on the host, so the whole
-// navigation contract is testable without a board (see test/ui_model_test.cpp).
+// Pure UI state machine: screen stack, pager/list navigation, requests, alerts,
+// lock, dim and sleep. No ESP-IDF or FreeRTOS headers: `main/core` builds on the
+// host, so the whole interaction contract is testable without a board (see
+// test/ui_model_test.cpp).
 
 enum class UiInputKind : uint8_t {
     Down = 0,
@@ -29,6 +30,10 @@ enum class UiAction : uint8_t {
     ToggleLock,
     ToggleResting,
     CallInstructor,
+    UrgentRequest,
+    CancelRequest,
+    SaveRpe,
+    DismissAlert,
     Cancel,
     ToggleBuzzer,
     ApplyLedPattern,
@@ -45,9 +50,11 @@ enum class UiScreen : uint8_t {
     Settings,
     About,
     Diagnostics,
+    Rpe,
+    Call,
 };
-inline constexpr uint8_t kUiScreenCount = 6;
-inline constexpr uint8_t kUiStackDepth = 4;  // Home -> Menu -> sub-screen
+inline constexpr uint8_t kUiScreenCount = 8;
+inline constexpr uint8_t kUiStackDepth = 4;  // Home -> Menu -> sub-screen -> overlay
 
 // Menu rows, in display order.
 enum class UiMenuRow : uint8_t {
@@ -83,7 +90,7 @@ enum class UiDiagPage : uint8_t {
     System,
 };
 inline constexpr uint8_t kUiDiagPageCount = 4;
-inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 6};
+inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 7};
 
 // LED test patterns, in list order. `O` applies the selected row.
 enum class UiLedPattern : uint8_t {
@@ -94,9 +101,37 @@ enum class UiLedPattern : uint8_t {
 };
 inline constexpr uint8_t kUiLedPatternCount = 4;
 
-// Rows visible at once in the main region. The composer draws a `>` on the
-// selected row and `list_top` is kept in range so it stays visible.
+// Rows visible at once in the main region. The composer draws an inverted band
+// on the selected row and `list_top` is kept in range so it stays visible.
 inline constexpr uint8_t kUiListRows = 3;
+
+// Full-screen alerts are ordered by priority: a lower value wins. An assignment
+// is more important than a zone reminder, and the rest follow the interaction
+// spec's order.
+enum class UiAlert : uint8_t {
+    None = 0,
+    Assignment,
+    AboveZone,
+    LinkLost,
+    LowBattery,
+    SignalWeak,
+};
+
+enum class UiRequestKind : uint8_t {
+    Call = 0,
+    Urgent,
+};
+
+// A request is confirmed before it leaves on the menu path, and long O / the
+// urgent chord send immediately. Sent can be undone for kUndoWindowMs; an ack
+// keeps the confirmation on screen for kAckDwellMs.
+enum class UiRequestState : uint8_t {
+    Idle = 0,
+    Confirm,
+    Sent,
+    Acknowledged,
+    Failed,
+};
 
 struct UiState {
     UiScreen stack[kUiStackDepth] = {UiScreen::Home};
@@ -113,7 +148,25 @@ struct UiState {
     uint8_t led_pattern = 0;  // applied UiLedPattern
     bool buzzer_on = true;    // Settings; safety cues ignore it (M4)
 
+    // RPE draft while the rate-effort screen is open, and the last value the
+    // participant confirmed. 0 means "no value yet".
+    uint8_t rpe_draft = 5;
+    uint8_t rpe_value = 0;
+
+    // Call / urgent state machine. `request_ms` is the send time, or the ack
+    // time once acknowledged.
+    UiRequestKind request_kind = UiRequestKind::Call;
+    UiRequestState request_state = UiRequestState::Idle;
+    uint32_t request_ms = 0;
+
+    // Full-screen alert. A zero ttl never expires on its own; the app clears it
+    // when the condition goes away.
+    UiAlert alert = UiAlert::None;
+    uint32_t alert_ms = 0;
+    uint32_t alert_ttl_ms = 0;
+
     bool asleep = false;
+    bool dimmed = false;
     bool locked = false;
     bool resting = false;
     uint32_t last_input_ms = 0;
@@ -133,6 +186,14 @@ struct UiState {
 // part of the hold. Mirrors kButtonChordWindowMs; band_app.cpp asserts that.
 inline constexpr uint32_t kUiChordWindowMs = 250;
 
+// `uiTick` reports every transition that happened in one pass. Callers act on
+// the bits they care about; a quiet tick returns 0.
+inline constexpr uint8_t kUiTickDim = 1u << 0;
+inline constexpr uint8_t kUiTickSleep = 1u << 1;
+inline constexpr uint8_t kUiTickRequestFailed = 1u << 2;
+inline constexpr uint8_t kUiTickRequestDone = 1u << 3;
+inline constexpr uint8_t kUiTickAlertExpired = 1u << 4;
+
 // The screen currently on top of the stack. `depth` is never 0.
 inline UiScreen uiScreen(const UiState &state)
 {
@@ -143,8 +204,19 @@ inline UiScreen uiScreen(const UiState &state)
 // and sleep filtering happen here so callers never re-check them.
 UiAction uiHandle(UiState &state, const UiInput &input);
 
-// Puts the UI to sleep after `timeout_ms` without input. Returns true only on
-// the transition itself, so the caller can log it once.
-bool uiTick(UiState &state, uint32_t now_ms, uint32_t timeout_ms);
+// Advances timers: dim, sleep, request timeout/ack dwell and alert expiry.
+uint8_t uiTick(UiState &state, uint32_t now_ms, uint32_t sleep_timeout_ms);
+
+// External results, called by the app when the transport reports them.
+void uiRequestAcknowledged(UiState &state, uint32_t now_ms);
+void uiRequestFailed(UiState &state, uint32_t now_ms);
+
+// Alert producers. Raising the same alert refreshes its hold time; a lower
+// priority alert never replaces a higher one.
+void uiRaiseAlert(UiState &state, UiAlert alert, uint32_t now_ms, uint32_t ttl_ms = 0);
+void uiClearAlert(UiState &state, UiAlert alert);
+
+// True while a request still owns the screen or is waiting for its result.
+bool uiRequestActive(const UiState &state);
 
 }  // namespace band

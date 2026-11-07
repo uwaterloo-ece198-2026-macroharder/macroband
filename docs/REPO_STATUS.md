@@ -1,8 +1,8 @@
 # Repository Status — MacroBand
 
-**As of:** 2026-11-06
+**As of:** 2026-11-07
 **Branch:** `main`
-**HEAD:** `ffb3959` (plus uncommitted work)
+**HEAD:** `b4bbc88` (plus uncommitted M3–M5 work)
 **Target:** ESP32-C3 Super Mini (ESP32-C3FN4, 4 MB flash, native USB)
 **Framework:** ESP-IDF v6.1
 
@@ -14,7 +14,12 @@ The repository contains a **working bring-up firmware** for the band subsystem. 
 
 The deferred-interrupt/event bus is **active**. Buttons use `GPIO_INTR_ANYEDGE` and were verified on-target (`isr=13 dispatch=13`, no watchdog). The MAX30102 uses a falling-edge `PPG_RDY` interrupt and was verified at ~25 Hz over a 20 s soak (`isr=224 dispatch=224`, no drops). The BNO055 on this board reports SW 3.8, which lacks the data-ready interrupt (needs 3.14+). The driver enables the **any-motion** interrupt instead (verified on-target); IMU data is still polled at 25 Hz because any-motion is not a per-sample source.
 
-The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, HR-zone logic, rep/quality metrics, and persistence are still to be built.
+The 5 s frame builder, BLE transport, server commands, HR-zone logic and the
+RPE/call/resting UI state machines are now in place. Frames are still emitted
+from the latest `SensorStore` snapshot rather than per-window accumulators, and
+there is no frame ring buffer: the server `ack` confirms the current frame but
+does not free stored frames. WebSocket, reps/quality aggregation and persistence
+remain outstanding.
 
 ---
 
@@ -39,9 +44,10 @@ The 5 s frame builder, WebSocket/BLE transport, buffering/ack, server commands, 
 | BLE relay transport | ✅ verified | Starts after Wi-Fi resolves (connected or 3 failed attempts), then Wi-Fi retries every 5 min; GATT + host relay: connect, time-status read, conditional time+offset write, frames notified |
 | Wi-Fi station | ✅ enterprise verified | PEAP/MSCHAPv2 to `eduroam`: associated, DHCP, SNTP; STA TX capped at 8.5 dBm for the Super Mini rail; see `docs/WIFI_ENTERPRISE_BRINGUP.md` |
 | WebSocket transport | ❌ | Not implemented |
-| Buffer / ack / resume | ❌ | Not implemented |
-| Server commands | ⚠️ parsed only | BLE `command` logged, no action, no `command_ack` |
-| HR zone / over-zone cue | ❌ | Not implemented |
+| Buffer / ack / resume | ⚠️ ack parsed | `ack` updates status and confirms the request frame; no retransmit ring yet |
+| Server commands | ✅ applied | BLE `command` parses `set_zone`, `set_exercise`, `cue`; replies over a new `command_ack` notification |
+| HR zone / over-zone cue | ✅ | `set_zone` drives the Home zone word/arrow, local over-zone alert and rate-limited cue |
+| RPE / call / resting | ✅ UI + upload | RPE 1–10, 5 s undo, call/urgent state machine; `activity.rpe` + additive `resting`/`request` fields ride `frames` |
 | Reps / quality / intensity | ❌ | Not implemented |
 | Frame persistence | ❌ | Design note only |
 | Host tests | ✅ clock + ui_model | `test/clock_test.cpp`, `test/ui_model_test.cpp` run on the host |
@@ -98,12 +104,14 @@ MacroBand/
 │   │   ├── heart_rate.*           # esp_health HR wrapper
 │   │   ├── battery.hpp            # battery interface + unknown default
 │   │   └── font8x8_basic.hpp      # public-domain 8×8 font
-│   └── app/
-│       ├── band_ui.hpp            # UI snapshot shared with the composer
-│       ├── band_app.*             # app task, buttons, modes, cues
-│       ├── ble_service.*          # BLE peripheral + GATT relay transport
-│       ├── boot_logo.hpp          # 64×64 1 bpp boot mark
-│       ├── net_task.*             # Wi-Fi lifecycle, backoff, time sync
+│   ├── app/
+│   │   ├── band_ui.hpp            # UI snapshot shared with the composer
+│   │   ├── band_app.*             # app task, buttons, alerts, cues, UI mirror
+│   │   ├── band_protocol.*        # command/ack parsing, frame assembly, uploads
+│   │   ├── ble_service.*          # BLE peripheral + framed GATT relay
+│   │   ├── boot_logo.hpp          # 64×64 1 bpp boot mark
+│   │   ├── fitness_zone.hpp       # local below/in/above classification
+│   │   ├── net_task.*             # Wi-Fi lifecycle, backoff, time sync
 │       ├── screen.*               # DisplayUi composer (formats, no drivers)
 │       ├── sensor_hub.*           # sensor task: drivers, HR, publishes state
 │       ├── sensor_state.*         # SensorStore (per-group locks) + snapshot
@@ -138,13 +146,15 @@ idf.py build
 
 | Region | Used | Notes |
 | --- | ---: | --- |
-| Total image | 869,504 bytes | ~849 KB |
-| Flash code (`.text`) | 671,030 bytes | LVGL + NimBLE |
-| Flash data (`.rodata` + appdesc + init) | 98,380 bytes | |
-| DRAM | 141,365 bytes (44.0%) | 180 KB remain of 321,296 |
+| Total image | 1,801,776 bytes | `.bin` 0x1b7e30; 14% of the 2 MB app partition free |
+| Flash code (`.text`) | 1,437,406 bytes | LVGL + NimBLE + cJSON |
+| Flash data (`.rodata` + appdesc + init) | 230,960 bytes | |
+| DRAM | 189,231 bytes (58.9%) | 132,065 bytes remain of 321,296 |
 | RTC slow | 60 bytes | |
 
-The app partition is 2 MB and both transports are linked: the image is ~1.78 MB, leaving ~15% free. Flash is configured for 4 MB (the module has 4 MB) with the custom `partitions.csv`.
+The app partition is 2 MB and both transports are linked: the image is ~1.80 MB,
+leaving ~14% free. Flash is configured for 4 MB (the module has 4 MB) with the
+custom `partitions.csv`.
 
 **Build configuration of note:**
 
@@ -261,18 +271,36 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   black gutter before it so a selected band never touches the track. It stays
   hidden when every row fits. The task line carries the screen title (and, on
   Diagnostics, the page).
-- Menu rows: rate effort (M3 placeholder), I'm resting, call instructor,
-  Connection, Settings, About, Diagnostics.
+- Menu rows: rate effort (opens the RPE screen), I'm resting, call instructor
+  (confirmation, then send), Connection, Settings, About, Diagnostics.
+- RPE: 1–10 with a short word. `V` adds, `<` subtracts, `O` saves and returns to
+  the menu, long `<` leaves without saving. Saving queues `activity.rpe` for the
+  next frame.
+- Call / urgent: the menu path asks for confirmation; long `O` sends a call and
+  `O`+`V` sends an urgent request immediately. `Sent` can be undone for 5 s
+  with `<`; an unacknowledged request fails after 10 s and `O` retries. A server
+  `ack` for the carrying frame shows `Delivered` for 3 s. The copy says
+  `Delivered`, not `Instructor notified`, because the protocol has no instructor
+  acknowledgement event yet.
+- Alerts are full-screen inverted: new assignment (highest priority), above
+  zone, link lost, low battery, signal weak. `O` dismisses the current alert; a
+  dismissed condition stays quiet until it clears. Above-zone has to persist for
+  2 s and is re-evaluated with 1 s hysteresis; link-lost and signal-weak use
+  longer holds.
+- Dim and sleep: after 20 s without input the SSD1306 contrast drops; after 30 s
+  the panel turns off. Any input wakes it. An active alert wakes the panel and
+  keeps it on; a live request also keeps it on, and clearing either restarts the
+  idle timer.
 - About is fixed: firmware version from the app description plus the band
   number; only `<` leaves it.
 - Diagnostics is a pager of four list pages — IMU (yaw/roll/pitch/temp/calib),
   Oximeter (BPM/IR/contact/perfusion), LED test, and System (battery, BT, Wi,
-  clock, time source, `TZ` offset). Key/value rows right-align their values
-  against the last list column. `O` advances the page (wrapping), `V` scrolls the
-  rows, and `<` backs out to the Menu; the screen always reopens on the IMU
-  page. The LED page has no confirm step: the cursor is the running pattern, so
-  `V` selects and applies in one go (Alt/Strobe/Solid/Off) and `app_task` drives
-  the LEDs while the page is open and no cue owns them.
+  clock, time source, `TZ` offset, last ack seq). Key/value rows right-align
+  their values against the last list column. `O` advances the page (wrapping),
+  `V` scrolls the rows, and `<` backs out to the Menu; the screen always reopens
+  on the IMU page. The LED page has no confirm step: the cursor is the running
+  pattern, so `V` selects and applies in one go (Alt/Strobe/Solid/Off) and
+  `app_task` drives the LEDs while the page is open and no cue owns them.
 - Settings: the buzzer row really mutes operation sounds (`CueEngine` gates the
   buzzer; over-zone and low-battery cues stay audible). Brightness has no
   backlight control on this board, so the row reads `Brightness N/A`. The
@@ -286,13 +314,14 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 
   | Gesture | Effect |
   | --- | --- |
-  | Short `V` / `<` | Home: next page, wrapping 1→4. Lists: `V` moves the cursor down, `<` pops back |
-  | Short `O` | Home: open the Menu. Lists: activate the selected row |
-  | Long `V` | Toggle "I'm resting" (local flag; upload is a placeholder) |
-  | Long `O` | Call instructor (log only, no link) |
-  | Long `<` | Cancel: clear the stack and return to Home page 1 |
+  | Short `V` / `<` | Home: next page, wrapping 1→4. Lists: `V` moves the cursor down, `<` pops back. RPE: `V` adds, `<` subtracts |
+  | Short `O` | Home: open the Menu. Lists: activate the selected row. Alert: dismiss. RPE: save. Call: confirm/retry |
+  | Long `V` | Toggle "I'm resting" (uploaded as `activity.resting`) |
+  | Long `O` | Send a call request (ignored while an alert is up or a request is live) |
+  | Long `<` | Cancel: clear the stack and return to Home. RPE: leave without saving |
   | `V`+`<` | Toggle lock; navigation and the Menu are ignored while locked |
-  | `O`+`<`, `O`+`V`, all three | Logged placeholders until M3/M4/M5 |
+  | `O`+`V` | Urgent help; always starts a fresh urgent request, even during an alert |
+  | `O`+`<`, all three | Logged placeholders (force-disconnect / factory reset) |
 
 - Wake-only first press: after 30 s without input the frame blanks and the
   first press only wakes the screen. A long press or a chord from that same
@@ -301,12 +330,14 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
 - Hold progress: the longest held button drives a 128×8 bar over the hint bar
   (0–100 %); the three hint slots return on release. A 20 ms buzzer tick fires
   once when a long-press or chord threshold is reached.
-- Blanking is frame-level only: the composer leaves the frame empty while
-  asleep, so the labels clear once and repaint on wake. Panel dim/off and
-  automatic locking are M4.
-- Placeholders stand in for values without producers: Home pages 2–4, the
-  band/participant identifiers (`Band ----`, `P ----`), the BLE peer, re-pair
-  (`Re-pair N/A`), brightness, RPE and the zone word.
+- Blanking is two-stage: dim at 20 s, panel off at 30 s. The composer sets
+  `UiFrame.dim`/`asleep`, and `DisplayUi` applies contrast 24 then
+  `disp_on_off(false)` only on a transition. Automatic locking during exercise
+  is still not implemented; only the explicit `V`+`<` gesture locks.
+- Placeholders stand in for values without producers: Home page 3 (reps/quality),
+  the band/participant identifiers (`Band ----`, `P ----`), the BLE peer,
+  re-pair (`Re-pair N/A`) and brightness. The zone word, assignment, RPE and
+  alerts now have real producers.
 - The previous debug screens (IMU, raw oximeter, LED test) are no longer bound to
   buttons; they live under Menu → Diagnostics.
 
@@ -359,9 +390,15 @@ cd tools && uv run ble_relay.py --seconds 30
 | --- | --- | --- |
 | service | `0xFFF0` | — |
 | `frames` | `0xFFF1` | band → host (notify) |
-| `ack` | `0xFFF2` | host → band (logged, not yet applied) |
+| `ack` | `0xFFF2` | host → band; parses `acked_seq`, updates status and confirms the request frame |
 | `time` | `0xFFF3` | host → band: 8-byte BE epoch ms + 4-byte BE signed UTC offset (s); band → host: 1-byte "already synced" flag |
-| `command` | `0xFFF4` | host → band (logged) |
+| `command` | `0xFFF4` | host → band: `set_zone` / `set_exercise` / `cue` |
+| `command_ack` | `0xFFF5` | band → host (notify): applied/ignored result |
+
+Messages are framed with the 2-byte big-endian length prefix from protocol
+§5.2 and sliced at MTU-3 in both directions. The relay and the band both
+reassemble the slices; an unframed write is rejected. A notify failure after a
+partial message drops the link so both reassemblers restart cleanly.
 
 `net_cfg::kEnableBleRelay` makes the relay a separate transport that always
 comes up once the station's boot outcome is settled: Wi-Fi gets
@@ -393,12 +430,17 @@ is ignored in `TimeBase::syncToServer`, so the two paths cannot fight.
 
 Verified end-to-end with Wi-Fi unavailable: `ble_scan.py` finds
 `MacroBand-BLE`, `ble_relay.py` connects, reads the status (0), writes time +
-offset, and receives frames.
+offset, and receives frames. With a local Azrust server on port 3000 the relay
+forwards frames to `POST /api/ingest`, writes the returned `ack`, drains
+`GET /api/device/commands` into the `command` characteristic, and forwards
+`command_ack` to `POST /api/device/command_ack`. The relay reconnects after a
+link drop (the band terminates after a partial notify) and resets its
+reassemblers on each connection.
 
 Known gaps: `ts` is sampled at send time rather than aligned to a 5000 ms
-boundary, `seq` is not yet backed by a ring buffer, and `ack` does not free
-anything because the ring does not exist yet. The 16-bit UUIDs are a bring-up
-shortcut; production uses the 128-bit values the protocol specifies.
+boundary, `seq` is not backed by a ring buffer, and `ack` confirms the current
+frame but does not free or retransmit stored frames. The 16-bit UUIDs are a
+bring-up shortcut; production uses the 128-bit values the protocol specifies.
 
 ### 6.7 Wi-Fi enterprise path (verified)
 
@@ -448,11 +490,11 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 2. **Exact window boundaries** — `ts` is sampled at send time; it should be cut on a `dur` boundary of the synced clock.
 3. **WebSocket `/ws/device`** — `hello`/`welcome`, `ack`, resume, keepalive, reconnect/backoff. The `GET /api/time` half of the Wi-Fi path exists and is unverified against a server.
 4. **HTTP `POST /api/ingest`** — implemented in the host relay only, not on the band.
-5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer; BLE `ack` is logged but frees nothing.
-6. **Server commands** — `set_zone`, `set_exercise`, `cue`, `command_ack`; the BLE `command` characteristic logs only.
-7. **HR zone logic** — below/in/above, local over-zone cue.
-8. **Reps / quality / intensity** — per-exercise rep counting, consistency, ROM, smoothness, baseline.
-9. **RPE value path** — app-layer RPE state and `activity.rpe` emission.
+5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer. The BLE `ack` is parsed and confirms the current frame, but there is no retransmit ring and frames are dropped while Wi-Fi pauses notifications.
+6. **Server commands** — `set_zone`, `set_exercise`, `cue` and `command_ack` are implemented over BLE. WebSocket command pushes are not.
+7. **HR zone logic** — below/in/above classification, local over-zone cue and alert are implemented from `set_zone`; the server can still derive the zone if the band omits it.
+8. **Reps / quality / intensity** — per-exercise rep counting, consistency, ROM, smoothness, baseline are still missing. Home page 3 remains a placeholder.
+9. **RPE value path** — implemented (`activity.rpe` in the next frame). Call/urgent and resting upload as additive `activity.request` / `activity.resting` fields; the current Azrust server ignores them until it adopts the fields.
 10. **Persistence** — LittleFS/NVS for unacked frames, if required.
 11. **Battery sensing** — unknown-only today; ADC divider or INA219 optional.
 12. **Tests** — `test/clock_test.cpp` and `test/ui_model_test.cpp` run on the host; no fake device, server, or button driver harness yet.
@@ -506,8 +548,9 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | Check | Result |
 | --- | --- |
 | `idf.py build` for esp32c3 | ✅ pass, no warnings |
-| `idf.py size` | ✅ 869,504 bytes; DRAM 44.0%; 59% of the app partition free |
+| `idf.py size` | ✅ 1,801,776 bytes; DRAM 58.9%; 14% of the app partition free |
 | Host test (`test/clock_test.cpp`) | ✅ mapping, slew, step, RTT reject, boot id |
+| Host test (`test/ui_model_test.cpp`) | ✅ pager/list/cursor, chord/lock/wake, dim/sleep, RPE, call confirm/send/ack/fail/undo, urgent replacement, alert priority/dismissal |
 | Boot on connected C3 Super Mini | ✅ |
 | USB Serial/JTAG telemetry | ✅ |
 | `boot_id` + build-timestamp clock | ✅ observed (`boot_id=0x…`, plausible epoch) |
@@ -529,11 +572,13 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
 | BLE fallback | ✅ starts after Wi-Fi resolves; host connect, time-status read, 12-byte time write (only when needed), 3 frames received |
+| BLE command path | ⚠️ built, not yet hardware-tested: framed `command`/`ack`, `command_ack` notification |
+| UI M3–M5 | ⚠️ built, not yet visually confirmed on the panel |
 | Wi-Fi association | ✅ `eduroam` WPA2-Enterprise (PEAP/MSCHAPv2), DHCP + SNTP; occasional RF-driven retries at -70 to -84 dBm |
 | Local time zone lookup | ✅ `NET: timezone: America/Toronto (UTC-05:00)`; status clock and `TZ` row are local |
 | IRQ path | ✅ active; buttons and PPG verified, no task watchdog |
 | Power bank runtime | ❌ not tested |
-| Server/protocol integration | ⚠️ frames are emitted and relayed; no server yet |
+| Server/protocol integration | ⚠️ relay targets a local Azrust on port 3000; frames/commands/acks are wired, hardware run pending |
 
 ---
 
@@ -560,9 +605,10 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
 3. **Per-window aggregation**
    - Active fraction (ENMO), intensity, then reps and quality for one assigned
      exercise. This is what turns the current passthrough frame into a summary.
-4. **BLE command path**
-   - Decode `set_zone` / `set_exercise` / `cue`, act on them, reply
-     `command_ack` (including `ignored` for unknown `cmd`).
+4. **Server fields for call/rest**
+   - Add `activity.resting` and `activity.request` (or a dedicated event) to
+     Azrust so the dashboard can surface help/urgent/resting instead of ignoring
+     the additive fields the band already sends.
 5. **Wi-Fi hardening**
    - The eduroam association is verified (`docs/WIFI_ENTERPRISE_BRINGUP.md`).
      Remaining work: turn off `kScanOnBoot` after bring-up, add
@@ -573,7 +619,7 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
    - Detrended RMS over 2–4 s, computed independently of the HR algorithm's 8 s
      warm-up; drives the "signal weak" state.
 7. **Measurement**
-   - HR zone + over-zone cue with hysteresis, RPE value path.
+   - Reps and quality from the IMU; the zone word and RPE path are implemented.
 8. **Tests**
    - Host tests for `SensorStore` staleness, frame encoding, ring/ack, zone
      hysteresis; a fake server for the relay.
@@ -584,9 +630,11 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
 
 Run `git log -1 --oneline` and `git status` for the live state; this section is not a mirror of the index.
 
-At the time of this revision the tree carries one uncommitted feature set:
-sensor state store + display/task split, clock/`boot_id`, the Wi-Fi station path,
-the BLE relay transport with its host tools, and the 4 MB partition layout.
+At the time of this revision the tree carries the M3–M5 work: RPE/call/resting
+state machines, full-screen alerts with dim/sleep, protocol commands/acks and
+the framed BLE relay. Earlier feature sets (sensor state store + display/task
+split, clock/`boot_id`, the Wi-Fi station path, the BLE relay transport with its
+host tools, and the 4 MB partition layout) are included in the same tree.
 
 `build/`, `managed_components/`, `.venv/`, and `main/config/secrets.hpp` are
 gitignored. `dependencies.lock` and `tools/uv.lock` must be committed with
@@ -601,7 +649,7 @@ gitignored. `dependencies.lock` and `tools/uv.lock` must be committed with
 - `docs/IRQ_BUS_INVESTIGATION.md` — parked IRQ-bus failure and restoration checklist.
 - `docs/WIFI_ENTERPRISE_BRINGUP.md` — eduroam/WPA2-Enterprise bring-up, reason 210, CA-chain rules.
 - `docs/MAX30102_OVF_INVESTIGATION.md` — PPG FIFO overflow, `OVF_COUNTER` errata, task priorities.
-- `../azrust/docs/Product Design.md` — product requirements.
-- `../azrust/docs/Server Client Data Protocol.md` — frame/message/transport contract.
-- `../azrust/docs/Data Protocol v3 Delta.md` — `battery`, `activity.rpe`.
-- `../azrust/docs/Server API Specification.md` — device endpoints and commands.
+- [Product Design](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Product%20Design.md) — product requirements.
+- [Server Client Data Protocol](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20Client%20Data%20Protocol.md) — frame/message/transport contract.
+- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery`, `activity.rpe`.
+- [Server API Specification](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20API%20Specification.md) — device endpoints and commands.

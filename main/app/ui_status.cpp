@@ -43,6 +43,37 @@ void uiStatusSetIdentity(uint16_t band_number, const char *participant)
     portEXIT_CRITICAL(&g_lock);
 }
 
+void uiStatusSetAssignment(const char *exercise, uint16_t target_reps)
+{
+    portENTER_CRITICAL(&g_lock);
+    size_t i = 0;
+    if (exercise != nullptr) {
+        for (; i + 1 < sizeof(g_status.assignment) && exercise[i] != '\0'; ++i) {
+            // The protocol names are identifiers (`goblet_squat`); the screen
+            // is a 16-glyph line, so show them as words.
+            g_status.assignment[i] = exercise[i] == '_' ? ' ' : exercise[i];
+        }
+    }
+    g_status.assignment[i] = '\0';
+    g_status.target_reps = target_reps;
+    portEXIT_CRITICAL(&g_lock);
+}
+
+void uiStatusSetZone(uint16_t low_bpm, uint16_t high_bpm)
+{
+    portENTER_CRITICAL(&g_lock);
+    g_status.zone_low = low_bpm;
+    g_status.zone_high = high_bpm;
+    portEXIT_CRITICAL(&g_lock);
+}
+
+void uiStatusSetAckSeq(int32_t acked_seq)
+{
+    portENTER_CRITICAL(&g_lock);
+    g_status.last_ack_seq = acked_seq;
+    portEXIT_CRITICAL(&g_lock);
+}
+
 UiStatus uiStatusSnapshot()
 {
     portENTER_CRITICAL(&g_lock);

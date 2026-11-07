@@ -17,9 +17,18 @@ struct BandUiState {
     volatile uint8_t diag_page = 0;    // 0..kUiDiagPageCount-1
     volatile uint8_t led_pattern = 0;  // applied UiLedPattern
     volatile uint8_t hold_percent = 0; // 0..100, longest held button
-    volatile bool asleep = false;      // frame blanked
+    // Request overlay. `request_ms` lets the composer show the undo hint for
+    // kUndoWindowMs and then switch to the waiting copy.
+    volatile uint8_t request_kind = 0;   // UiRequestKind
+    volatile uint8_t request_state = 0;  // UiRequestState
+    volatile uint32_t request_ms = 0;
+    volatile uint8_t rpe_draft = 5;
+    volatile uint8_t alert = 0;        // UiAlert; 0 = no full-screen alert
+    volatile bool asleep = false;      // panel off
+    volatile bool dimmed = false;      // reduced contrast
     volatile bool locked = false;      // navigation ignored
     volatile bool buzzer_on = true;    // Settings: operation sounds
+    volatile bool resting = false;     // "I'm resting" upload flag
 };
 
 }  // namespace band

@@ -12,7 +12,7 @@ working (about to work) ESP32-C3 band — but please do not confuse it with a me
 A small fitness band firmware for the **ESP32-C3 Super Mini**:
 
 - 128×64 SSD1306 OLED with an LVGL UI
-- Three push buttons (mode switch, LED test)
+- Three push buttons (`V` scroll/next, `O` select, `<` back/next)
 - BNO055 9-axis IMU
 - MAX30102 heart-rate / SpO₂ sensor
 - Two status LEDs and a passive piezo buzzer
@@ -23,10 +23,11 @@ A small fitness band firmware for the **ESP32-C3 Super Mini**:
 It boots, starts the LVGL UI, reads the sensors, and runs the buttons on
 interrupts. It tries Wi-Fi first (3 attempts), then brings up the BLE relay
 whether the station associated or gave up; when Wi-Fi failed, it retries every
-5 minutes. It emits one protocol-shaped frame every 5 s, over Wi-Fi when the
-station is connected or over BLE to a host relay when Wi-Fi is unavailable. The
-5 s aggregation (reps, quality), the frame ring buffer and acks, server
-commands, and HR-zone logic are still to come.
+5 minutes. Wi-Fi supplies time; frames go over BLE to a host relay every 5 s.
+The M3–M5 UI (RPE, call/urgent/resting, alerts, dim/sleep), server commands,
+HR-zone logic and the relay command/ack path are implemented. The 5 s window
+aggregation (reps, quality), the frame ring buffer and the WebSocket transport
+are still to come.
 
 ---
 
@@ -78,7 +79,7 @@ Python tools for the BLE relay live in `tools/` and are managed with `uv`:
 ```bash
 cd tools && uv sync
 cd tools && uv run ble_scan.py MacroBand   # is the band advertising?
-cd tools && uv run ble_relay.py            # band frames -> host
+cd tools && uv run ble_relay.py            # band frames <-> local server
 ```
 
 See [`tools/README.md`](tools/README.md).
@@ -152,11 +153,11 @@ Technical detail lives in `docs/`, not here:
 | Wi-Fi (eduroam) | ✅ association, DHCP, SNTP, local time zone |
 | BLE relay | ✅ starts after Wi-Fi resolves; Wi-Fi retried every 5 min |
 | 5 s frame emission | ✅ over BLE (Wi-Fi frame transport pending) |
-| Frame ring buffer / acks | ❌ not yet |
-| Server commands / zones / RPE value | ❌ not yet |
+| Frame ring buffer / acks | ⚠️ ack parsed; no retransmit ring |
+| Server commands / zones / RPE value | ✅ `set_zone`, `set_exercise`, `cue`, `command_ack` |
 
 See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Nov. 6, 2026
+Last update: Nov. 7, 2026

@@ -113,6 +113,38 @@ esp_err_t Ssd1306::clear()
     return flush();
 }
 
+// 0x81 is the SSD1306 contrast command; 0 is the dimmest usable setting, not a
+// full off. Sleep uses setDisplayOn(false) instead so the panel stops driving
+// pixels and the OLED does not burn in.
+esp_err_t Ssd1306::setContrast(uint8_t contrast)
+{
+    if (io_ == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    constexpr uint8_t kSetContrast = 0x81;
+    busLock();
+    const esp_err_t err = esp_lcd_panel_io_tx_param(io_, kSetContrast, &contrast, 1);
+    busUnlock();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "setContrast: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t Ssd1306::setDisplayOn(bool on)
+{
+    if (panel_ == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    busLock();
+    const esp_err_t err = esp_lcd_panel_disp_on_off(panel_, on);
+    busUnlock();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "setDisplayOn: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
 esp_err_t Ssd1306::fill(bool on)
 {
     if (!ready()) {

@@ -17,8 +17,10 @@ constexpr CueEngine::Step kOverZone[] = {
     {400, 0b00, false},
 };
 
-// Mode switch: one short LED/buzzer pulse (previously two).
+// Mode switch / new assignment: two short beeps (spec §8).
 constexpr CueEngine::Step kAssignment[] = {
+    {100, 0b10, true},
+    {100, 0b00, false},
     {100, 0b10, true},
     {200, 0b00, false},
 };
@@ -31,6 +33,19 @@ constexpr CueEngine::Step kEaseOff[] = {
 constexpr CueEngine::Step kLowBattery[] = {
     {100, 0b01, true},
     {900, 0b00, false},
+};
+
+// One clear high beep when the server acks the frame carrying a request. This
+// is delivery confirmation; there is no separate instructor-ack message yet.
+constexpr CueEngine::Step kCallAck[] = {
+    {180, 0b11, true},
+    {300, 0b00, false},
+};
+
+// One long low beep when a request could not be delivered.
+constexpr CueEngine::Step kSendFailed[] = {
+    {600, 0b01, true},
+    {400, 0b00, false},
 };
 
 // Long-press / chord threshold: one very short click, buzzer only. LEDs stay
@@ -57,6 +72,23 @@ esp_err_t CueEngine::init(StatusLeds &leds, Buzzer &buzzer)
 
 void CueEngine::play(CueKind kind)
 {
+    const uint32_t now = nowMs();
+
+    // Over-zone is the one cue that can retrigger forever: rate limit it to one
+    // burst per 30 s and stop after a few repeats so it does not become noise.
+    if (kind == CueKind::OverZone) {
+        constexpr uint32_t kWindowMs = 30000;
+        constexpr uint8_t kMaxRepeats = 4;
+        if (over_zone_repeats_ >= kMaxRepeats) {
+            return;
+        }
+        if (over_zone_repeats_ > 0 && (now - last_over_zone_ms_) < kWindowMs) {
+            return;
+        }
+        last_over_zone_ms_ = now;
+        ++over_zone_repeats_;
+    }
+
     // A safety cue is audible even when operation sounds are muted.
     pattern_audible_ = buzzer_enabled_ || isSafetyCue(kind);
 
@@ -73,10 +105,22 @@ void CueEngine::play(CueKind kind)
         case CueKind::LowBattery:
             playPattern(kLowBattery, sizeof(kLowBattery) / sizeof(kLowBattery[0]));
             break;
+        case CueKind::CallAck:
+            playPattern(kCallAck, sizeof(kCallAck) / sizeof(kCallAck[0]));
+            break;
+        case CueKind::SendFailed:
+            playPattern(kSendFailed, sizeof(kSendFailed) / sizeof(kSendFailed[0]));
+            break;
         case CueKind::Tick:
             playPattern(kTick, sizeof(kTick) / sizeof(kTick[0]));
             break;
     }
+}
+
+void CueEngine::resetOverZone()
+{
+    last_over_zone_ms_ = 0;
+    over_zone_repeats_ = 0;
 }
 
 void CueEngine::setBuzzerEnabled(bool enabled)
@@ -91,7 +135,8 @@ void CueEngine::setBuzzerEnabled(bool enabled)
 
 bool CueEngine::isSafetyCue(CueKind kind)
 {
-    return kind == CueKind::OverZone || kind == CueKind::LowBattery;
+    return kind == CueKind::OverZone || kind == CueKind::LowBattery ||
+           kind == CueKind::SendFailed;
 }
 
 void CueEngine::playPattern(const Step *steps, size_t count)

@@ -28,9 +28,19 @@ struct UiStatus {
     LinkState wifi = LinkState::Loading;
     uint16_t band_number = 0;   // 0 = not assigned
     char participant[8]{};      // "" = not assigned
+    // Session state pushed by the server commands (protocol §3.2). The
+    // assignment is humanized by the setter (underscores become spaces) and
+    // capped at kAssignmentChars-1.
+    char assignment[20]{};
+    uint16_t target_reps = 0;  // 0 = no target
+    uint16_t zone_low = 0;    // 0 = no zone set
+    uint16_t zone_high = 0;
+    int32_t last_ack_seq = -1;  // -1 = no ack this boot
 
     bool hasBandNumber() const { return band_number != 0; }
     bool hasParticipant() const { return participant[0] != '\0'; }
+    bool hasAssignment() const { return assignment[0] != '\0'; }
+    bool hasZone() const { return zone_low != 0 && zone_high > zone_low; }
     bool btUp() const { return bt == LinkState::Up; }
     bool wifiUp() const { return wifi == LinkState::Up; }
 };
@@ -41,6 +51,12 @@ void uiStatusSetWifi(LinkState state);
 // Copies at most sizeof(UiStatus::participant) - 1 characters; always
 // terminates. Call once the pairing/assignment path knows the identity.
 void uiStatusSetIdentity(uint16_t band_number, const char *participant);
+
+// Assignment and zone commands (protocol §3.2). Both are safe from the NimBLE
+// host task; the composer only reads a snapshot.
+void uiStatusSetAssignment(const char *exercise, uint16_t target_reps);
+void uiStatusSetZone(uint16_t low_bpm, uint16_t high_bpm);
+void uiStatusSetAckSeq(int32_t acked_seq);
 
 UiStatus uiStatusSnapshot();
 

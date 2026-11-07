@@ -13,9 +13,9 @@ Companion documents:
 - `docs/BAND_PIN_DEFINITIONS.md` — physical pin map.
 - `docs/REPO_STATUS.md` — current implementation and verification status.
 - `docs/IRQ_BUS_INVESTIGATION.md` — IRQ-bus failure history, restoration record, and verification checklist.
-- `../../azrust/docs/Product Design.md` — product requirements (§4.6 RPE, §6 measurement, §8 hardware).
-- `../../azrust/docs/Server Client Data Protocol.md` — frame format, transports, BLE, delivery rules.
-- `../../azrust/docs/Data Protocol v3 Delta.md` — `battery` and `activity.rpe`.
+- [Product Design](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Product%20Design.md) — product requirements (§4.6 RPE, §6 measurement, §8 hardware).
+- [Server Client Data Protocol](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20Client%20Data%20Protocol.md) — frame format, transports, BLE, delivery rules.
+- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery` and `activity.rpe`.
 
 Sensor algorithms (rep counting, quality, intensity) and the network protocol implementation are out of scope here. This document defines the event plumbing they consume.
 
@@ -134,8 +134,8 @@ app_task
 1. **Platform / IRQ** — GPIO configuration, GPIO ISR service, `esp_timer` time source. Knows nothing about the band.
 2. **Drivers** — buttons, MAX30102, BNO055, SSD1306, LEDs, buzzer, battery. Own their hardware details.
 3. **IRQ bus** — registration table, ISR trampoline, event queue, dispatcher, re-arm.
-4. **App / domain** — button FSM, RPE, cue engine; zone/exercise state and window aggregation are planned.
-5. **Transport** — WebSocket, BLE, upload queue, command receive (future).
+4. **App / domain** — button FSM, RPE/call/resting state machines, cue engine, alert producers, HR zone from server commands.
+5. **Transport** — BLE GATT relay (frames/ack/time/command/command_ack); WebSocket and the frame ring are planned.
 
 ### 4.3 Tasks and queues
 
@@ -143,9 +143,10 @@ app_task
 | --- | --- | --- | --- |
 | `irq_task` | 5 | IRQ dispatcher; records button edges; sets per-sensor pending bits and notifies `sensor_task` | **Active**; blocks on `irq_q` with a 100 ms timeout and runs `tickIdle()` after every event |
 | `sensor_task` | 8 | Sensor I2C owner; reads BNO055/MAX30102; HR; LVGL label update | 40 ms notification timeout (~25 Hz); 30 ms per-sensor fallback. Above the WPA2 supplicant task (7) so enterprise association does not starve the PPG FIFO; see `docs/MAX30102_OVF_INVESTIGATION.md`. |
-| `app_task` | 5 | Button debounce/long-press tick, actions, RPE hook, cue engine | Blocks on `app_q` with a 10 ms timeout |
+| `app_task` | 5 | Button debounce/long-press tick, actions, RPE/call state, alert producers, cue engine | Blocks on `app_q` with a 10 ms timeout; polls alert conditions at 2 Hz |
+| `ble_frames` | 3 | Build and notify one `frames` message every 5 s | Started by `bleStart`; reads clock/sensor/session snapshots |
 | `lvgl_task` | 4 | LVGL timer handler + SSD1306 flush | 10–20 ms loop; panel I2C under the bus mutex |
-| `net_task` | — | Future WebSocket/BLE upload and command receive | Not implemented |
+| `net_task` | — | Wi-Fi lifecycle, time sync, retries; BLE advertising pause/resume around associations | Active when Wi-Fi is enabled |
 | `esp_timer` | — | Timestamps only (`esp_timer_get_time()`) | No timer callbacks are registered |
 
 Queues:
@@ -676,14 +677,16 @@ public:
 | `main/drivers/font8x8_basic.hpp` | Public-domain 8×8 font used by the raw text helper. |
 | `main/drivers/heart_rate.cpp` | `esp_health` HR algorithm wrapper. |
 | `main/drivers/battery.hpp` | Battery abstraction; unknown default. |
-| `main/app/band_ui.hpp` | One-way `BandUiState` mirror (screen, list cursor, Home page, Diagnostics page, LED pattern, hold progress, sleep/lock, buzzer) read by the composer; the authoritative state is `UiState`. |
-| `main/core/ui_model.cpp` | Pure UI state machine: screen stack, per-screen list cursors, pager, lock/sleep, gesture mapping. Host-testable. |
+| `main/app/band_ui.hpp` | One-way `BandUiState` mirror (screen, list cursor, Home page, Diagnostics page, LED pattern, hold progress, request/alert/RPE state, dim/sleep/lock, buzzer, resting) read by the composer; the authoritative state is `UiState`. |
+| `main/core/ui_model.cpp` | Pure UI state machine: screen stack, per-screen list cursors, pager, RPE, call/urgent, alerts, lock/dim/sleep, gesture mapping. Host-testable. |
 | `main/app/sensor_hub.cpp` | Sensor task: IRQ-driven reads with a 30 ms fallback, HR processing, publishes into `SensorStore`. |
 | `main/app/sensor_state.hpp/.cpp` | `SensorStore`: per-group `portMUX` locks, `SensorData` value snapshots, staleness helpers. |
 | `main/app/screen.cpp` | `DisplayUi` composer: formats the four regions per screen (Home pages, Menu and sub-screens, Diagnostics lists) from a sensor/status snapshot, no driver access. |
-| `main/app/ui_status.cpp` | Link state for the status bar plus the band-number/participant identity slots, written by BLE/Wi-Fi/pairing and read by the composer. |
+| `main/app/ui_status.cpp` | Link state for the status bar, the band-number/participant identity slots, assignment/target, zone bounds and last ack seq; written by BLE/Wi-Fi/protocol and read by the composer. |
+| `main/app/band_protocol.cpp` | Command/ack parsing (cJSON), assignment/zone updates, frame assembly, RPE/resting/request upload queue and request delivery correlation. |
+| `main/app/fitness_zone.hpp` | Local below/in/above classification shared by the composer and the frame builder. |
 | `main/app/time_base.cpp` | Clock glue: boot id from the RNG, build-timestamp bootstrap, system-clock steps. |
-| `main/app/ble_service.cpp` | BLE peripheral: GATT service (frames/ack/time/command), JSON frame producer, host relay transport. |
+| `main/app/ble_service.cpp` | BLE peripheral: GATT service (frames/ack/time/command/command_ack), framed/chunked message transport and host relay. |
 | `main/app/net_task.cpp` | Wi-Fi station lifecycle, reconnect backoff, boot AP scan dump, `GET /api/time` sync, SNTP fallback. |
 | `main/core/clock.cpp` | Monotonic→epoch mapping, slew/step discipline, 63-bit boot id. Host-testable. |
 | `main/app/band_app.cpp` | App task: button debounce tick, `AppEvent -> UiInput -> UiModel`, `UiAction` dispatch, `BandUiState` mirror, cue tick, LED test service, clock slew tick. |
@@ -721,10 +724,10 @@ The first build resolves the component-manager dependencies into
 
 ## 17. References
 
-- `../../azrust/docs/Product Design.md` §4.6 (RPE), §6 (measurement), §8 (hardware), §4.10 (exceptions).
-- `../../azrust/docs/Server Client Data Protocol.md` §2 (frames), §3 (messages), §5 (BLE), §6 (delivery), §7 (validation).
-- `../../azrust/docs/Data Protocol v3 Delta.md` — `battery`, `activity.rpe`.
-- `../../azrust/docs/Server API Specification.md` §1–2 — device upload and commands.
+- [Product Design](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Product%20Design.md) §4.6 (RPE), §6 (measurement), §8 (hardware), §4.10 (exceptions).
+- [Server Client Data Protocol](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20Client%20Data%20Protocol.md) §2 (frames), §3 (messages), §5 (BLE), §6 (delivery), §7 (validation).
+- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery`, `activity.rpe`.
+- [Server API Specification](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20API%20Specification.md) §1–2 — device upload and commands.
 - ESP32-C3 datasheet — strapping pins, power-up glitches, GPIO restrictions.
 - ESP32-C3 Super Mini pinout — GPIO8 LED, GPIO9 BOOT, native USB.
 - SSD1306 datasheet — I2C address, 128×64/128×32 variants.
