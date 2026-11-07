@@ -118,7 +118,7 @@ slot is simply blank (About has no `V` or `O` action).
 Menu rows:
 
 1. Rate effort
-2. I'm resting
+2. I'm resting (`+` = resting on, `-x` = off)
 3. Call instructor
 4. Connection
 5. Settings

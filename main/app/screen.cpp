@@ -461,15 +461,17 @@ void composeAlert(UiFrame &frame, const BandUiState &ui, const SensorData &data,
 
 void composeMenu(UiFrame &frame, const BandUiState &ui)
 {
-    static constexpr const char *kLabels[kUiMenuRowCount] = {
-        " Rate effort", " I'm resting", " Call instr.", " Connection",
-        " Settings",    " About",       " Diagnostics",
-    };
-
     RowList rows;
-    for (const char *label : kLabels) {
-        rows.addf("%s", label);
-    }
+    rows.addf(" Rate effort");
+    // Show the resting flag in place: O = on, F = off. The menu row has 15
+    // usable columns, so the single-letter state keeps the label on one line.
+    rows.addf(" I'm resting %c", ui.resting ? '+' : '-');
+    rows.addf(" Call instr.");
+    rows.addf(" Connection");
+    rows.addf(" Settings");
+    rows.addf(" About");
+    rows.addf(" Diagnostics");
+
     writeRows(frame, rows, ui.list_index, ui.list_top);
     std::snprintf(frame.task, sizeof(frame.task), "# Menu");
     setHint(frame, ui_cfg::kHintList);

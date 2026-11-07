@@ -271,8 +271,9 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   black gutter before it so a selected band never touches the track. It stays
   hidden when every row fits. The task line carries the screen title (and, on
   Diagnostics, the page).
-- Menu rows: rate effort (opens the RPE screen), I'm resting, call instructor
-  (confirmation, then send), Connection, Settings, About, Diagnostics.
+- Menu rows: rate effort (opens the RPE screen), I'm resting (`+`/`-` state in
+  the row), call instructor (confirmation, then send), Connection, Settings,
+  About, Diagnostics.
 - RPE: 1–10 with a short word. `V` adds, `<` subtracts, `O` saves and returns to
   the menu, long `<` leaves without saving. Saving queues `activity.rpe` for the
   next frame.
