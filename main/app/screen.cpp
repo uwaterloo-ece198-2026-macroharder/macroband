@@ -2,6 +2,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
@@ -66,14 +67,61 @@ const char *contactName(ContactState contact)
 
 // 128 px / 8 px per glyph = 16 characters per line. Keep every line inside
 // that so LVGL does not clip a value away from its label.
+// A link badge reads as: strikethrough when the transport has no path this
+// boot, blinking underline while it works towards a link, solid underline
+// while initialised and idle, inverted while connected. The clock follows a
+// smaller language: strikethrough without a clock, blinking underline until
+// the first sync, then plain. There is no clock standby: synced time is the
+// steady state, not something waiting, so it carries no decor.
+// Each badge follows its own link state, and all loading badges share one
+// blink phase.
+bool badgeBlinkOn(uint32_t now_ms)
+{
+    return ((now_ms / ui_cfg::kBadgeBlinkMs) % 2) == 0;
+}
+
+void badgeForLink(LinkState state, uint32_t now_ms, bool &up, BadgeDecor &decor)
+{
+    switch (state) {
+        case LinkState::Disabled:
+            up = false;
+            decor = BadgeDecor::Strike;
+            break;
+        case LinkState::Loading:
+            up = false;
+            decor = badgeBlinkOn(now_ms) ? BadgeDecor::Underline : BadgeDecor::None;
+            break;
+        case LinkState::Standby:
+            up = false;
+            decor = BadgeDecor::Underline;
+            break;
+        case LinkState::Up:
+            up = true;
+            decor = BadgeDecor::None;
+            break;
+    }
+}
+
+BadgeDecor clockDecor(bool available, bool synced, uint32_t now_ms)
+{
+    if (!available) {
+        return BadgeDecor::Strike;
+    }
+    if (!synced) {
+        return badgeBlinkOn(now_ms) ? BadgeDecor::Underline : BadgeDecor::None;
+    }
+    return BadgeDecor::None;
+}
+
 void composeStatusBar(UiFrame &frame, const SensorData &data, const UiStatus &status,
-                     uint64_t epoch_ms)
+                     uint64_t epoch_ms, bool clock_available, uint32_t now_ms)
 {
     formatClock(frame.status_time, sizeof(frame.status_time), epoch_ms);
     std::snprintf(frame.status_bt, sizeof(frame.status_bt), "BT");
     std::snprintf(frame.status_wifi, sizeof(frame.status_wifi), "Wi");
-    frame.bt_up = status.bt_up;
-    frame.wifi_up = status.wifi_up;
+    badgeForLink(status.bt, now_ms, frame.bt_up, frame.bt_decor);
+    badgeForLink(status.wifi, now_ms, frame.wifi_up, frame.wifi_decor);
+    frame.clock_decor = clockDecor(clock_available, epoch_ms != 0, now_ms);
 
     // No fuel gauge means no battery slot at all; the Diagnostics Sys page still
     // reports the value as unknown.
@@ -118,6 +166,22 @@ struct RowList {
         ++count;
     }
 };
+
+// Diagnostics rows are key/value pairs: the key stays left-aligned and the
+// value ends on the last list column, so values line up even when the keys have
+// different widths. The scrollbar occupies the 16th column on every diagnostics
+// page, so the usable width is kLineChars - 1.
+void addValueRow(RowList &rows, const char *key, const char *value)
+{
+    constexpr int kListChars = static_cast<int>(ui_cfg::kLineChars) - 1;
+    const int key_len = static_cast<int>(std::strlen(key));
+    const int value_len = static_cast<int>(std::strlen(value));
+    int spaces = kListChars - 1 - key_len - value_len;
+    if (spaces < 1) {
+        spaces = 1;
+    }
+    rows.addf(" %s%*s%s", key, spaces, "", value);
+}
 
 void writeRows(UiFrame &frame, const RowList &rows, uint8_t index, uint8_t top)
 {
@@ -199,7 +263,7 @@ void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &s
     // %.5s keeps "P <code>  BT+ Wi-" inside 16 glyphs; longer codes are
     // abbreviated rather than clipped.
     std::snprintf(frame.main, sizeof(frame.main), "%s\nP %.5s  BT%c Wi%c\nBAT %s", band,
-                  participant, status.bt_up ? '+' : '-', status.wifi_up ? '+' : '-',
+                  participant, status.btUp() ? '+' : '-', status.wifiUp() ? '+' : '-',
                   battery);
     std::snprintf(frame.task, sizeof(frame.task), "HR signal: --");
 }
@@ -252,7 +316,7 @@ void composeConnection(UiFrame &frame, const BandUiState &ui, const UiStatus &st
 
     RowList rows;
     rows.addf("%s", band);
-    rows.addf("BT %c", status.bt_up ? '+' : '-');
+    rows.addf("BT %c", status.btUp() ? '+' : '-');
     // The peer and the pairing stack have no producer yet.
     rows.addf("Peer %s", ui_cfg::kUnknownId);
     rows.addf("Re-pair %s", ui_cfg::kNotAvailable);
@@ -303,6 +367,7 @@ void buildImuRows(RowList &rows, const SensorData &data, uint32_t now_ms, bool i
     char roll[8]{};
     char pitch[8]{};
     char temperature[8]{};
+    char temperature_value[12]{};
     char calibration[12]{};
 
     if (ok) {
@@ -323,11 +388,13 @@ void buildImuRows(RowList &rows, const SensorData &data, uint32_t now_ms, bool i
         std::snprintf(calibration, sizeof(calibration), "%s", ui_cfg::kUnknownNumber);
     }
 
-    rows.addf("Yaw %5s", yaw);
-    rows.addf("Roll %5s", roll);
-    rows.addf("Pitch %5s", pitch);
-    rows.addf("Temp %4sC", temperature);
-    rows.addf("Cal %s", calibration);
+    std::snprintf(temperature_value, sizeof(temperature_value), "%sC", temperature);
+
+    addValueRow(rows, "Yaw", yaw);
+    addValueRow(rows, "Roll", roll);
+    addValueRow(rows, "Pitch", pitch);
+    addValueRow(rows, "Temp", temperature_value);
+    addValueRow(rows, "Cal", calibration);
 }
 
 void buildOximeterRows(RowList &rows, const SensorData &data, uint32_t now_ms, bool ppg_ready)
@@ -358,10 +425,10 @@ void buildOximeterRows(RowList &rows, const SensorData &data, uint32_t now_ms, b
         std::snprintf(ir, sizeof(ir), "%s", ui_cfg::kUnknownNumber);
     }
 
-    rows.addf("BPM %s", bpm);
-    rows.addf("IR %s", ir);
-    rows.addf("Contact %s", contact);
-    rows.addf("PI %s", perfusion);
+    addValueRow(rows, "BPM", bpm);
+    addValueRow(rows, "IR", ir);
+    addValueRow(rows, "Contact", contact);
+    addValueRow(rows, "PI", perfusion);
 }
 
 void buildLedRows(RowList &rows)
@@ -400,12 +467,12 @@ void buildSystemRows(RowList &rows, const SensorData &data, const UiStatus &stat
     formatClock(clock, sizeof(clock), epoch_ms);
     timeZoneFormatOffset(zone, sizeof(zone));
 
-    rows.addf("BAT %s", battery);
-    rows.addf("BT %c", status.bt_up ? '+' : '-');
-    rows.addf("Wi %c", status.wifi_up ? '+' : '-');
-    rows.addf("Clock %s", clock);
-    rows.addf("Clk src %s", timeSourceName(source));
-    rows.addf("TZ %s", zone);
+    addValueRow(rows, "BAT", battery);
+    addValueRow(rows, "BLE", status.btUp() ? "+" : "-");
+    addValueRow(rows, "Wi-Fi", status.wifiUp() ? "+" : "-");
+    addValueRow(rows, "Clock", clock);
+    addValueRow(rows, "CLK Src", timeSourceName(source));
+    addValueRow(rows, "TZ", zone);
 }
 
 void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData &data,
@@ -476,7 +543,7 @@ void composeScreen(void *ctx, UiFrame &frame)
     // The driver draws the bar over the hint line while a button is held.
     frame.hold_percent = ui.hold_percent;
 
-    composeStatusBar(frame, data, status, epoch_ms);
+    composeStatusBar(frame, data, status, epoch_ms, screen->time != nullptr, now);
 
     switch (static_cast<UiScreen>(ui.screen)) {
         case UiScreen::Home:

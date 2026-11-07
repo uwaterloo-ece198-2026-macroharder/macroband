@@ -12,17 +12,17 @@ UiStatus g_status{};
 
 }  // namespace
 
-void uiStatusSetBt(bool up)
+void uiStatusSetBt(LinkState state)
 {
     portENTER_CRITICAL(&g_lock);
-    g_status.bt_up = up;
+    g_status.bt = state;
     portEXIT_CRITICAL(&g_lock);
 }
 
-void uiStatusSetWifi(bool up)
+void uiStatusSetWifi(LinkState state)
 {
     portENTER_CRITICAL(&g_lock);
-    g_status.wifi_up = up;
+    g_status.wifi = state;
     portEXIT_CRITICAL(&g_lock);
 }
 

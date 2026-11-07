@@ -232,9 +232,15 @@ The participant UI follows [`MacroBand UI & Interaction Design.md`](MacroBand%20
 the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md).
 
 - Layout is four regions: status bar, body, task line, and hint bar. The status
-  bar is local `HH:MM`, then `BT` and `Wi` badges that invert when the link is up, and
-  the battery percentage right-aligned when a gauge exists (absent otherwise;
-  the Diagnostics Sys page reports it as unknown). The hint bar has one slot per
+  bar is local `HH:MM`, then `BT` and `Wi` badges, and the battery percentage
+  right-aligned when a gauge exists (absent otherwise; the Diagnostics Sys
+  page reports it as unknown). Each badge also shows its transport state:
+  strikethrough when the transport has no path this boot (disabled),
+  blinking underline at 1 Hz while it works towards a link (loading), solid
+  underline while initialised and idle (standby), and the existing inverted
+  band while connected. The clock follows a smaller language: strikethrough
+  without a clock, blinking underline until the first sync, then plain — there
+  is no clock standby, since synced time is the steady state. The hint bar has one slot per
   button, positioned to match the hardware: `V` on the left, `O` in the centre,
   `<` on the right. All text uses the UNSCII 8 font (16 characters per line).
 - Screens form a small fixed stack in `main/core/ui_model.cpp`: Home is the
@@ -261,8 +267,9 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   number; only `<` leaves it.
 - Diagnostics is a pager of four list pages — IMU (yaw/roll/pitch/temp/calib),
   Oximeter (BPM/IR/contact/perfusion), LED test, and System (battery, BT, Wi,
-  clock, time source, `TZ` offset). `O` advances the page (wrapping), `V` scrolls
-  the rows, and `<` backs out to the Menu; the screen always reopens on the IMU
+  clock, time source, `TZ` offset). Key/value rows right-align their values
+  against the last list column. `O` advances the page (wrapping), `V` scrolls the
+  rows, and `<` backs out to the Menu; the screen always reopens on the IMU
   page. The LED page has no confirm step: the cursor is the running pattern, so
   `V` selects and applies in one go (Alt/Strobe/Solid/Off) and `app_task` drives
   the LEDs while the page is open and no cue owns them.

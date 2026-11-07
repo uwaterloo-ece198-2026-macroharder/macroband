@@ -340,10 +340,11 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
                 g_conn_handle = event->connect.conn_handle;
-                uiStatusSetBt(true);
+                uiStatusSetBt(LinkState::Up);
                 ESP_LOGI(TAG, "relay connected; waiting for the time characteristic");
             } else {
                 ESP_LOGW(TAG, "connect failed, status=%d", event->connect.status);
+                uiStatusSetBt(LinkState::Standby);
                 startAdvertising();
             }
             break;
@@ -351,7 +352,7 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGW(TAG, "relay disconnected, reason=%d", event->disconnect.reason);
             g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-            uiStatusSetBt(false);
+            uiStatusSetBt(LinkState::Standby);
             startAdvertising();
             break;
 
@@ -396,6 +397,8 @@ void startAdvertising()
         ESP_LOGE(TAG, "adv_start failed rc=%d", rc);
         return;
     }
+    // Initialised and waiting for a peer: solid underline until GAP connects.
+    uiStatusSetBt(LinkState::Standby);
     ESP_LOGI(TAG, "advertising as \"%s\"", net_cfg::kBleDeviceName);
 }
 
@@ -436,6 +439,7 @@ esp_err_t bleStart(TimeBase &time, SensorStore &store)
 {
     g_time = &time;
     g_store = &store;
+    uiStatusSetBt(LinkState::Loading);
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {

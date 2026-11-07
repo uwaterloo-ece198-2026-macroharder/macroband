@@ -79,6 +79,12 @@ inline constexpr int16_t kHintBarHeight = 8;
 // threshold (1.5 s), i.e. 300 ms, so a quick tap never flashes it.
 inline constexpr uint8_t kHoldBarMinPercent = 20;
 
+// Status-bar loading blink: a transport or clock that is working towards a
+// link alternates its underline on/off with this half-period. The
+// composer resolves the phase, so the driver only renders a static decor value.
+// All badges share one phase, so badges loading together blink in step.
+inline constexpr uint32_t kBadgeBlinkMs = 500;
+
 // Hint slots, left to right under V, O and `<`. The widths keep the three from
 // colliding: left and right hold 5 glyphs, the centre 6 ("O:Menu").
 inline constexpr int16_t kHintLeftX = 0;

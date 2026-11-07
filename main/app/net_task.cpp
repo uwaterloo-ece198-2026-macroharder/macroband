@@ -233,6 +233,8 @@ esp_err_t NetTask::init(TimeBase &time, bool enabled)
     }
 
     ESP_LOGI(TAG, "Wi-Fi station started");
+    // Credentials accepted and the stack is up: working towards a link.
+    uiStatusSetWifi(LinkState::Loading);
     return ESP_OK;
 }
 
@@ -462,7 +464,7 @@ void NetTask::onConnected()
         // The association window is over; the relay may advertise again.
         bleResumeAdvertising();
     }
-    uiStatusSetWifi(true);
+    uiStatusSetWifi(LinkState::Up);
 
     // Modem sleep for power-bank runtime; DTIM latency is irrelevant at 1 frame / 5 s.
     const esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
@@ -486,7 +488,9 @@ void NetTask::onDisconnected(wifi_err_reason_t reason)
 {
     connected_ = false;
     attempt_started_ms_ = 0;
-    uiStatusSetWifi(false);
+    // Backing off or retrying reads as loading; giveUp() below overrides this
+    // with Standby once the boot attempts are exhausted.
+    uiStatusSetWifi(LinkState::Loading);
     if (!started_) {
         return;
     }
@@ -537,6 +541,7 @@ void NetTask::maybeConnect(uint32_t now_ms)
         // fresh burst of attempts; a failure lands back here 5 min later.
         wifi_failed_ = false;
         connect_attempts_ = 0;
+        uiStatusSetWifi(LinkState::Loading);
         ESP_LOGI(TAG, "periodic Wi-Fi retry (%lu s after giving up)",
                  static_cast<unsigned long>(net_cfg::kWifiRetryAfterBleMs / 1000));
     }
@@ -602,6 +607,8 @@ void NetTask::giveUp()
     wifi_failed_ = true;
     attempt_started_ms_ = 0;
     next_connect_ms_ = nowMs() + net_cfg::kWifiRetryAfterBleMs;
+    // Initialised but idle until the periodic retry: solid underline.
+    uiStatusSetWifi(LinkState::Standby);
     ESP_LOGW(TAG, "Wi-Fi unavailable after %u attempts; next retry in %lu s",
              static_cast<unsigned>(connect_attempts_),
              static_cast<unsigned long>(net_cfg::kWifiRetryAfterBleMs / 1000));

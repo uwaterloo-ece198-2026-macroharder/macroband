@@ -7,6 +7,7 @@
 #include "app/sensor_hub.hpp"
 #include "app/sensor_state.hpp"
 #include "app/time_base.hpp"
+#include "app/ui_status.hpp"
 #include "config/band_config.hpp"
 #include "config/net_config.hpp"
 #include "drivers/buzzer.hpp"
@@ -278,6 +279,14 @@ extern "C" void app_main(void)
         if (xTaskCreate(bleStartTask, "ble_start", 4096, &starter, 3, nullptr) != pdPASS) {
             ESP_LOGW(TAG, "BLE starter task not started");
         }
+    } else {
+        // No BLE path this boot: the badge reads as struck through.
+        band::uiStatusSetBt(band::LinkState::Disabled);
+    }
+    if (!wifi_started || !net.enabled()) {
+        // No Wi-Fi path this boot (disabled, splash chord, or init failure):
+        // the badge reads as struck through instead of blinking forever.
+        band::uiStatusSetWifi(band::LinkState::Disabled);
     }
 
     ESP_LOGI(TAG, "MacroBand ready");

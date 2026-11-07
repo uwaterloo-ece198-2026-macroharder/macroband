@@ -235,6 +235,9 @@ sensor and UI paths stay decoupled as today.
   remaining travel. A 1 px black gutter separates it from the row bands, the bar
   is hidden when every row fits, and row labels stop at 123 px so a selected band
   cannot touch the track. `UiFrame.scroll_top` / `scroll_count` carry the input.
+- Diagnostics key/value rows keep the key left-aligned and right-align the value
+  against the last list column (15 glyphs, keeping the scrollbar gutter clear),
+  so values line up even when the keys differ in width.
 - Burn-in: dim (contrast) and blank after the sleep timeout, plus a small
   periodic offset of static text once the base UI is stable.
 

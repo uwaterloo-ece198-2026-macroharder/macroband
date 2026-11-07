@@ -221,27 +221,36 @@ void DisplayUi::applyRowStyle(lv_obj_t *label, bool selected, bool inverted)
     }
 }
 
-void DisplayUi::applyBadgeStyle(lv_obj_t *label, bool active, bool inverted)
+void DisplayUi::applyBadgeStyle(lv_obj_t *label, bool active, BadgeDecor decor, bool inverted)
 {
     if (label == nullptr) {
         return;
     }
     const lv_color_t bg = inverted ? lv_color_white() : lv_color_black();
     const lv_color_t fg = inverted ? lv_color_black() : lv_color_white();
+    lv_text_decor_t lv_decor = LV_TEXT_DECOR_NONE;
+    if (decor == BadgeDecor::Underline) {
+        lv_decor = LV_TEXT_DECOR_UNDERLINE;
+    } else if (decor == BadgeDecor::Strike) {
+        lv_decor = LV_TEXT_DECOR_STRIKETHROUGH;
+    }
     if (active) {
         // Inverted badge: the panel is 1-bit, so the only way to read as
         // "active" is to swap the fg/bg, exactly like a selected list row. The
         // rules only exist while the badge is filled; an inactive badge is just
-        // plain text.
+        // plain text with an underline/strikethrough decor. Decor stays off
+        // while inverted so the active state reads as one solid band.
         lv_obj_set_style_bg_opa(label, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(label, fg, 0);
         lv_obj_set_style_text_color(label, bg, 0);
         lv_obj_set_style_border_color(label, bg, 0);
         lv_obj_set_style_border_opa(label, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_decor(label, LV_TEXT_DECOR_NONE, 0);
     } else {
         lv_obj_set_style_bg_opa(label, LV_OPA_TRANSP, 0);
         lv_obj_set_style_text_color(label, fg, 0);
         lv_obj_set_style_border_opa(label, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_decor(label, lv_decor, 0);
     }
 }
 
@@ -475,11 +484,19 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     if (!has_frame_ || frame.battery_known != last_frame_.battery_known) {
         positionStatusSlots(frame.battery_known);
     }
-    if (!has_frame_ || frame.bt_up != last_frame_.bt_up || invert_changed) {
-        applyBadgeStyle(label_bt_, frame.bt_up, frame.inverted);
+    // The clock never inverts; its decor carries disabled/loading/standby the
+    // same way the link badges do. The colour follows the screen inversion
+    // through the invert block above, so only the decor value is compared here.
+    if (!has_frame_ || frame.clock_decor != last_frame_.clock_decor) {
+        applyBadgeStyle(label_clock_, false, frame.clock_decor, frame.inverted);
     }
-    if (!has_frame_ || frame.wifi_up != last_frame_.wifi_up || invert_changed) {
-        applyBadgeStyle(label_wifi_, frame.wifi_up, frame.inverted);
+    if (!has_frame_ || frame.bt_up != last_frame_.bt_up ||
+        frame.bt_decor != last_frame_.bt_decor || invert_changed) {
+        applyBadgeStyle(label_bt_, frame.bt_up, frame.bt_decor, frame.inverted);
+    }
+    if (!has_frame_ || frame.wifi_up != last_frame_.wifi_up ||
+        frame.wifi_decor != last_frame_.wifi_decor || invert_changed) {
+        applyBadgeStyle(label_wifi_, frame.wifi_up, frame.wifi_decor, frame.inverted);
     }
     if (!has_frame_ || std::strcmp(frame.main, last_frame_.main) != 0) {
         lv_label_set_text(label_main_, frame.main);

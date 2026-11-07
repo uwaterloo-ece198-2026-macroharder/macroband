@@ -17,6 +17,15 @@ namespace band {
 
 // One composed screen. The composer runs in the LVGL task and only fills text;
 // the driver never formats or chooses values itself.
+// Badge underline/strikethrough affordance for the status bar. The composer
+// resolves the transport/clock state plus the blink phase into this; the
+// driver only renders it, so animation never needs a clock in the driver.
+enum class BadgeDecor : uint8_t {
+    None = 0,       // plain text
+    Underline = 1,  // standby: initialised and idle
+    Strike = 2,     // disabled: no path this boot
+};
+
 struct UiFrame {
     // Status bar, split into slots so BT/Wi can be drawn as inverted badges.
     char status_time[6]{};     // "HH:MM" or "--:--" until the clock syncs
@@ -25,6 +34,11 @@ struct UiFrame {
     char status_battery[5]{};  // "85%"; empty when there is no gauge
     bool bt_up = false;        // invert the BT badge
     bool wifi_up = false;      // invert the Wi badge
+    // Loading blinks the underline: the composer alternates Underline/None at
+    // kBadgeBlinkMs, so the driver still only renders a static decor value.
+    BadgeDecor bt_decor = BadgeDecor::None;
+    BadgeDecor wifi_decor = BadgeDecor::None;
+    BadgeDecor clock_decor = BadgeDecor::None;
     bool battery_known = false;  // hide the battery slot when false
     char main[96]{};    // body, up to three lines
     char task[24]{};    // current assignment
@@ -87,7 +101,7 @@ private:
     void updateScrollbar(const UiFrame &frame);
     void positionStatusSlots(bool battery_known);
     static void applyRowStyle(lv_obj_t *label, bool selected, bool inverted);
-    static void applyBadgeStyle(lv_obj_t *label, bool active, bool inverted);
+    static void applyBadgeStyle(lv_obj_t *label, bool active, BadgeDecor decor, bool inverted);
     void showHints(bool show);
     void lock();
     void unlock();
