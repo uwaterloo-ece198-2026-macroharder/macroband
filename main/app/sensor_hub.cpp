@@ -147,6 +147,10 @@ void SensorHub::readPpg(uint32_t now)
         }
 
         store_->setPpg({red[got - 1], ir[got - 1]}, now);
+        // One DC level per push for the heart-rate page plot (time-gated
+        // inside the store). Pushed even without a finger so the plot shows
+        // the dropout instead of freezing.
+        store_->pushIrHistory(max_ir, now);
 
         if (finger_present) {
             const int bpm_value = hr_.bpm();

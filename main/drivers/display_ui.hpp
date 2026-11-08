@@ -41,6 +41,16 @@ struct UiFrame {
     BadgeDecor clock_decor = BadgeDecor::None;
     bool battery_known = false;  // hide the battery slot when false
     char main[96]{};    // body, up to three lines
+    // IR waveform for the heart-rate page: min-max normalised DC levels,
+    // 0..255, oldest first. The composer fills it (see core/plot.hpp); the
+    // driver only maps bytes to pixels. When `show_plot` is set the canvas
+    // below replaces body rows 2-3, so `main` carries just the header line.
+    static constexpr size_t kPlotPoints = 64;
+    static constexpr int16_t kPlotY = 24;        // first text row ends at y=20
+    static constexpr int16_t kPlotHeight = 20;  // rows 2-3 region (24..44)
+    uint8_t plot[kPlotPoints]{};
+    uint8_t plot_count = 0;  // valid prefix of plot (<= kPlotPoints)
+    bool show_plot = false;
     char task[24]{};    // current assignment
     // Hint bar, one slot per physical button so the text sits under the key it
     // describes: V (left), O (centre), `<` (right).
@@ -99,6 +109,8 @@ private:
                               lv_text_align_t align);
     lv_obj_t *createRowLabel(lv_obj_t *parent, int16_t y);
     lv_obj_t *createHoldBar(lv_obj_t *parent);
+    lv_obj_t *createPlotCanvas(lv_obj_t *parent);
+    void drawPlot(const UiFrame &frame);
     void createScrollbar(lv_obj_t *parent);
     void updateScrollbar(const UiFrame &frame);
     void positionStatusSlots(bool battery_known);
@@ -119,6 +131,7 @@ private:
     lv_obj_t *label_hint_left_ = nullptr;
     lv_obj_t *label_hint_center_ = nullptr;
     lv_obj_t *label_hint_right_ = nullptr;
+    lv_obj_t *plot_canvas_ = nullptr;
     lv_obj_t *hint_bg_ = nullptr;
     lv_obj_t *label_rows_[kRowCount]{};
     lv_obj_t *bar_track_ = nullptr;
@@ -129,6 +142,9 @@ private:
     ComposeFn compose_ = nullptr;
     void *compose_ctx_ = nullptr;
     UiFrame last_frame_{};
+    // 128x20 I1 canvas (320 B) plus align slack for the canvas draw buffer.
+    static constexpr size_t kPlotBufSize = 384;
+    alignas(4) uint8_t plot_buf_[kPlotBufSize]{};
     bool has_frame_ = false;
     uint32_t last_compose_ms_ = 0;
     alignas(4) uint8_t draw_buffer_[kBufferSize + kPaletteSize]{};

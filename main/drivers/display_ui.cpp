@@ -111,6 +111,10 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
             return ESP_ERR_NO_MEM;
         }
     }
+    plot_canvas_ = createPlotCanvas(screen);
+    if (plot_canvas_ == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
     createScrollbar(screen);
     if (bar_track_ == nullptr || bar_thumb_ == nullptr) {
         return ESP_ERR_NO_MEM;
@@ -120,7 +124,8 @@ esp_err_t DisplayUi::init(Ssd1306 &display)
     if (label_clock_ == nullptr || label_bt_ == nullptr || label_wifi_ == nullptr ||
         label_battery_ == nullptr || label_main_ == nullptr || label_task_ == nullptr ||
         label_hint_left_ == nullptr || label_hint_center_ == nullptr ||
-        label_hint_right_ == nullptr || hint_bg_ == nullptr || bar_hold_ == nullptr) {
+        label_hint_right_ == nullptr || hint_bg_ == nullptr || bar_hold_ == nullptr ||
+        plot_canvas_ == nullptr) {
         return ESP_ERR_NO_MEM;
     }
     lv_label_set_text(label_main_, "MacroBand");
@@ -360,6 +365,101 @@ void DisplayUi::updateScrollbar(const UiFrame &frame)
     lv_obj_set_height(bar_thumb_, thumb_h);
 }
 
+lv_obj_t *DisplayUi::createPlotCanvas(lv_obj_t *parent)
+{
+    lv_obj_t *canvas = lv_canvas_create(parent);
+    if (canvas == nullptr) {
+        return nullptr;
+    }
+    // Clear the widget's default chrome FIRST. In LVGL the geometry is style
+    // state (LV_STYLE_X/Y/WIDTH/HEIGHT), so `lv_obj_remove_style_all()` wipes
+    // the position and size too: running it after set_pos/set_size dropped the
+    // canvas back to (0,0) over the status bar. Order matters — strip styles,
+    // then set buffer, then size, then position last.
+    lv_obj_remove_style_all(canvas);
+    lv_obj_set_style_radius(canvas, 0, 0);
+    lv_obj_set_style_border_width(canvas, 0, 0);
+    lv_obj_set_style_pad_all(canvas, 0, 0);
+    lv_obj_clear_flag(canvas, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_canvas_set_buffer(canvas, plot_buf_, kDisplayWidth, UiFrame::kPlotHeight,
+                         LV_COLOR_FORMAT_I1);
+    // Indexed 1-bit palette: 0 is the background, 1 the trace. Inversion is
+    // handled at draw time by swapping which colour fills what.
+    lv_canvas_set_palette(canvas, 0, lv_color_to_32(lv_color_black(), LV_OPA_COVER));
+    lv_canvas_set_palette(canvas, 1, lv_color_to_32(lv_color_white(), LV_OPA_COVER));
+    lv_obj_set_size(canvas, kDisplayWidth, UiFrame::kPlotHeight);
+    // Body rows 2-3 (y 24..44): the header line stays above, task below.
+    lv_obj_set_pos(canvas, 0, UiFrame::kPlotY);
+    lv_obj_add_flag(canvas, LV_OBJ_FLAG_HIDDEN);
+    // One init line: geometry is style state, so a wrong call order silently
+    // snaps this to (0,0) over the status bar. Cheap proof at boot. The coords
+    // are resolved lazily, hence the explicit layout update before reading.
+    lv_obj_update_layout(canvas);
+    ESP_LOGI(TAG, "plot canvas x=%d y=%d w=%d h=%d", static_cast<int>(lv_obj_get_x(canvas)),
+             static_cast<int>(lv_obj_get_y(canvas)),
+             static_cast<int>(lv_obj_get_width(canvas)),
+             static_cast<int>(lv_obj_get_height(canvas)));
+    return canvas;
+}
+
+void DisplayUi::drawPlot(const UiFrame &frame)
+{
+    if (plot_canvas_ == nullptr) {
+        return;
+    }
+    const lv_color_t bg = frame.inverted ? lv_color_white() : lv_color_black();
+    const lv_color_t fg = frame.inverted ? lv_color_black() : lv_color_white();
+    lv_canvas_fill_bg(plot_canvas_, bg, LV_OPA_COVER);
+    size_t n = frame.plot_count;
+    if (n > UiFrame::kPlotPoints) {
+        n = UiFrame::kPlotPoints;
+    }
+    if (n >= 2) {
+        const int32_t w = kDisplayWidth;
+        const int32_t h = UiFrame::kPlotHeight;
+        // Oldest sample at the left edge, newest at the right; 0 at the
+        // bottom row, 255 at the top.
+        int32_t px = 0;
+        int32_t py = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t x = static_cast<int32_t>(i * (w - 1) / (n - 1));
+            const int32_t y =
+                static_cast<int32_t>(h - 1 - frame.plot[i] * (h - 1) / 255);
+            if (i == 0) {
+                lv_canvas_set_px(plot_canvas_, x, y, fg, LV_OPA_COVER);
+            } else {
+                // Bresenham segment from the previous point.
+                int32_t x0 = px;
+                int32_t y0 = py;
+                const int32_t dx = x >= x0 ? x - x0 : x0 - x;
+                const int32_t sx = x0 < x ? 1 : -1;
+                const int32_t dy = y >= y0 ? y0 - y : y - y0;
+                const int32_t sy = y0 < y ? 1 : -1;
+                int32_t err = dx + dy;
+                for (;;) {
+                    lv_canvas_set_px(plot_canvas_, x0, y0, fg, LV_OPA_COVER);
+                    if (x0 == x && y0 == y) {
+                        break;
+                    }
+                    const int32_t e2 = 2 * err;
+                    if (e2 >= dy) {
+                        err += dy;
+                        x0 += sx;
+                    }
+                    if (e2 <= dx) {
+                        err += dx;
+                        y0 += sy;
+                    }
+                }
+            }
+            px = x;
+            py = y;
+        }
+    }
+    lv_obj_invalidate(plot_canvas_);
+}
+
 lv_obj_t *DisplayUi::createHoldBar(lv_obj_t *parent)
 {
     lv_obj_t *bar = lv_bar_create(parent);
@@ -513,6 +613,21 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     }
     if (!has_frame_ || std::strcmp(frame.task, last_frame_.task) != 0) {
         lv_label_set_text(label_task_, frame.task);
+    }
+    // Heart-rate page waveform: the canvas sits exactly over body rows 2-3
+    // (y 24..44), which the composer leaves out of `main` while plotting.
+    if (plot_canvas_ != nullptr &&
+        (!has_frame_ || frame.show_plot != last_frame_.show_plot)) {
+        if (frame.show_plot) {
+            lv_obj_remove_flag(plot_canvas_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(plot_canvas_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (plot_canvas_ != nullptr && frame.show_plot &&
+        (!has_frame_ || invert_changed || frame.plot_count != last_frame_.plot_count ||
+         std::memcmp(frame.plot, last_frame_.plot, UiFrame::kPlotPoints) != 0)) {
+        drawPlot(frame);
     }
     if (!has_frame_ || std::strcmp(frame.hint_left, last_frame_.hint_left) != 0) {
         lv_label_set_text(label_hint_left_, frame.hint_left);

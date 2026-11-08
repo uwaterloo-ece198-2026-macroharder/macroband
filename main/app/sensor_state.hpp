@@ -48,6 +48,14 @@ struct ImuState {
 struct PpgState {
     PpgReading reading{};
     uint32_t updated_ms = 0;
+    // Recent IR DC levels for the heart-rate page plot, oldest first. The
+    // companion `ir_hist_count` caps the valid prefix; the composer normalises
+    // over it (see core/plot.hpp), so the plot always spans its own window.
+    // Size = kIrPlotWindowMs / kIrHistoryPushMs (asserted in sensor_state.cpp).
+    static constexpr size_t kIrHistoryLen = 32;
+    uint32_t ir_hist[kIrHistoryLen]{};
+    uint8_t ir_hist_count = 0;
+    uint32_t ir_hist_ms = 0;  // last push, for the hub's cadence gate
 };
 
 struct HrState {
@@ -60,8 +68,8 @@ struct BatteryState {
     uint32_t updated_ms = 0;
 };
 
-// Plain POD copy of the whole store. Small (well under 128 bytes), safe to
-// hold for as long as a reader likes.
+// Plain POD copy of the whole store. Small (a few hundred bytes with the IR
+// history), safe to hold for as long as a reader likes.
 struct SensorData {
     ImuState imu;
     PpgState ppg;
@@ -129,6 +137,10 @@ public:
     // mixes esp_timer and FreeRTOS ticks.
     void setImu(const ImuSample &sample, uint32_t now_ms);
     void setPpg(const PpgReading &reading, uint32_t now_ms);
+    // Record one IR DC level for the plot window. Time-gated to
+    // kIrHistoryPushMs so the window spans seconds, not FIFO chunks; drops
+    // the oldest entry once full.
+    void pushIrHistory(uint32_t ir, uint32_t now_ms);
     void setHr(const HrReading &reading, uint32_t now_ms);
 
     // Contact lost: stamp the group and clear the value, so readers see "no

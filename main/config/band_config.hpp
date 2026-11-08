@@ -70,6 +70,11 @@ inline constexpr uint32_t kPpgFingerThreshold = 3000;
 // the sensor" from "there is a usable pulse". Tune on the bicep strap.
 inline constexpr uint16_t kPpgMinPerfusionPermille = 10;  // 1.0%
 inline constexpr uint32_t kPpgSampleRateHz = 25;        // 100 sps / 4-sample average
+// IR history for the heart-rate page plot: the trace spans the last 4 s.
+// One DC level per push; 125 ms keeps it smooth across 128 px without
+// storing the full 25 Hz stream.
+inline constexpr uint32_t kIrPlotWindowMs = 4000;
+inline constexpr uint32_t kIrHistoryPushMs = 125;
 
 // Staleness limits for consumers of SensorStore. Past these ages a reading is
 // treated as absent rather than repeated.

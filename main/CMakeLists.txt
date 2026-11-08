@@ -12,6 +12,7 @@ idf_component_register(
         "app/time_zone.cpp"
         "app/ui_status.cpp"
         "core/clock.cpp"
+        "core/plot.cpp"
         "core/ui_model.cpp"
         "irq/irq.cpp"
         "irq/app_event.cpp"

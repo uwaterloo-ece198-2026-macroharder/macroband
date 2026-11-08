@@ -7,6 +7,7 @@
 #include "app/fitness_zone.hpp"
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
+#include "core/plot.hpp"
 #include "config/band_config.hpp"
 #include "config/ui_config.hpp"
 #include "esp_app_desc.h"
@@ -220,6 +221,23 @@ void writeRows(UiFrame &frame, const RowList &rows, uint8_t index, uint8_t top)
 // Home
 // ---------------------------------------------------------------------------
 
+// Fill the heart-rate page IR plot from the store window. Layout is 4 s of
+// min-max normalised DC, oldest first; returns true when it can be drawn.
+bool fillIrPlot(UiFrame &frame, const SensorData &data)
+{
+    static_assert(UiFrame::kPlotPoints >= PpgState::kIrHistoryLen,
+                  "frame plot buffer must hold the whole IR window");
+    uint8_t plot[UiFrame::kPlotPoints]{};
+    const size_t n = normalizePlot(data.ppg.ir_hist, data.ppg.ir_hist_count, plot,
+                                   UiFrame::kPlotPoints);
+    frame.show_plot = n >= 2;
+    frame.plot_count = static_cast<uint8_t>(frame.show_plot ? n : 0);
+    for (size_t i = 0; i < frame.plot_count; ++i) {
+        frame.plot[i] = plot[i];
+    }
+    return frame.show_plot;
+}
+
 void composeHeartRate(UiFrame &frame, const SensorData &data, const UiStatus &status,
                       const BandUiState &ui, uint32_t now_ms, bool ppg_ready)
 {
@@ -238,13 +256,23 @@ void composeHeartRate(UiFrame &frame, const SensorData &data, const UiStatus &st
         return;
     }
 
+    // The IR trace is the signal-quality readout, so it stays on screen through
+    // weak contact and dropouts: that is exactly when it shows whether the
+    // sensor is recovering. The header line explains the state above it.
+    fillIrPlot(frame, data);
+
     const bool fresh = freshFor(data.hr.updated_ms, now_ms, kHrMaxAgeMs);
     const bool good = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs) &&
                       data.hr.reading.contact == ContactState::Good;
     if (good) {
         const ZoneState zone = zoneState(status, data.hr, now_ms);
-        if (zone != ZoneState::Unknown) {
-            std::snprintf(frame.main, sizeof(frame.main), "%u bpm\n%s%s",
+        // The zone word shares the value line, so body rows 2-3 stay free
+        // for the IR plot below. Longest line is "250 ^ Slow down" (15).
+        if (zone == ZoneState::In) {
+            std::snprintf(frame.main, sizeof(frame.main), "%u bpm OK",
+                          static_cast<unsigned>(data.hr.reading.bpm));
+        } else if (zone != ZoneState::Unknown) {
+            std::snprintf(frame.main, sizeof(frame.main), "%u %s%s",
                           static_cast<unsigned>(data.hr.reading.bpm), zoneArrow(zone),
                           zoneWord(zone));
         } else {
