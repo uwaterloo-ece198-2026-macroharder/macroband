@@ -35,12 +35,16 @@ struct UiStatus {
     uint16_t target_reps = 0;  // 0 = no target
     uint16_t zone_low = 0;    // 0 = no zone set
     uint16_t zone_high = 0;
+    // Session phase pushed by the `set_block` command (protocol §3.2).
+    // One of warmup/cardio/strength/cooldown; empty = not yet pushed.
+    char block[10]{};
     int32_t last_ack_seq = -1;  // -1 = no ack this boot
 
     bool hasBandNumber() const { return band_number != 0; }
     bool hasParticipant() const { return participant[0] != '\0'; }
     bool hasAssignment() const { return assignment[0] != '\0'; }
     bool hasZone() const { return zone_low != 0 && zone_high > zone_low; }
+    bool hasBlock() const { return block[0] != '\0'; }
     bool btUp() const { return bt == LinkState::Up; }
     bool wifiUp() const { return wifi == LinkState::Up; }
 };
@@ -52,10 +56,11 @@ void uiStatusSetWifi(LinkState state);
 // terminates. Call once the pairing/assignment path knows the identity.
 void uiStatusSetIdentity(uint16_t band_number, const char *participant);
 
-// Assignment and zone commands (protocol §3.2). Both are safe from the NimBLE
-// host task; the composer only reads a snapshot.
+// Assignment, zone and block commands (protocol §3.2). All are safe from
+// the NimBLE host task; the composer only reads a snapshot.
 void uiStatusSetAssignment(const char *exercise, uint16_t target_reps);
 void uiStatusSetZone(uint16_t low_bpm, uint16_t high_bpm);
+void uiStatusSetBlock(const char *block);
 void uiStatusSetAckSeq(int32_t acked_seq);
 
 UiStatus uiStatusSnapshot();

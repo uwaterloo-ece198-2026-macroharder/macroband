@@ -67,6 +67,19 @@ void uiStatusSetZone(uint16_t low_bpm, uint16_t high_bpm)
     portEXIT_CRITICAL(&g_lock);
 }
 
+void uiStatusSetBlock(const char *block)
+{
+    portENTER_CRITICAL(&g_lock);
+    size_t i = 0;
+    if (block != nullptr) {
+        for (; i + 1 < sizeof(g_status.block) && block[i] != '\0'; ++i) {
+            g_status.block[i] = block[i];
+        }
+    }
+    g_status.block[i] = '\0';
+    portEXIT_CRITICAL(&g_lock);
+}
+
 void uiStatusSetAckSeq(int32_t acked_seq)
 {
     portENTER_CRITICAL(&g_lock);

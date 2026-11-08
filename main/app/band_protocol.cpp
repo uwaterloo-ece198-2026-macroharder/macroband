@@ -150,6 +150,19 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
         } else {
             ESP_LOGW(TAG, "set_exercise rejected (missing exercise)");
         }
+    } else if (std::strcmp(cmd->valuestring, "set_block") == 0) {
+        const cJSON *block = cJSON_GetObjectItemCaseSensitive(root, "block");
+        if (cJSON_IsString(block) && block->valuestring != nullptr &&
+            (std::strcmp(block->valuestring, "warmup") == 0 ||
+             std::strcmp(block->valuestring, "cardio") == 0 ||
+             std::strcmp(block->valuestring, "strength") == 0 ||
+             std::strcmp(block->valuestring, "cooldown") == 0)) {
+            uiStatusSetBlock(block->valuestring);
+            ESP_LOGI(TAG, "block \"%s\"", block->valuestring);
+            result.known = true;
+        } else {
+            ESP_LOGW(TAG, "set_block rejected (unknown block)");
+        }
     } else if (std::strcmp(cmd->valuestring, "cue") == 0) {
         const cJSON *kind = cJSON_GetObjectItemCaseSensitive(root, "kind");
         if (cJSON_IsString(kind) && kind->valuestring != nullptr) {

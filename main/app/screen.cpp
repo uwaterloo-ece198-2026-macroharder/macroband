@@ -305,9 +305,19 @@ void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &s
     // Identity, participant code and signal quality have no producers yet.
     // %.5s keeps "P <code>  BT+ Wi-" inside 16 glyphs; longer codes are
     // abbreviated rather than clipped.
-    std::snprintf(frame.main, sizeof(frame.main), "%s\nP %.5s  BT%c Wi%c\nBAT %s", band,
-                  participant, status.btUp() ? '+' : '-', status.wifiUp() ? '+' : '-',
-                  battery);
+    // Once the server pushes the session phase (`set_block`), the third line
+    // names it instead of the battery: the bar and the Sys page keep the
+    // charge visible, and the phase is the glanceable item mid-session.
+    // "BLK strength" is 12 glyphs, inside the 16-glyph line budget.
+    if (status.hasBlock()) {
+        std::snprintf(frame.main, sizeof(frame.main), "%s\nP %.5s  BT%c Wi%c\nBLK %s", band,
+                      participant, status.btUp() ? '+' : '-', status.wifiUp() ? '+' : '-',
+                      status.block);
+    } else {
+        std::snprintf(frame.main, sizeof(frame.main), "%s\nP %.5s  BT%c Wi%c\nBAT %s", band,
+                      participant, status.btUp() ? '+' : '-', status.wifiUp() ? '+' : '-',
+                      battery);
+    }
     const bool fresh = freshFor(data.hr.updated_ms, now_ms, kHrMaxAgeMs);
     std::snprintf(frame.task, sizeof(frame.task), "HR signal: %s",
                   fresh ? contactName(data.hr.reading.contact) : ui_cfg::kUnknownNumber);

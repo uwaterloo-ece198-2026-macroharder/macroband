@@ -45,7 +45,8 @@ remain outstanding.
 | Wi-Fi station | ✅ enterprise verified | PEAP/MSCHAPv2 to `eduroam`: associated, DHCP, SNTP; STA TX capped at 8.5 dBm for the Super Mini rail; see `docs/WIFI_ENTERPRISE_BRINGUP.md` |
 | WebSocket transport | ❌ | Not implemented |
 | Buffer / ack / resume | ⚠️ ack parsed | `ack` updates status and confirms the request frame; no retransmit ring yet |
-| Server commands | ✅ applied | BLE `command` parses `set_zone`, `set_exercise`, `cue`; replies over a new `command_ack` notification |
+| Server commands | ✅ applied | BLE `command` parses `set_zone`, `set_exercise`, `set_block`, `cue`; replies over a new `command_ack` notification |
+| Session block | ✅ stored + shown | `set_block` stores the session phase; the Status page third line shows `BLK <block>` once pushed |
 | HR zone / over-zone cue | ✅ | `set_zone` drives the Home zone word/arrow, local over-zone alert and rate-limited cue |
 | RPE / call / resting | ✅ UI + upload | RPE 1–10, 5 s undo, call/urgent state machine; `activity.rpe` + additive `resting`/`request` fields ride `frames` |
 | Reps / quality / intensity | ❌ | Not implemented |
@@ -492,7 +493,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 3. **WebSocket `/ws/device`** — `hello`/`welcome`, `ack`, resume, keepalive, reconnect/backoff. The `GET /api/time` half of the Wi-Fi path exists and is unverified against a server.
 4. **HTTP `POST /api/ingest`** — implemented in the host relay only, not on the band.
 5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer. The BLE `ack` is parsed and confirms the current frame, but there is no retransmit ring and frames are dropped while Wi-Fi pauses notifications.
-6. **Server commands** — `set_zone`, `set_exercise`, `cue` and `command_ack` are implemented over BLE. WebSocket command pushes are not.
+6. **Server commands** — `set_zone`, `set_exercise`, `set_block`, `cue` and `command_ack` are implemented over BLE. WebSocket command pushes are not.
 7. **HR zone logic** — below/in/above classification, local over-zone cue and alert are implemented from `set_zone`; the server can still derive the zone if the band omits it.
 8. **Reps / quality / intensity** — per-exercise rep counting, consistency, ROM, smoothness, baseline are still missing. Home page 3 remains a placeholder.
 9. **RPE value path** — implemented (`activity.rpe` in the next frame). Call/urgent and resting upload as additive `activity.request` / `activity.resting` fields; the current Azrust server ignores them until it adopts the fields.
