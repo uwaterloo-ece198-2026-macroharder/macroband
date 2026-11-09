@@ -247,10 +247,13 @@ rom = sat(A_med / A0)          A_med = median of the last 3 rep amplitudes
 cv_A   = std(A over buffer) / mean(A)
 cv_T   = std(T over buffer) / mean(T)
 d_shape= mean(1 - corr(W_i, W_med))                    (0 = identical shapes)
-consistency = 1 - ( min(1, cv_A/0.35) + min(1, cv_T/0.35) + min(1, d_shape/0.35) ) / 3
+bad    = max( min(1, cv_A/0.35), min(1, cv_T/0.35), min(1, d_shape/0.35) )
+consistency = 1 - bad
 ```
 
-This is the one subscore that needs no calibration, because "similar to the last rep" is already self-referential. `0.35` is the variability at which a term scores zero *(tune)*.
+This is the one subscore that needs no calibration, because "similar to the last rep" is already self-referential. `0.35` is the variability at which a dimension scores zero *(tune)*.
+
+The aggregation is `max`, not a mean, and that is deliberate: averaging caps a fully inconsistent dimension at 0.67, which sits above the 0.6 check threshold, so a participant whose amplitude swung 40% every rep would sail through. Consistency is "as consistent as the weakest of amplitude, tempo and shape", which is also the plain-language meaning an instructor would expect. Measured: steady reps 0.95, ±40 % alternating amplitude 0.00.
 
 Correlation alone is **not** sufficient here, and this was measured, not assumed: two reps at half and full amplitude correlate at **r = 1.000**, and a jerky rep correlates with a smooth one at **r = 0.997**. Correlation is scale-invariant and dominated by the fundamental, so it cannot see the two things the spec asks about — tempo and amplitude. Hence the explicit `cv_A` and `cv_T` terms; `corr` only contributes shape.
 
@@ -271,7 +274,7 @@ The band sends the three subscores and **no aggregate**. The geometric mean belo
 
 ### 6.4 Gates — when to send nothing
 
-Compute `quality` only when **all** of these hold; otherwise omit the field:
+Compute `quality` only when **all** of these hold; otherwise omit the field. Implemented in `ActivityAggregator::closeWindow`.
 
 1. An exercise with a category is assigned.
 2. A baseline exists for this participant × exercise (§7).
@@ -280,6 +283,8 @@ Compute `quality` only when **all** of these hold; otherwise omit the field:
 5. The window is not "not worn" (§4.3) and the last IMU sample is < 500 ms old (`kImuMaxAgeMs`).
 
 Gate 3 is what makes the first ~10 s of every set quality-free. That is correct: consistency over two reps is noise. The Home-3 card shows `--` until quality appears.
+
+Quality also persists for up to 20 s after a set stops, because the buffer is a 20 s window, not "since the last rep". A participant who pauses briefly keeps their last score; one who stops for good loses it. That is the intended reading: the score describes the last few reps, not the instant.
 
 ---
 
@@ -329,12 +334,14 @@ Defaults marked *(tune)* must be refitted on labelled data (§11) before the "ch
 | `N_wave` | 40 | points | waveform resample length |
 | `N_reps` | 6 | reps | buffer depth (≥ 3 required live) |
 | `T_buf` | 20 | s | rep buffer age limit |
+| `N_calib` | 3 | reps | calibration reps per exercise |
+| `k_baseline_alpha` | 0.05 | – | improve-only baseline EMA at window close |
 | `U_lo` | 0.50 | – | `sat()` knee: 50% of baseline scores 0 |
 | `cv_cap` | 0.35 | – | variability that scores 0 |
 | `r_floor` | 0.02 | – | curvature floor in the smoothness ratio |
 | `k_alg` | `"q1"` | – | the `alg` field value |
 
-RAM: buffer is 6 × (40 + 4) floats ≈ 1.1 KB; everything else is a few dozen words. Five biquads at 25 Hz is well under 1 % CPU.
+RAM: 6 rep records (40-point waveform, amplitude, period, curvature, stamp) ≈ 1.05 KB, plus one 160-sample segment buffer ≈ 0.64 KB and the rest of the state — about **1.9 KB** for the instance. Five biquads at 25 Hz is well under 1 % CPU; the quality math (resample, median, correlation) runs once per rep and once per window, not per sample.
 
 ---
 
@@ -388,7 +395,18 @@ Rep detection, 25 Hz synthetic, 6 mg/axis noise unless noted. "Cycles" is the nu
 | still, `LowerBody` | 60 s | – | 0 |
 | still at 20 mg/axis noise | 60 s | – | 3 |
 
-The last row is the honest limit: at three times the sensor's real noise the "still" signal is a real 20 mg oscillation, and nothing can tell it from a small movement. At realistic noise it is zero. Both counters agreed in every case (the confidence flag never fired), which is what the flag is for — it should be quiet on clean data and loud on noise, and high noise is where it earns its keep in slice 3.
+The last row is the honest limit: at three times the sensor's real noise the "still" signal is a real 20 mg oscillation, and nothing can tell it from a small movement. At realistic noise it is zero.
+
+Quality, same harness: 35 s sets (long enough that the ramp-up reps age out of the 20 s buffer), last scored window of each set, baseline carried over from the first set:
+
+| Case | consistency | rom | smoothness |
+| --- | --- | --- | --- |
+| steady 0.18 g reps | 0.97 | 1.00 | 1.00 |
+| half the amplitude (0.09 g) | 0.96 | 0.02 | 0.94 |
+| jerky (3.5 Hz component) | 0.93 | 1.00 | 0.00 |
+| amplitude alternating ±60 % | 0.40 | 0.48 | 1.00 |
+
+Each case moves exactly the dimension it should and leaves the others alone, which is the property that makes a "check form" flag mean something. Note the first ~20 s of any set reads lower on consistency (0.70-0.80): the buffer still holds the first reps, which were measured while the rep envelope was still ramping. It self-corrects and it errs towards under-claiming.
 
 On-target acceptance for the real build:
 

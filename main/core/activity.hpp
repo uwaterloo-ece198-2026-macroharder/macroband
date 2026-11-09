@@ -12,8 +12,11 @@ namespace band {
 // Slices implemented so far:
 //   1. ENMO intensity, active fraction, worn/not-worn (§4).
 //   2. Rep detection: amplitude-adaptive hysteresis, period gate, confidence (§5).
-// Quality (§6) is still missing; the per-rep amplitude and period it needs are
-// measured here already.
+//   3. Quality: rom / consistency / smoothness against a personal baseline (§6, §7).
+//
+// The baseline lives in RAM. Persisting it per (participant, exercise) is the
+// application's job: save baseline() when a set ends, restore it with
+// setBaseline() after setAssignment().
 //
 // The filter coefficients assume the sensor task's ~25 Hz cadence
 // (kSensorLoopTickMs = 40). A materially different poll rate means redesigning
@@ -45,6 +48,23 @@ enum class RepGate : uint8_t {
 // non-repetition work. Both interpretations therefore land somewhere sensible.
 RepGate repGateFor(const char *exercise, const char *category);
 
+// Movement quality for the assigned exercise (ACTIVITY_SCORING §6). All three
+// are 0..1, higher is better, and all three are always produced together — the
+// protocol carries the object or nothing, never a partial score.
+struct QualityScores {
+    float consistency = 0.0f;
+    float rom = 0.0f;
+    float smoothness = 0.0f;
+};
+
+// The participant's own good reps for this exercise (§7). `valid == false` means
+// not captured yet, so no quality can be reported.
+struct QualityBaseline {
+    float amp_g = 0.0f;          // A0: 75th percentile rep amplitude, peak-to-peak
+    float curvature = 0.0f;      // R0: median normalized curvature
+    bool valid = false;
+};
+
 // A closed window. `worn == false` is the only field that suppresses the others:
 // when the band is off, the caller omits intensity, reps and quality entirely
 // (ACTIVITY_SCORING §4.3), which is what keeps a band on a table from raising a
@@ -55,9 +75,13 @@ struct ActivityWindow {
     float intensity = 0.0f;        // 0..1, (ENMO - quiet) / span
     float active_fraction = 0.0f;  // share of samples with |lin| above the floor
     uint8_t reps = 0;              // completed reps that passed the period gate
-    // The two counters (h and 1.6 h) agreed to within one rep. Not sent on the
-    // wire; quality gating uses it (ACTIVITY_SCORING §6.4, gate 4).
+    // The two counters agreed closely enough to trust the count for quality
+    // (ACTIVITY_SCORING §5.4, §6.4 gate 4).
     bool reps_consistent = true;
+    // False whenever quality could not be computed honestly (§6.4), which is
+    // most of the first set: the object is omitted rather than defaulted.
+    bool has_quality = false;
+    QualityScores quality;
 };
 
 class ActivityAggregator {
@@ -102,9 +126,15 @@ public:
     float quietEnmo() const { return quiet_enmo_; }
     void setQuietEnmo(float enmo_g);
 
-    // Last accepted rep, for logging and for the quality slice.
+    // Last accepted rep, for logging.
     float lastRepAmplitudeG() const { return last_rep_amp_g_; }
     float lastRepPeriodS() const { return last_rep_period_s_; }
+
+    // Personal baseline for the current exercise. Restore a stored one after
+    // setAssignment(); read it back at the end of a set to persist it. Passing
+    // an invalid baseline clears it.
+    QualityBaseline baseline() const;
+    void setBaseline(const QualityBaseline& baseline);
 
 private:
     enum class RepState : uint8_t { Idle, Trough, Peak };
@@ -117,9 +147,23 @@ private:
         uint8_t count = 0;
     };
 
-    void closeWindow();
+    // Per accepted rep, in arrival order. The ring is small (six) because a
+    // quality score over more than ~20 s of reps describes the set, not now.
+    struct RepRecord {
+        float amp_g = 0.0f;
+        float period_s = 0.0f;
+        float curvature = 0.0f;
+        uint32_t completed_ms = 0;
+        float wave[40] = {};
+    };
+
+    void closeWindow(uint32_t now_ms);
     bool decideWorn() const;
     void feedTracker(RepTracker& tracker, float m, float h, uint32_t now_ms, bool primary);
+    void pushSegment(float m);
+    void finalizeRep(float period_s, uint32_t now_ms);
+    void computeQuality(ActivityWindow& window, uint32_t now_ms);
+    void updateBaseline(float amp_med_g, float curvature_med);
 
     uint32_t window_ms_ = kDefaultWindowMs;
 
@@ -160,6 +204,16 @@ private:
     RepTracker secondary_{};
     float last_rep_amp_g_ = 0.0f;
     float last_rep_period_s_ = 0.0f;
+
+    // Quality (§6, §7).
+    RepRecord reps_[6];
+    uint32_t rep_fill_ = 0;
+    float seg_buf_[160] = {};
+    uint32_t seg_len_ = 0;
+    QualityBaseline baseline_{};
+    uint8_t calibration_reps_ = 0;
+    float calibration_amp_[3] = {};
+    float calibration_curv_[3] = {};
 
     ActivityWindow pending_{};
     bool have_pending_ = false;

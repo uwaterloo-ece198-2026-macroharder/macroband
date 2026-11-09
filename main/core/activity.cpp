@@ -1,10 +1,11 @@
-// Per-window accelerometer metrics (docs/ACTIVITY_SCORING.md §3-§5).
+// Per-window accelerometer metrics (docs/ACTIVITY_SCORING.md §3-§7).
 // Pure C++: no ESP-IDF, no FreeRTOS, no heap. See test/activity_test.cpp.
 
 #include "core/activity.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace band {
 namespace {
@@ -83,6 +84,18 @@ constexpr float kUpperBodyMaxS = 5.0f;
 constexpr float kGenericMinS = 0.8f;
 constexpr float kGenericMaxS = 6.0f;
 
+// Quality (§6). One rep sample buffer holds the longest accepted rep with
+// slack: 6.4 s at 25 Hz.
+constexpr uint32_t kWavePoints = 40;
+constexpr uint32_t kSegmentCapacity = 160;
+constexpr uint32_t kQualityMinReps = 3;
+constexpr float kSatKnee = 0.5f;         // sat(u) hits 0 at 50% of baseline
+constexpr float kVariabilityCap = 0.35f; // variability that scores 0
+constexpr float kSmoothnessFloor = 0.02f;
+constexpr float kBaselineAlpha = 0.05f;  // raise-only EMA at window close
+constexpr uint32_t kCalibrationReps = 3;
+constexpr uint32_t kQualityBufferMs = 20000;
+
 // A window is only published when it holds at least this share of the nominal
 // sample count; after a stall (Wi-Fi association, I2C retries) the summary
 // would be computed from a handful of samples.
@@ -92,6 +105,13 @@ constexpr uint32_t kMinCoveragePercent = 50;
 inline float clamp01(float v)
 {
     return std::clamp(v, 0.0f, 1.0f);
+}
+
+// Maps "relative to the personal baseline" to 0..1: at the baseline it is 1,
+// at half the baseline it is 0.
+inline float sat(float u)
+{
+    return std::clamp((u - kSatKnee) / (1.0f - kSatKnee), 0.0f, 1.0f);
 }
 
 inline char lowerAscii(char c)
@@ -118,6 +138,90 @@ bool icontains(const char *haystack, const char *needle)
         }
     }
     return false;
+}
+
+// Sorts in place, so callers pass a scratch copy.
+float medianOf(float *v, uint32_t n)
+{
+    if (n == 0) {
+        return 0.0f;
+    }
+    for (uint32_t i = 1; i < n; ++i) {
+        const float key = v[i];
+        uint32_t j = i;
+        while (j > 0 && v[j - 1] > key) {
+            v[j] = v[j - 1];
+            --j;
+        }
+        v[j] = key;
+    }
+    return (n % 2u == 0u) ? 0.5f * (v[n / 2u - 1u] + v[n / 2u]) : v[n / 2u];
+}
+
+// 75th percentile by linear interpolation: the baseline should sit near a good
+// rep, not at the median, so half the reps do not score below 1.0 by design.
+float percentile75(float *v, uint32_t n)
+{
+    if (n == 0) {
+        return 0.0f;
+    }
+    medianOf(v, n);  // sorts
+    if (n == 1) {
+        return v[0];
+    }
+    const float index = 0.75f * static_cast<float>(n - 1);
+    const uint32_t lo = static_cast<uint32_t>(index);
+    const uint32_t hi = std::min(lo + 1u, n - 1u);
+    return v[lo] + (v[hi] - v[lo]) * (index - static_cast<float>(lo));
+}
+
+void resampleTo(const float *src, uint32_t n, float *dst, uint32_t points)
+{
+    if (n == 0) {
+        std::memset(dst, 0, points * sizeof(float));
+        return;
+    }
+    if (n == 1) {
+        for (uint32_t k = 0; k < points; ++k) {
+            dst[k] = src[0];
+        }
+        return;
+    }
+    const float last = static_cast<float>(n - 1);
+    for (uint32_t k = 0; k < points; ++k) {
+        const float pos = static_cast<float>(k) * last / static_cast<float>(points - 1);
+        const uint32_t i = static_cast<uint32_t>(pos);
+        const float frac = pos - static_cast<float>(i);
+        const float a = src[i];
+        const float b = src[i + 1 < n ? i + 1 : i];
+        dst[k] = a + (b - a) * frac;
+    }
+}
+
+// Pearson correlation of two equal-length waveforms. Returns 0 for a flat
+// signal, which scores as "no shape match" rather than as perfect agreement.
+float correlation(const float *a, const float *b, uint32_t n)
+{
+    float mean_a = 0.0f;
+    float mean_b = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        mean_a += a[i];
+        mean_b += b[i];
+    }
+    mean_a /= static_cast<float>(n);
+    mean_b /= static_cast<float>(n);
+    float num = 0.0f;
+    float den_a = 0.0f;
+    float den_b = 0.0f;
+    for (uint32_t i = 0; i < n; ++i) {
+        const float x = a[i] - mean_a;
+        const float y = b[i] - mean_b;
+        num += x * y;
+        den_a += x * x;
+        den_b += y * y;
+    }
+    const float den = std::sqrt(den_a * den_b);
+    return den > 1e-9f ? num / den : 0.0f;
 }
 
 }  // namespace
@@ -174,6 +278,9 @@ void ActivityAggregator::reset(uint32_t now_ms)
     last_rep_amp_g_ = 0.0f;
     last_rep_period_s_ = 0.0f;
 
+    rep_fill_ = 0;
+    seg_len_ = 0;
+
     pending_ = ActivityWindow{};
     have_pending_ = false;
 }
@@ -208,6 +315,26 @@ void ActivityAggregator::setAssignment(const char *exercise, const char *categor
     secondary_ = RepTracker{};
     last_rep_amp_g_ = 0.0f;
     last_rep_period_s_ = 0.0f;
+
+    // Quality is per exercise: the old baseline and the old calibration reps
+    // say nothing about this movement. The application restores a stored
+    // baseline with setBaseline() if this participant has done the exercise
+    // before.
+    rep_fill_ = 0;
+    seg_len_ = 0;
+    baseline_ = QualityBaseline{};
+    calibration_reps_ = 0;
+}
+
+QualityBaseline ActivityAggregator::baseline() const
+{
+    return baseline_;
+}
+
+void ActivityAggregator::setBaseline(const QualityBaseline &baseline)
+{
+    baseline_ = baseline;
+    calibration_reps_ = 0;
 }
 
 void ActivityAggregator::setHrContact(bool contact)
@@ -221,7 +348,7 @@ void ActivityAggregator::setQuietEnmo(float enmo_g)
     quiet_enmo_ = std::clamp(enmo_g, kQuietMinG, kQuietMaxG);
 }
 
-void ActivityAggregator::onSample(const ActivitySample& sample)
+void ActivityAggregator::onSample(const ActivitySample &sample)
 {
     if (!sample.valid) {
         return;
@@ -249,7 +376,7 @@ void ActivityAggregator::onSample(const ActivitySample& sample)
     // Close on the boundary before accumulating, so a sample lands in exactly
     // one window: the one it falls in, never the one it closes.
     if (window_samples_ > 0 && sample.timestamp_ms - window_start_ms_ >= window_ms_) {
-        closeWindow();
+        closeWindow(sample.timestamp_ms);
         window_start_ms_ = sample.timestamp_ms;
         window_samples_ = 0;
         sum_enmo_ = 0.0f;
@@ -342,7 +469,7 @@ void ActivityAggregator::onSample(const ActivitySample& sample)
     ++window_samples_;
 }
 
-void ActivityAggregator::feedTracker(RepTracker& t, float m, float h, uint32_t now_ms,
+void ActivityAggregator::feedTracker(RepTracker &t, float m, float h, uint32_t now_ms,
                                      bool primary)
 {
     switch (t.state) {
@@ -352,11 +479,18 @@ void ActivityAggregator::feedTracker(RepTracker& t, float m, float h, uint32_t n
             t.start_ms = now_ms;
             t.min_g = m;
             t.max_g = m;
+            if (primary) {
+                seg_len_ = 0;
+                pushSegment(m);
+            }
         }
         break;
     case RepState::Trough:
         t.min_g = std::min(t.min_g, m);
         t.max_g = std::max(t.max_g, m);
+        if (primary) {
+            pushSegment(m);
+        }
         if (m > h) {
             t.state = RepState::Peak;
         }
@@ -364,6 +498,9 @@ void ActivityAggregator::feedTracker(RepTracker& t, float m, float h, uint32_t n
     case RepState::Peak:
         t.min_g = std::min(t.min_g, m);
         t.max_g = std::max(t.max_g, m);
+        if (primary) {
+            pushSegment(m);
+        }
         if (m < -h) {
             const float period_s = static_cast<float>(now_ms - t.start_ms) / 1000.0f;
             if (period_s >= kRepMinDurationS && period_s >= band_min_s_ &&
@@ -372,8 +509,7 @@ void ActivityAggregator::feedTracker(RepTracker& t, float m, float h, uint32_t n
                     ++t.count;
                 }
                 if (primary) {
-                    last_rep_amp_g_ = t.max_g - t.min_g;
-                    last_rep_period_s_ = period_s;
+                    finalizeRep(period_s, now_ms);
                 }
             }
             // The crossing that completes one rep is the trough of the next.
@@ -381,12 +517,192 @@ void ActivityAggregator::feedTracker(RepTracker& t, float m, float h, uint32_t n
             t.start_ms = now_ms;
             t.min_g = m;
             t.max_g = m;
+            if (primary) {
+                seg_len_ = 0;
+                pushSegment(m);
+            }
         }
         break;
     }
 }
 
-void ActivityAggregator::closeWindow()
+void ActivityAggregator::pushSegment(float m)
+{
+    if (seg_len_ < kSegmentCapacity) {
+        seg_buf_[seg_len_++] = m;
+    }
+}
+
+void ActivityAggregator::finalizeRep(float period_s, uint32_t now_ms)
+{
+    if (seg_len_ < 2) {
+        return;
+    }
+
+    float mn = seg_buf_[0];
+    float mx = seg_buf_[0];
+    for (uint32_t i = 1; i < seg_len_; ++i) {
+        mn = std::min(mn, seg_buf_[i]);
+        mx = std::max(mx, seg_buf_[i]);
+    }
+    const float amp = mx - mn;
+
+    float wave[kWavePoints];
+    resampleTo(seg_buf_, seg_len_, wave, kWavePoints);
+    float mean = 0.0f;
+    for (uint32_t k = 0; k < kWavePoints; ++k) {
+        mean += wave[k];
+    }
+    mean /= static_cast<float>(kWavePoints);
+    float half = 0.0f;
+    for (uint32_t k = 0; k < kWavePoints; ++k) {
+        half = std::max(half, std::fabs(wave[k] - mean));
+    }
+    if (half < 1e-6f) {
+        half = 1.0f;  // a flat rep has no shape; correlation will score it 0
+    }
+    for (uint32_t k = 0; k < kWavePoints; ++k) {
+        wave[k] = (wave[k] - mean) / half;
+    }
+
+    float curvature = 0.0f;
+    for (uint32_t k = 1; k + 1 < kWavePoints; ++k) {
+        const float d = wave[k + 1] - 2.0f * wave[k] + wave[k - 1];
+        curvature += d * d;
+    }
+    curvature /= static_cast<float>(kWavePoints - 2);
+
+    // Oldest out. Six records is ~1 KB of pointers to move, once per rep.
+    if (rep_fill_ == 6) {
+        for (uint32_t i = 0; i + 1 < 6; ++i) {
+            reps_[i] = reps_[i + 1];
+        }
+        rep_fill_ = 5;
+    }
+    RepRecord &r = reps_[rep_fill_++];
+    r.amp_g = amp;
+    r.period_s = period_s;
+    r.curvature = curvature;
+    r.completed_ms = now_ms;
+    std::memcpy(r.wave, wave, sizeof(r.wave));
+
+    last_rep_amp_g_ = amp;
+    last_rep_period_s_ = period_s;
+
+    // Calibration: the first three accepted reps of a fresh exercise define
+    // the participant's own good rep, so quality can start at rep four.
+    if (!baseline_.valid && calibration_reps_ < kCalibrationReps) {
+        calibration_amp_[calibration_reps_] = amp;
+        calibration_curv_[calibration_reps_] = curvature;
+        ++calibration_reps_;
+        if (calibration_reps_ == kCalibrationReps) {
+            baseline_.amp_g = percentile75(calibration_amp_, kCalibrationReps);
+            baseline_.curvature = medianOf(calibration_curv_, kCalibrationReps);
+            baseline_.valid = true;
+        }
+    }
+}
+
+void ActivityAggregator::computeQuality(ActivityWindow &window, uint32_t now_ms)
+{
+    if (!baseline_.valid || baseline_.amp_g <= 1e-4f) {
+        return;
+    }
+
+    // Reps that still describe "now". A set that paused for 20 s is over.
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < rep_fill_; ++i) {
+        if (now_ms - reps_[i].completed_ms <= kQualityBufferMs) {
+            ++n;
+        }
+    }
+    if (n < kQualityMinReps) {
+        return;
+    }
+    const uint32_t first = rep_fill_ - n;
+
+    // rom: the last three amplitudes, against the personal baseline.
+    float amps[3];
+    uint32_t amp_count = 0;
+    const uint32_t amp_from = rep_fill_ - std::min<uint32_t>(3, n);
+    for (uint32_t i = amp_from; i < rep_fill_; ++i) {
+        amps[amp_count++] = reps_[i].amp_g;
+    }
+    const float amp_med = medianOf(amps, amp_count);
+
+    // consistency: amplitude and tempo scatter plus shape agreement. The
+    // explicit CV terms exist because correlation is scale-invariant and cannot
+    // see either (measured: half amplitude still correlates at 1.000).
+    float sum_a = 0.0f;
+    float sum_a2 = 0.0f;
+    float sum_t = 0.0f;
+    float sum_t2 = 0.0f;
+    for (uint32_t i = first; i < rep_fill_; ++i) {
+        sum_a += reps_[i].amp_g;
+        sum_a2 += reps_[i].amp_g * reps_[i].amp_g;
+        sum_t += reps_[i].period_s;
+        sum_t2 += reps_[i].period_s * reps_[i].period_s;
+    }
+    const float fn = static_cast<float>(n);
+    const float mean_a = sum_a / fn;
+    const float mean_t = sum_t / fn;
+    const float var_a = std::max(0.0f, sum_a2 / fn - mean_a * mean_a);
+    const float var_t = std::max(0.0f, sum_t2 / fn - mean_t * mean_t);
+    const float cv_a = mean_a > 1e-4f ? std::sqrt(var_a) / mean_a : 0.0f;
+    const float cv_t = mean_t > 1e-4f ? std::sqrt(var_t) / mean_t : 0.0f;
+
+    float column[6];
+    float median_wave[kWavePoints];
+    for (uint32_t k = 0; k < kWavePoints; ++k) {
+        uint32_t c = 0;
+        for (uint32_t i = first; i < rep_fill_; ++i) {
+            column[c++] = reps_[i].wave[k];
+        }
+        median_wave[k] = medianOf(column, n);
+    }
+    float shape_dev = 0.0f;
+    for (uint32_t i = first; i < rep_fill_; ++i) {
+        shape_dev += 1.0f - correlation(reps_[i].wave, median_wave, kWavePoints);
+    }
+    shape_dev /= fn;
+
+    // Consistency is the weakest of the three, not their average: averaging
+    // caps a fully inconsistent dimension at 0.67, which sits above the 0.6
+    // check threshold and hides it — the same dilution the server-side
+    // aggregate was changed to avoid.
+    const float bad = std::max({std::min(1.0f, cv_a / kVariabilityCap),
+                                std::min(1.0f, cv_t / kVariabilityCap),
+                                std::min(1.0f, shape_dev / kVariabilityCap)});
+    window.quality.consistency = clamp01(1.0f - bad);
+
+    window.quality.rom = sat(amp_med / baseline_.amp_g);
+
+    float curls[6];
+    uint32_t curl_count = 0;
+    for (uint32_t i = first; i < rep_fill_; ++i) {
+        curls[curl_count++] = reps_[i].curvature;
+    }
+    const float curvature_med = medianOf(curls, curl_count);
+    window.quality.smoothness =
+        sat((baseline_.curvature + kSmoothnessFloor) / (curvature_med + kSmoothnessFloor));
+
+    window.has_quality = true;
+    updateBaseline(amp_med, curvature_med);
+}
+
+void ActivityAggregator::updateBaseline(float amp_med_g, float curvature_med)
+{
+    // Improve-only: the baseline follows genuine progress and never ratchets
+    // down through a fatiguing set, which would quietly lower the bar.
+    if (amp_med_g > baseline_.amp_g) {
+        baseline_.amp_g += kBaselineAlpha * (amp_med_g - baseline_.amp_g);
+    }
+    if (curvature_med > 0.0f && curvature_med < baseline_.curvature) {
+        baseline_.curvature += kBaselineAlpha * (curvature_med - baseline_.curvature);
+    }
+}
+
+void ActivityAggregator::closeWindow(uint32_t now_ms)
 {
     const uint32_t expected =
         window_ms_ * kNominalSampleHz / 1000u * kMinCoveragePercent / 100u;
@@ -417,6 +733,15 @@ void ActivityAggregator::closeWindow()
     // on a window boundary.
     pending_.reps_consistent =
         static_cast<int>(secondary_.count) * 2 >= static_cast<int>(primary_.count);
+
+    // Quality is all-or-nothing (ACTIVITY_SCORING §6.4): whenever any gate
+    // fails the object is omitted, never defaulted.
+    pending_.has_quality = false;
+    pending_.quality = QualityScores{};
+    if (pending_.worn && pending_.reps_consistent && gate_ != RepGate::Off) {
+        computeQuality(pending_, now_ms);
+    }
+
     have_pending_ = true;
 }
 
@@ -431,7 +756,7 @@ bool ActivityAggregator::decideWorn() const
     return !hr_contact_known_ || hr_contact_;
 }
 
-bool ActivityAggregator::takeWindow(ActivityWindow& out)
+bool ActivityAggregator::takeWindow(ActivityWindow &out)
 {
     if (!have_pending_) {
         return false;

@@ -103,6 +103,8 @@ struct FeedSpec {
     float squat_period_s = 3.2f;
     float noise_g = 0.006f;
     float gyro_dps = 0.5f;
+    float jerk_g = 0.0f;     // 3.5 Hz additive component: "jerky" movement
+    float amp_jitter = 0.0f; // alternating per-rep amplitude: "inconsistent" movement
     // Feed one sample past the end so the last window closes. Without it a
     // 5 s feed is 125 samples spanning [0, 4960] and no boundary is reached.
     bool flush = true;
@@ -120,6 +122,8 @@ std::vector<band::ActivityWindow> feed(band::ActivityAggregator &agg, Rng &rng,
         float motion = 0.0f;
         if (spec.squat_amp_g > 0.0f) {
             motion = spec.squat_amp_g * std::sin(2.0f * kPi * t_s / spec.squat_period_s);
+            motion *= 1.0f + spec.amp_jitter * std::sin(kPi * t_s / spec.squat_period_s);
+            motion += spec.jerk_g * std::sin(2.0f * kPi * 3.5f * t_s);
         }
         agg.onSample(makeSample(rng, cursor_ms, motion, spec.noise_g, spec.gyro_dps));
         cursor_ms += kStepMs;
@@ -614,6 +618,162 @@ void testChangingAssignmentRestartsDetection()
     expect(totalReps(windows) > 0, "curls count after the reassignment");
 }
 
+
+// --- quality (ACTIVITY_SCORING §6, §7) -----------------------------------
+
+// The newest window that carries a quality score, or false if none does.
+bool lastQuality(const std::vector<band::ActivityWindow> &windows, band::ActivityWindow &out)
+{
+    for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+        if (it->has_quality) {
+            out = *it;
+            return true;
+        }
+    }
+    return false;
+}
+
+// One 20 s set at the given amplitude, after any earlier set has aged out of
+// the 20 s rep buffer.
+std::vector<band::ActivityWindow> runSet(band::ActivityAggregator &agg, Rng &rng,
+                                        uint32_t &cursor, float amp, float jerk, float jitter)
+{
+    FeedSpec rest{};
+    rest.duration_ms = 25000;  // ages the buffer; leaves the baseline alone
+    feed(agg, rng, rest, cursor);
+
+    FeedSpec set{};
+    set.duration_ms = 35000;  // long enough that the ramp-up reps age out
+    set.squat_amp_g = amp;
+    set.squat_period_s = 3.2f;
+    set.jerk_g = jerk;
+    set.amp_jitter = jitter;
+    return feed(agg, rng, set, cursor);
+}
+
+void testQualityAppearsAfterCalibration()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    FeedSpec squats{};
+    squats.duration_ms = 20000;
+    squats.squat_amp_g = 0.18f;
+    squats.squat_period_s = 3.2f;
+    const auto windows = feed(agg, rng, squats, cursor);
+
+    // The first three reps calibrate; quality starts at the fourth.
+    expect(!windows.front().has_quality, "the first window has no quality yet");
+    band::ActivityWindow scored{};
+    expect(lastQuality(windows, scored), "a later window carries quality");
+    expect(agg.baseline().valid, "the baseline is captured by the third rep");
+    expectIn(agg.baseline().amp_g, 0.30f, 0.44f, "baseline amplitude is 2 x 0.18 g");
+}
+
+void testGoodRepsScoreHigh()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    band::ActivityWindow w{};
+    const auto windows = runSet(agg, rng, cursor, 0.18f, 0.0f, 0.0f);
+    expect(lastQuality(windows, w), "a settled set has quality");
+    expectIn(w.quality.rom, 0.85f, 1.0f, "steady amplitude scores full rom");
+    expectIn(w.quality.consistency, 0.85f, 1.0f, "identical reps score high consistency");
+    expectIn(w.quality.smoothness, 0.80f, 1.0f, "sinusoidal reps score high smoothness");
+}
+
+void testHalfRomScoresZero()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    runSet(agg, rng, cursor, 0.18f, 0.0f, 0.0f);  // establishes the baseline
+
+    band::ActivityWindow w{};
+    const auto windows = runSet(agg, rng, cursor, 0.09f, 0.0f, 0.0f);
+    expect(lastQuality(windows, w), "the reduced set still has quality");
+    expectIn(w.quality.rom, 0.0f, 0.15f, "half the baseline amplitude scores ~0 rom");
+    // The participant is also moving half as much, which is what the volume
+    // fields are for; intensity is not a quality dimension.
+    expect(w.quality.consistency > 0.5f, "moving consistently, just smaller");
+}
+
+void testJerkyMovementScoresLowSmoothness()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    runSet(agg, rng, cursor, 0.18f, 0.0f, 0.0f);
+
+    band::ActivityWindow w{};
+    const auto windows = runSet(agg, rng, cursor, 0.18f, 0.12f, 0.0f);
+    expect(lastQuality(windows, w), "the jerky set still has quality");
+    expectIn(w.quality.smoothness, 0.0f, 0.35f, "jerky movement scores low smoothness");
+    expect(w.quality.rom > 0.8f, "amplitude is unaffected by the jerk");
+}
+
+void testAmplitudeJitterLowersConsistency()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    runSet(agg, rng, cursor, 0.18f, 0.0f, 0.0f);
+
+    band::ActivityWindow w{};
+    const auto windows = runSet(agg, rng, cursor, 0.18f, 0.0f, 0.6f);
+    expect(lastQuality(windows, w), "the inconsistent set still has quality");
+    expect(w.quality.consistency < 0.55f, "alternating amplitudes lower consistency");
+}
+
+void testRestoredBaselineSkipsCalibration()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    // What the application would load from NVS for a returning participant.
+    agg.setBaseline(band::QualityBaseline{0.36f, 0.0006f, true});
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    FeedSpec squats{};
+    squats.duration_ms = 20000;
+    squats.squat_amp_g = 0.18f;
+    squats.squat_period_s = 3.2f;
+    const auto windows = feed(agg, rng, squats, cursor);
+
+    band::ActivityWindow w{};
+    expect(lastQuality(windows, w), "a restored baseline yields quality in the first set");
+    expectIn(w.quality.rom, 0.85f, 1.0f, "the restored baseline matches this participant");
+}
+
+void testNoQualityWithoutAssignment()
+{
+    band::ActivityAggregator agg;  // gate Off
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    FeedSpec squats{};
+    squats.duration_ms = 25000;
+    squats.squat_amp_g = 0.18f;
+    squats.squat_period_s = 3.2f;
+    const auto windows = feed(agg, rng, squats, cursor);
+
+    for (const auto &w : windows) {
+        expect(!w.has_quality, "no assignment means no quality");
+    }
+    expect(!agg.baseline().valid, "no assignment means no baseline");
+}
+
 }  // namespace
 
 int main()
@@ -640,6 +800,13 @@ int main()
     testSlowSmallSquatIsCounted();
     testTinyMovementIsFlaggedLowConfidence();
     testChangingAssignmentRestartsDetection();
+    testQualityAppearsAfterCalibration();
+    testGoodRepsScoreHigh();
+    testHalfRomScoresZero();
+    testJerkyMovementScoresLowSmoothness();
+    testAmplitudeJitterLowersConsistency();
+    testRestoredBaselineSkipsCalibration();
+    testNoQualityWithoutAssignment();
 
     if (failures == 0) {
         std::printf("activity_test: all checks passed\n");
