@@ -495,7 +495,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer. The BLE `ack` is parsed and confirms the current frame, but there is no retransmit ring and frames are dropped while Wi-Fi pauses notifications.
 6. **Server commands** — `set_zone`, `set_exercise`, `set_block`, `cue` and `command_ack` are implemented over BLE. WebSocket command pushes are not.
 7. **HR zone logic** — below/in/above classification, local over-zone cue and alert are implemented from `set_zone`; the server can still derive the zone if the band omits it.
-8. **Reps / quality / intensity** — per-exercise rep counting, consistency, ROM, smoothness, baseline are still missing. Home page 3 remains a placeholder.
+8. **Reps / quality / intensity** — slices 1 and 2 exist and are host-tested: `main/core/activity.{hpp,cpp}` computes ENMO intensity, active fraction, worn/not-worn, and rep detection with the exercise-name period gate and dual-threshold confidence (`test/activity_test.cpp`). It is **not wired into the frame encoder yet**, so no frame carries these fields. Quality (consistency, ROM, smoothness), the per-exercise baseline and the frame fields are still missing; Home page 3 remains a placeholder. Design and the remaining slice: [`ACTIVITY_SCORING.md`](ACTIVITY_SCORING.md).
 9. **RPE value path** — implemented (`activity.rpe` in the next frame). Call/urgent and resting upload as additive `activity.request` / `activity.resting` fields; the current Azrust server ignores them until it adopts the fields.
 10. **Persistence** — LittleFS/NVS for unacked frames, if required.
 11. **Battery sensing** — unknown-only today; ADC divider or INA219 optional.
@@ -552,6 +552,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | `idf.py build` for esp32c3 | ✅ pass, no warnings |
 | `idf.py size` | ✅ 1,801,776 bytes; DRAM 58.9%; 14% of the app partition free |
 | Host test (`test/clock_test.cpp`) | ✅ mapping, slew, step, RTT reject, boot id |
+| Host test (`test/activity_test.cpp`) | ✅ intensity, active fraction, worn gating, window boundaries, rep counting + period gate + confidence (22 cases) |
 | Host test (`test/ui_model_test.cpp`) | ✅ pager/list/cursor, chord/lock/wake, dim/sleep, RPE, call confirm/send/ack/fail/undo, urgent replacement, alert priority/dismissal |
 | Boot on connected C3 Super Mini | ✅ |
 | USB Serial/JTAG telemetry | ✅ |
@@ -605,8 +606,11 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
    - Cut frames on a `dur` boundary of the synced clock instead of sampling `ts`
      at send time; a clock step restarts the window.
 3. **Per-window aggregation**
-   - Active fraction (ENMO), intensity, then reps and quality for one assigned
-     exercise. This is what turns the current passthrough frame into a summary.
+   - Active fraction, intensity and the worn gate are done (`core/activity.cpp`,
+     slice 1); reps and quality for one assigned exercise are next. This is what
+     turns the current passthrough frame into a summary.
+     Filters, thresholds and gates are specified in
+     [`ACTIVITY_SCORING.md`](ACTIVITY_SCORING.md).
 4. **Server fields for call/rest**
    - Add `activity.resting` and `activity.request` (or a dedicated event) to
      Azrust so the dashboard can surface help/urgent/resting instead of ignoring

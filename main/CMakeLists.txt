@@ -11,6 +11,7 @@ idf_component_register(
         "app/time_base.cpp"
         "app/time_zone.cpp"
         "app/ui_status.cpp"
+        "core/activity.cpp"
         "core/clock.cpp"
         "core/plot.cpp"
         "core/ui_model.cpp"
