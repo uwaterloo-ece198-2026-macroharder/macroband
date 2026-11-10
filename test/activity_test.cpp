@@ -651,6 +651,33 @@ std::vector<band::ActivityWindow> runSet(band::ActivityAggregator &agg, Rng &rng
     return feed(agg, rng, set, cursor);
 }
 
+void testCutPublishesTheOpenWindowOnce()
+{
+    // The frame builder cuts on its own tick. Each cut must yield exactly one
+    // window: if it yielded none, the next frame would repeat the previous
+    // window and the server would count its reps twice.
+    band::ActivityAggregator agg;
+    agg.setAssignment("goblet_squat", "strength");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+
+    FeedSpec part{};
+    part.duration_ms = 3000;  // 60 % of a window: enough coverage to publish
+    part.squat_amp_g = 0.18f;
+    part.squat_period_s = 3.2f;
+    part.flush = false;
+    feed(agg, rng, part, cursor);
+
+    const bool published = agg.cut(cursor);
+    expect(published, "a 60 % window publishes on demand");
+
+    band::ActivityWindow window;
+    expect(agg.takeWindow(window), "the cut window is available");
+    expect(window.intensity > 0.1f, "the cut window carries the partial summary");
+    expect(!agg.cut(cursor + 100), "a cut with no new samples publishes nothing");
+}
+
 void testQualityAppearsAfterCalibration()
 {
     band::ActivityAggregator agg;
@@ -800,6 +827,7 @@ int main()
     testSlowSmallSquatIsCounted();
     testTinyMovementIsFlaggedLowConfidence();
     testChangingAssignmentRestartsDetection();
+    testCutPublishesTheOpenWindowOnce();
     testQualityAppearsAfterCalibration();
     testGoodRepsScoreHigh();
     testHalfRomScoresZero();
