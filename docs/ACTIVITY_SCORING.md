@@ -88,7 +88,11 @@ ENMO[n] = max(0, |a[n]| - 1)              Euclidean norm minus one g
 
 ### 3.3 Window summary
 
-Cut on the `dur` boundary of the synced clock (not on send time — see REPO_STATUS §8.2), 5 s / 125 samples. At each cut, emit `intensity`, `active_fraction`, `reps`, and (if gated in) `quality`, then clear the window accumulators. Rep and quality state carries across cuts; only the counters reset.
+5 s / 125 samples, cut **explicitly by the frame builder** at the moment it assembles a frame (`ActivityAggregator::cut`), with the internal sample-count boundary as a fallback when frames stall.
+
+The explicit cut is not a convenience. If the frame tick and the sample boundary drift apart, a tick that lands a few milliseconds early finds no closed window and would hand the *previous* window to the next frame — the server would then count those reps twice. Cutting on the tick makes it one frame, one window, every time.
+
+At each cut, emit `intensity`, `active_fraction`, `reps`, and (if gated in) `quality`, then clear the window accumulators. Rep and quality state carries across cuts; only the counters reset.
 
 ---
 
@@ -347,11 +351,15 @@ RAM: 6 rep records (40-point waveform, amplitude, period, curvature, stamp) ≈ 
 
 ## 9. Firmware integration
 
-1. **New module** `main/core/activity.{hpp,cpp}`: `ActivityAggregator` with `onSample(const ActivitySample&)` and `takeWindow(ActivityWindow&)` (the latter called by `protocolBuildFrame`). It lives in `core/` rather than `app/` for the same reason `clock.cpp` does: no ESP-IDF headers, so the whole window contract runs in `test/activity_test.cpp` without a board. The caller converts `ImuSample` to `ActivitySample`; fed from `sensor_task`, never an ISR; no heap allocation. The summary is written by the sensor task and read by the frame builder, so guard it with the same kind of lock `I2cBus` uses — never hand over a partially updated window.
-2. **Frame encoding** (`main/app/band_protocol.cpp`): add `reps`, `intensity`, `quality`, `alg` to the `activity` object. The local `char activity[192]` is marginal: the worst-case field set is 165 bytes at two decimal places and 185 at `%f`'s six, with no margin for a longer `zone`/`alg`. Raise it to 256, print the scores with `%.2f`, and confirm the `ble_service.cpp` frame buffer (`sizeof(message)`) still fits the largest frame.
-3. **Assignment plumb-through**: `uiStatusSetAssignment` already receives `exercise`, `category` and `target_reps` from `set_exercise` (band_protocol.cpp:139). Route `category` to the aggregator; reset the rep buffer and re-prime on change.
-4. **Host test** `test/activity_test.cpp`, same harness style as `clock_test.cpp`: feed CSV recordings, assert window summaries. Include the five synthetic cases from §11 as regression fixtures.
-5. **Version**: bump `alg` when any definition changes; the server stores it as-sent in `records.data`, so old rows stay interpretable.
+Status: items 1-5 are implemented. The aggregator is fed from `sensor_task` through `app/activity_service`, which owns the one instance, the lock and the NVS baseline; the frame builder cuts and emits. Item 6 (Home page 3 showing the numbers) is still open — the screen still renders placeholders.
+
+1. ✅ **New module** `main/core/activity.{hpp,cpp}`: `ActivityAggregator` with `onSample(const ActivitySample&)` and `takeWindow(ActivityWindow&)` (the latter called by `protocolBuildFrame`). It lives in `core/` rather than `app/` for the same reason `clock.cpp` does: no ESP-IDF headers, so the whole window contract runs in `test/activity_test.cpp` without a board. The caller converts `ImuSample` to `ActivitySample`; fed from `sensor_task`, never an ISR; no heap allocation. The summary is written by the sensor task and read by the frame builder, so guard it with the same kind of lock `I2cBus` uses — never hand over a partially updated window.
+2. ✅ **Frame encoding** (`main/app/band_protocol.cpp`): add `reps`, `intensity`, `quality`, `alg` to the `activity` object. The local `char activity[192]` is marginal: the worst-case field set is 165 bytes at two decimal places and 185 at `%f`'s six, with no margin for a longer `zone`/`alg`. Raise it to 256, print the scores with `%.2f`, and confirm the `ble_service.cpp` frame buffer (`sizeof(message)`) still fits the largest frame.
+3. ✅ **Assignment plumb-through**: `uiStatusSetAssignment` already receives `exercise`, `category` and `target_reps` from `set_exercise` (band_protocol.cpp:139). Route `category` to the aggregator; reset the rep buffer and re-prime on change.
+4. ✅ **Host test** `test/activity_test.cpp`, same harness style as `clock_test.cpp`: feed CSV recordings, assert window summaries. Include the five synthetic cases from §11 as regression fixtures.
+5. ✅ **Version**: `kActivityAlg` in `band_protocol.cpp`; bump it when any definition changes. The server stores it as-sent in `records.data`, so old rows stay interpretable.
+6. ⬜ **Home page 3** still renders `--` / `Not tracking`; the numbers exist in the frame and on the server, but not yet on the band's screen.
+7. ✅ **Baseline persistence** (`app/activity_service.cpp`): one NVS blob per exercise, keyed by an FNV-1a hash of the name, saved at most once a minute and on reassignment, restored on assignment. NVS I/O runs under the aggregator lock: a 30 ms stall of the sensor task costs one sample, which is cheaper than a half-updated baseline.
 
 ---
 

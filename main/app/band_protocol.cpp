@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/activity_service.hpp"
 #include "app/fitness_zone.hpp"
 #include "app/sensor_state.hpp"
 #include "app/time_base.hpp"
@@ -19,6 +20,9 @@ namespace {
 
 constexpr const char *TAG = "PROTO";
 constexpr uint32_t kNoSeq = 0xFFFFFFFFu;
+// Tag for intensity/quality (ACTIVITY_SCORING §1): bump when a definition
+// changes, never reuse a value for different math.
+constexpr const char *kActivityAlg = "q1";
 
 AppEventBus *g_events = nullptr;
 TimeBase *g_time = nullptr;
@@ -98,6 +102,9 @@ void protocolInit(AppEventBus &events, TimeBase &time, SensorStore &sensors)
     g_events = &events;
     g_time = &time;
     g_sensors = &sensors;
+    // Before sensor_task exists: the aggregator's lock must be in place by the
+    // first IMU sample (ACTIVITY_SCORING §9).
+    activityServiceInit();
 }
 
 ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
@@ -136,6 +143,7 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
         }
     } else if (std::strcmp(cmd->valuestring, "set_exercise") == 0) {
         const cJSON *exercise = cJSON_GetObjectItemCaseSensitive(root, "exercise");
+        const cJSON *category = cJSON_GetObjectItemCaseSensitive(root, "category");
         const cJSON *reps = cJSON_GetObjectItemCaseSensitive(root, "target_reps");
         if (cJSON_IsString(exercise) && exercise->valuestring != nullptr &&
             exercise->valuestring[0] != '\0') {
@@ -143,6 +151,13 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
             const uint16_t target_reps =
                 (target > 0 && target <= 999) ? static_cast<uint16_t>(target) : 0;
             uiStatusSetAssignment(exercise->valuestring, target_reps);
+            // The activity gate keys on the exercise name; the category only
+            // vetoes non-repetition blocks (ACTIVITY_SCORING §5.3).
+            activityServiceSetAssignment(
+                exercise->valuestring,
+                (cJSON_IsString(category) && category->valuestring != nullptr)
+                    ? category->valuestring
+                    : nullptr);
             ESP_LOGI(TAG, "assignment \"%s\" target=%u", exercise->valuestring,
                      static_cast<unsigned>(target_reps));
             postNotice(ProtocolNotice::Assignment);
@@ -306,7 +321,7 @@ size_t protocolBuildFrame(char *out, size_t capacity, uint32_t seq, uint32_t now
     const UiStatus status = uiStatusSnapshot();
     const UploadState session = sessionSnapshot();
 
-    char activity[192]{};
+    char activity[256]{};
     size_t apos = 0;
 
     const bool hr_ok = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs) &&
@@ -338,6 +353,32 @@ size_t protocolBuildFrame(char *out, size_t capacity, uint32_t seq, uint32_t now
     if (include_request) {
         apos = appendf(activity, sizeof(activity), apos, "%s\"request\":\"%s\"",
                        apos > 0 ? "," : "", session.request_urgent ? "urgent" : "call");
+    }
+
+    // Scored activity fields (ACTIVITY_SCORING §1). Everything is omitted when
+    // the band is not worn: a band on a table must not look like an idle
+    // participant. `alg` tags the definitions so stored history stays readable
+    // when they change.
+    ActivitySnapshot act;
+    if (activityServiceSnapshot(act, now_ms) && act.window.worn) {
+        if (act.gate != RepGate::Off) {
+            apos = appendf(activity, sizeof(activity), apos, "%s\"reps\":%u",
+                           apos > 0 ? "," : "",
+                           static_cast<unsigned>(act.window.reps));
+        }
+        apos = appendf(activity, sizeof(activity), apos, "%s\"intensity\":%.2f",
+                       apos > 0 ? "," : "", static_cast<double>(act.window.intensity));
+        if (act.window.has_quality) {
+            apos = appendf(
+                activity, sizeof(activity), apos,
+                "%s\"quality\":{\"consistency\":%.2f,\"rom\":%.2f,\"smoothness\":%.2f}",
+                apos > 0 ? "," : "",
+                static_cast<double>(act.window.quality.consistency),
+                static_cast<double>(act.window.quality.rom),
+                static_cast<double>(act.window.quality.smoothness));
+        }
+        apos = appendf(activity, sizeof(activity), apos, "%s\"alg\":\"%s\"",
+                       apos > 0 ? "," : "", kActivityAlg);
     }
 
     size_t pos = appendf(out, capacity, 0,

@@ -116,6 +116,13 @@ public:
     // errs towards a harmless false "idle" and never towards a silent omission.
     void setHrContact(bool contact);
 
+    // Close the open window right now. The frame builder cuts on its own 5 s
+    // tick, so one frame carries exactly one window: without this, a tick that
+    // lands a few milliseconds before the sample boundary would hand the same
+    // window to two frames and the server would count its reps twice.
+    // Returns false when the window had too little coverage to describe.
+    bool cut(uint32_t now_ms);
+
     // Copy the most recently closed window, if one has not been taken yet.
     // Returns false when nothing new closed; `out` is untouched then.
     bool takeWindow(ActivityWindow& out);
@@ -157,7 +164,7 @@ private:
         float wave[40] = {};
     };
 
-    void closeWindow(uint32_t now_ms);
+    bool closeWindow(uint32_t now_ms);
     bool decideWorn() const;
     void feedTracker(RepTracker& tracker, float m, float h, uint32_t now_ms, bool primary);
     void pushSegment(float m);

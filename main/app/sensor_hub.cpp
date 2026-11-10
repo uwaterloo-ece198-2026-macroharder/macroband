@@ -1,5 +1,6 @@
 #include "app/sensor_hub.hpp"
 
+#include "app/activity_service.hpp"
 #include "config/band_config.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -118,6 +119,9 @@ void SensorHub::readImu(uint32_t now)
     esp_err_t err = imu_.read(sample);
     if (err == ESP_OK) {
         store_->setImu(sample, now);
+        // The activity window is a measurement pipeline of its own: it consumes
+        // the raw sample, not a snapshot of the store (ACTIVITY_SCORING §9).
+        activityServiceOnImu(sample, now);
     } else if (now - last_imu_error_log_ms_ >= 1000) {
         last_imu_error_log_ms_ = now;
         ESP_LOGW(TAG, "BNO055 read: %s", esp_err_to_name(err));
@@ -156,10 +160,21 @@ void SensorHub::readPpg(uint32_t now)
             const int bpm_value = hr_.bpm();
             const uint16_t bpm = static_cast<uint16_t>(bpm_value < 0 ? 0 : bpm_value);
             const uint16_t permille = hr_.perfusionPermille();
-            store_->setHr({bpm, permille, contactFor(max_ir, permille)}, now);
+            const ContactState contact = contactFor(max_ir, permille);
+            store_->setHr({bpm, permille, contact}, now);
+            if (contact != last_contact_) {
+                last_contact_ = contact;
+                // Only a known contact can say a still band is on a body
+                // (ACTIVITY_SCORING §4.3).
+                activityServiceSetHrContact(contact == ContactState::Good);
+            }
         } else {
             hr_.reset();
             store_->clearHr(now);
+            if (last_contact_ != ContactState::None) {
+                last_contact_ = ContactState::None;
+                activityServiceSetHrContact(false);
+            }
         }
     } else if (err == ESP_ERR_INVALID_STATE) {
         // FIFO overflow: the stream has a discontinuity.

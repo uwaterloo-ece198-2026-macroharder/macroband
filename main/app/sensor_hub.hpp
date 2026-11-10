@@ -54,6 +54,7 @@ private:
     TaskHandle_t task_ = nullptr;
     volatile uint32_t irq_pending_ = 0;
     portMUX_TYPE irq_mux_ = portMUX_INITIALIZER_UNLOCKED;
+    ContactState last_contact_ = ContactState::None;
     uint32_t last_log_ms_ = 0;
     uint32_t last_hr_process_ms_ = 0;
     uint32_t last_imu_read_ms_ = 0;

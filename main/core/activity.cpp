@@ -376,7 +376,7 @@ void ActivityAggregator::onSample(const ActivitySample &sample)
     // Close on the boundary before accumulating, so a sample lands in exactly
     // one window: the one it falls in, never the one it closes.
     if (window_samples_ > 0 && sample.timestamp_ms - window_start_ms_ >= window_ms_) {
-        closeWindow(sample.timestamp_ms);
+        (void)closeWindow(sample.timestamp_ms);
         window_start_ms_ = sample.timestamp_ms;
         window_samples_ = 0;
         sum_enmo_ = 0.0f;
@@ -702,12 +702,25 @@ void ActivityAggregator::updateBaseline(float amp_med_g, float curvature_med)
     }
 }
 
-void ActivityAggregator::closeWindow(uint32_t now_ms)
+bool ActivityAggregator::cut(uint32_t now_ms)
+{
+    const bool published = closeWindow(now_ms);
+    window_start_ms_ = now_ms;
+    window_samples_ = 0;
+    sum_enmo_ = 0.0f;
+    active_samples_ = 0;
+    max_gyro_dps_ = 0.0f;
+    primary_.count = 0;
+    secondary_.count = 0;
+    return published;
+}
+
+bool ActivityAggregator::closeWindow(uint32_t now_ms)
 {
     const uint32_t expected =
         window_ms_ * kNominalSampleHz / 1000u * kMinCoveragePercent / 100u;
     if (window_samples_ < expected) {
-        return;  // not enough coverage to describe the window
+        return false;  // not enough coverage to describe the window
     }
 
     const float enmo = sum_enmo_ / static_cast<float>(window_samples_);
@@ -743,6 +756,7 @@ void ActivityAggregator::closeWindow(uint32_t now_ms)
     }
 
     have_pending_ = true;
+    return true;
 }
 
 bool ActivityAggregator::decideWorn() const
