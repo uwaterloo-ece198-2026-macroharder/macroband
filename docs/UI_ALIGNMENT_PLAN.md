@@ -109,7 +109,7 @@ so the text lines up with the keys:
 | Connection | list | band no., BT state, peer | `Dn` / `OK` / `Bk` |
 | Settings | list | buzzer on/off, brightness | `Dn` / `OK` / `Bk` |
 | About | fixed | version, band number | — / — / `Bk` |
-| Diagnostics | pager + lists | 4 pages (IMU, Oximeter, LED test, System) | `Dn` / `Pg` / `Bk` |
+| Diagnostics | pager + lists | 5 pages (IMU, Oximeter, LED test, System, Activity) | `Dn` / `Pg` / `Bk` |
 | Alert | inverted | assignment, above zone, link lost, low battery, signal weak | — / `OK` / — |
 
 Slot widths are fixed (5 / 6 / 5 glyphs) so the three never collide; an empty
@@ -132,6 +132,13 @@ Diagnostics pages (all list-style, `O` advances the page, `V` scrolls):
 3. **LED test** — pattern list (`Alt`, `Strobe`, `Solid`, `Off`); `V` selects
    and applies immediately (the cursor *is* the running pattern, no confirm step)
 4. **System** — battery (including `--` when unknown), BT, Wi-Fi, clock, time source (`Wi-Fi`/`BLE`/`--`), UTC offset, last ack seq (`--` until the first ack)
+5. **Activity** — the last closed 5 s window, i.e. the numbers the server just
+   received: worn flag, intensity, active fraction, reps, quality
+   (consistency/RoM/smoothness as `NN/NN/NN`), rep gate (`Off`/`Lower`/`Upper`/
+   `Gen`). Rows read `--` until the first window closes after an assignment
+   change, and `Qual` stays `--` while §6.4 withholds it (usually no baseline
+   yet). The page copies the closed window; it never cuts one, so it cannot
+   shorten the window the frame builder ships.
 
 ---
 

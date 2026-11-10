@@ -224,6 +224,14 @@ bool activityServiceSnapshot(ActivitySnapshot &out, uint32_t now_ms)
     return out.valid;
 }
 
+bool activityServicePeek(ActivitySnapshot &out)
+{
+    lock();
+    out = g_latest;
+    unlock();
+    return out.valid;
+}
+
 void activityServiceSetAssignment(const char *exercise, const char *category)
 {
     char key[sizeof(g_key)] = {};

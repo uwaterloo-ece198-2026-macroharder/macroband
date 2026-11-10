@@ -34,6 +34,12 @@ void activityServiceSetHrContact(bool good);
 // window holds enough samples to describe.
 bool activityServiceSnapshot(ActivitySnapshot &out, uint32_t now_ms);
 
+// Copy the last closed window without cutting a new one, for the Diagnostics
+// page. The frame builder owns the cut: calling `activityServiceSnapshot()`
+// from the UI thread would hand the next frame a truncated window and drop
+// reps. Returns false before the first window closes.
+bool activityServicePeek(ActivitySnapshot &out);
+
 // New assignment from `set_exercise` (protocol §3.2). Either may be null; an
 // empty exercise turns rep counting off. Persists the outgoing exercise's
 // baseline and restores the incoming one.

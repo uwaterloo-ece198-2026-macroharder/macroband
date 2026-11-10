@@ -493,10 +493,23 @@ void testDiagnosticsPager()
     expectEq(indexOf(state, diag), 1, "the cursor moved");
     expectEq(state.led_pattern, 1, "the applied pattern follows the cursor");
 
-    // Leaving and returning selects the running pattern, not row 0.
+    // Leaving and returning selects the running pattern, not row 0. The ring is
+    // five pages, so the cycle back to LED is System, Activity, IMU, Oximeter.
     activate(state, 2'300);  // System
-    activate(state, 2'400);  // IMU
-    activate(state, 2'500);  // Oximeter
+    activate(state, 2'350);  // Activity
+    expectEq(state.diag_page, 4, "O reaches the activity page");
+    expectEq(indexOf(state, diag), 0, "the activity page opens on row 0");
+
+    // V scrolls and wraps the activity rows like any other diagnostics list.
+    for (uint8_t i = 1; i < band::kUiDiagRowCounts[4]; ++i) {
+        shortPress(state, kV, 2'400 + i * 10);
+        expectEq(indexOf(state, diag), i, "V scrolls the activity rows");
+    }
+    shortPress(state, kV, 2'470);
+    expectEq(indexOf(state, diag), 0, "activity rows wrap");
+
+    activate(state, 2'500);  // IMU
+    activate(state, 2'550);  // Oximeter
     activate(state, 2'600);  // LED
     expectEq(state.diag_page, 2, "pages wrap back to the LED page");
     expectEq(indexOf(state, diag), 1, "the page reopens on the applied pattern");

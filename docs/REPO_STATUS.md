@@ -295,9 +295,12 @@ the staged alignment is tracked in [`UI_ALIGNMENT_PLAN.md`](UI_ALIGNMENT_PLAN.md
   idle timer.
 - About is fixed: firmware version from the app description plus the band
   number; only `<` leaves it.
-- Diagnostics is a pager of four list pages — IMU (yaw/roll/pitch/temp/calib),
-  Oximeter (BPM/IR/contact/perfusion), LED test, and System (battery, BT, Wi,
-  clock, time source, `TZ` offset, last ack seq). Key/value rows right-align
+- Diagnostics is a pager of five list pages — IMU (yaw/roll/pitch/temp/calib),
+  Oximeter (BPM/IR/contact/perfusion), LED test, System (battery, BT, Wi,
+  clock, time source, `TZ` offset, last ack seq), and Activity (the last closed
+  window: worn, intensity, active fraction, reps, quality subscores, rep gate).
+  The Activity page peeks the last window instead of cutting one, so opening it
+  never steals a window from the frame builder. Key/value rows right-align
   their values against the last list column. `O` advances the page (wrapping),
   `V` scrolls the rows, and `<` backs out to the Menu; the screen always reopens
   on the IMU page. The LED page has no confirm step: the cursor is the running
@@ -495,7 +498,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 5. **Buffer / ack / dedupe** — at least 1 hour (720 frames), compact binary ring buffer. The BLE `ack` is parsed and confirms the current frame, but there is no retransmit ring and frames are dropped while Wi-Fi pauses notifications.
 6. **Server commands** — `set_zone`, `set_exercise`, `set_block`, `cue` and `command_ack` are implemented over BLE. WebSocket command pushes are not.
 7. **HR zone logic** — below/in/above classification, local over-zone cue and alert are implemented from `set_zone`; the server can still derive the zone if the band omits it.
-8. **Reps / quality / intensity** — done end to end, host-tested where it can be: `main/core/activity.{hpp,cpp}` computes the window (ENMO intensity, active fraction, worn, reps with the exercise-name period gate and confidence, three quality subscores against a personal baseline), `app/activity_service.cpp` feeds it from `sensor_task`, locks it for the frame builder, and persists the baseline per exercise in NVS, and `band_protocol.cpp` emits `reps`/`intensity`/`quality`/`alg` on every frame. **Home page 3 still shows placeholders** — the numbers exist on the wire and in the dashboard but not yet on the band's own screen. Design: [`ACTIVITY_SCORING.md`](ACTIVITY_SCORING.md).
+8. **Reps / quality / intensity** — done end to end, host-tested where it can be: `main/core/activity.{hpp,cpp}` computes the window (ENMO intensity, active fraction, worn, reps with the exercise-name period gate and confidence, three quality subscores against a personal baseline), `app/activity_service.cpp` feeds it from `sensor_task`, locks it for the frame builder, and persists the baseline per exercise in NVS, and `band_protocol.cpp` emits `reps`/`intensity`/`quality`/`alg` on every frame. **Home page 3 still shows placeholders** — the numbers exist on the wire, in the dashboard, and on Menu → Diagnostics → Activity, but not yet on Home page 3. Design: [`ACTIVITY_SCORING.md`](ACTIVITY_SCORING.md).
 9. **RPE value path** — implemented (`activity.rpe` in the next frame). Call/urgent and resting upload as additive `activity.request` / `activity.resting` fields; the current Azrust server ignores them until it adopts the fields.
 10. **Persistence** — LittleFS/NVS for unacked frames, if required.
 11. **Battery sensing** — unknown-only today; ADC divider or INA219 optional.

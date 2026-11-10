@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app/activity_service.hpp"
 #include "app/fitness_zone.hpp"
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
@@ -650,6 +651,82 @@ void buildLedRows(RowList &rows)
     }
 }
 
+// Quality scores are 0..1; the page shows two digits, so 1.0 reads as 99
+// rather than borrowing a third column the list does not have.
+uint8_t qualityPercent(float score)
+{
+    if (!(score > 0.0f)) {  // also catches NaN
+        return 0;
+    }
+    if (score > 1.0f) {
+        score = 1.0f;
+    }
+    return static_cast<uint8_t>(score * 99.0f + 0.5f);
+}
+
+// Short enough for the value column: the list width is 15 characters.
+const char *repGateName(RepGate gate)
+{
+    switch (gate) {
+        case RepGate::Off: return "Off";
+        case RepGate::LowerBody: return "Lower";
+        case RepGate::UpperBody: return "Upper";
+        case RepGate::Generic: return "Gen";
+    }
+    return ui_cfg::kUnknownNumber;
+}
+
+// The last closed 5 s window: the same numbers the frame carries, so this page
+// answers "what did the server just get" rather than "what is the filter doing".
+// `Qual` is consistency/RoM/smoothness in the frame's order; it stays `--` while
+// §6.4 withholds the object, which is usually "no baseline yet" on a first set.
+void buildActivityRows(RowList &rows, const ActivitySnapshot &snapshot)
+{
+    char intensity[8]{};
+    char active[8]{};
+    char reps[8]{};
+    char quality[12]{};
+    const char *worn = ui_cfg::kUnknownNumber;
+    const char *gate = ui_cfg::kUnknownNumber;
+
+    // A window measured off the body suppresses its metrics on the wire
+    // (ACTIVITY_SCORING §4.3), so this page must not show them either.
+    if (snapshot.valid && snapshot.window.worn) {
+        const ActivityWindow &w = snapshot.window;
+        worn = "+";
+        gate = repGateName(snapshot.gate);
+        std::snprintf(intensity, sizeof(intensity), "%.2f", static_cast<double>(w.intensity));
+        std::snprintf(active, sizeof(active), "%.2f",
+                      static_cast<double>(w.active_fraction));
+        std::snprintf(reps, sizeof(reps), "%u", static_cast<unsigned>(w.reps));
+        if (w.has_quality) {
+            std::snprintf(quality, sizeof(quality), "%02u/%02u/%02u",
+                          static_cast<unsigned>(qualityPercent(w.quality.consistency)),
+                          static_cast<unsigned>(qualityPercent(w.quality.rom)),
+                          static_cast<unsigned>(qualityPercent(w.quality.smoothness)));
+        } else {
+            std::snprintf(quality, sizeof(quality), "%s", ui_cfg::kUnknownNumber);
+        }
+    } else if (snapshot.valid) {
+        worn = "-";
+        gate = repGateName(snapshot.gate);
+    }
+
+    if (intensity[0] == '\0') {
+        std::snprintf(intensity, sizeof(intensity), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(active, sizeof(active), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(reps, sizeof(reps), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(quality, sizeof(quality), "%s", ui_cfg::kUnknownNumber);
+    }
+
+    addValueRow(rows, "Worn", worn);
+    addValueRow(rows, "Int", intensity);
+    addValueRow(rows, "Active", active);
+    addValueRow(rows, "Reps", reps);
+    addValueRow(rows, "Qual", quality);
+    addValueRow(rows, "Gate", gate);
+}
+
 // Which transport set the clock for this boot, or `--` before the first sync.
 const char *timeSourceName(TimeSource source)
 {
@@ -708,12 +785,19 @@ void composeDiagnostics(UiFrame &frame, const BandUiState &ui, const SensorData 
         case UiDiagPage::System:
             buildSystemRows(rows, data, status, epoch_ms, time_source);
             break;
+        case UiDiagPage::Activity: {
+            ActivitySnapshot snapshot;
+            (void)activityServicePeek(snapshot);
+            buildActivityRows(rows, snapshot);
+            break;
+        }
     }
 
     writeRows(frame, rows, ui.list_index, ui.list_top);
 
     // The task line carries the page identity, which the rows cannot show.
-    static constexpr const char *kPageNames[kUiDiagPageCount] = {"# IMU", "# Oxy", "# LED", "# Sys"};
+    static constexpr const char *kPageNames[kUiDiagPageCount] = {"# IMU", "# Oxy", "# LED",
+                                                                 "# Sys", "# Act"};
     if (static_cast<UiDiagPage>(page) == UiDiagPage::LedTest) {
         static constexpr const char *kPatterns[kUiLedPatternCount] = {
             "Alt", "Strobe", "Solid", "Off",

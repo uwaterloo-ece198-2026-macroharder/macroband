@@ -26,8 +26,9 @@ whether the station associated or gave up; when Wi-Fi failed, it retries every
 5 minutes. Wi-Fi supplies time; frames go over BLE to a host relay every 5 s.
 The M3–M5 UI (RPE, call/urgent/resting, alerts, dim/sleep), server commands,
 HR-zone logic and the relay command/ack path are implemented. The 5 s window
-aggregation (reps, quality), the frame ring buffer and the WebSocket transport
-are still to come.
+aggregation (reps, quality) is implemented too and readable on the band under
+Menu → Diagnostics → Activity; the frame ring buffer and the WebSocket
+transport are still to come.
 
 ---
 
@@ -69,6 +70,59 @@ the alignment status is in [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.
 Home has four pages: heart rate, assignment, reps, status. Pages 2–4 and the
 status values are placeholders until the session/protocol producers exist. The
 previous debug screens move under Menu → Diagnostics in M2.
+
+---
+
+## Reading the activity screen
+
+`Menu → Diagnostics`, then `O` four times, opens `# Act`. It shows the **last
+closed 5 s window** — the same numbers the frame builder just shipped, so it
+answers "what did the server get", not "what is the filter doing right now".
+A new window lands every 5 s, and opening the page copies the closed window
+instead of cutting one, so it can never shorten the window the frame carries.
+
+```
+# Act 5/5
+ Worn          +
+ Int        0.62
+ Active     0.45
+ Reps          7
+ Qual   80/55/78
+ Gate      Lower
+```
+
+| Row | Meaning | Scale |
+| --- | --- | --- |
+| `Worn` | The window passed the off-body test (enough motion, gyro above ~10 °/s, or HR contact). `-` means the band is on a table or in a bag, and the frame omits every metric below | `+` / `-` |
+| `Int` | Intensity: mean ENMO over the window, deadbanded by the quiet baseline and squashed as `(ENMO − 0.010 g) / 0.12`, clamped | 0 = still, 1 ≈ 0.13 g ENMO |
+| `Active` | Active fraction: share of samples moving above the strap-adaptive floor. Deliberately not derived from ENMO, so it keeps answering "was there movement at all" | 0.00–1.00 |
+| `Reps` | Reps that **completed inside this window**, after the period gate. Per window, never cumulative — the server sums | count |
+| `Qual` | Consistency / RoM / Smoothness, in the frame's order. Each 0–1 rendered as 0–99 (1.00 reads `99`) | 0–99 each |
+| `Gate` | The rep gate the assignment resolved to: lower-body names accept a 1.2–6.0 s period, upper-body 0.8–5.0 s, anything else 0.8–6.0 s, `Off` never counts | `Off` / `Lower` / `Upper` / `Gen` |
+
+The three quality subscores are not the same question:
+
+- **Consistency** — rep-to-rep steadiness in amplitude, tempo and waveform
+  shape; the weakest of the three dimensions decides the score. Needs no
+  calibration, because "similar to the last rep" is self-referential.
+- **RoM** — median rep amplitude against the participant's own stored baseline
+  `A0`: 1.00 is their full range, 0.50 is about three-quarters of it, 0.00 is
+  about half.
+- **Smoothness** — waveform curvature against the stored baseline `R0`; jerky
+  reps score low, a smooth sine scores near 1.
+
+The band sends **no aggregate**: the server takes the geometric mean of the
+three for the dashboard's single quality meter, so a window reading
+`80/55/78` shows about `0.70` there.
+
+`Qual` only appears when every gate passes — an exercise assigned, a baseline
+for it, at least 3 reps in the last 20 s, both rep counters agreeing, and the
+window worn. So a blank `Qual` beside real reps almost always means "no
+baseline yet", not a broken sensor. The rows read `--` until the first window
+closes after an assignment change.
+
+Definitions and tuning: [`docs/ACTIVITY_SCORING.md`](docs/ACTIVITY_SCORING.md)
+(§4 volume, §5 reps and gate, §6 quality, §6.4 gates).
 
 ---
 
@@ -155,9 +209,10 @@ Technical detail lives in `docs/`, not here:
 | 5 s frame emission | ✅ over BLE (Wi-Fi frame transport pending) |
 | Frame ring buffer / acks | ⚠️ ack parsed; no retransmit ring |
 | Server commands / zones / RPE value | ✅ `set_zone`, `set_exercise`, `cue`, `command_ack` |
+| Activity scoring (reps / quality) | ✅ on the wire; readable under Menu → Diagnostics → Act |
 
 See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Nov. 7, 2026
+Last update: Nov. 9, 2026
