@@ -57,9 +57,13 @@ runs until interrupted when `--seconds 0` (the default).
 - **macOS** prompts for Bluetooth permission the first time a terminal runs
   these. If `BleakBluetoothNotAvailableError` appears, grant it under
   **System Settings → Privacy & Security → Bluetooth** for the host app.
-- The UUIDs (`0xFFF0`–`0xFFF5`) are the bring-up 16-bit set exposed by
-  `main/app/ble_service.cpp`; production firmware will use the 128-bit values
+- The UUIDs are the bring-up `0xFFF0`–`0xFFF5` set exposed by
+  `main/app/ble_service.cpp`, written here in 128-bit string form
+  (`0000fffX-0000-1000-8000-00805f9b34fb` — the same base UUIDs the firmware
+  defines as 16-bit values); production firmware will use the 128-bit values
   the protocol specifies.
+- HTTP requests identify as `macroband-relay/0.1`: Cloudflare in front of some
+  servers rejects the default urllib User-Agent with error 1010.
 - `pyproject.toml` deliberately declares itself a uv workspace root. Without
   that, `uv` walks up the tree and enrols this directory into any workspace
   above the repository.

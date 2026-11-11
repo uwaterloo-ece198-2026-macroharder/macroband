@@ -33,7 +33,7 @@ enum class EapMethod : uint8_t {
     TtlsPap,           // some campus RADIUS setups require this instead
 };
 
-inline constexpr bool kEnterprise = true;
+inline constexpr bool kEnterprise = false;
 inline constexpr EapMethod kEnterpriseMethod = EapMethod::PeapMschapv2;
 
 // Server-certificate validation. An empty CA PEM plus this off means the band

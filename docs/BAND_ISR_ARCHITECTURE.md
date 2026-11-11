@@ -15,7 +15,7 @@ Companion documents:
 - `docs/IRQ_BUS_INVESTIGATION.md` — IRQ-bus failure history, restoration record, and verification checklist.
 - [Product Design](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Product%20Design.md) — product requirements (§4.6 RPE, §6 measurement, §8 hardware).
 - [Server Client Data Protocol](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20Client%20Data%20Protocol.md) — frame format, transports, BLE, delivery rules.
-- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery` and `activity.rpe`.
+- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery`, `activity.rpe`, `activity.resting`/`activity.request`.
 
 Sensor algorithms (rep counting, quality, intensity) and the network protocol implementation are out of scope here. This document defines the event plumbing they consume.
 
@@ -427,7 +427,7 @@ Both sensor registrations use `level_latched = false`. Setting `level_latched = 
 - Emit app-level events: `AppEventType::ButtonDown`, `ButtonUp`, `ButtonLong` (source = button index) and `Combo` (source = button bitmask, bit0 = V, bit1 = `<`, bit2 = O). There is no `Wake` event: the driver cannot know whether the screen is asleep, so the wake-only first press is UI state (`main/core/ui_model.cpp`).
 - `holdPermille(i)` exposes 0–1000 progress towards the threshold so the composer can draw the hold bar without owning a timer; it is read from `app_task`, not the ISR.
 - A 20 ms buzzer tick (`CueKind::Tick`) plays once per long-press or chord threshold, from `app_task`.
-- RPE follows Product Design §4.6 and Data Protocol v3: a button press logs an `activity.rpe` value on the 1–10 scale. The event layer emits the button events; the RPE value-selection state machine belongs to the app layer.
+- RPE follows Product Design §4.6 and Data Protocol v3: the RPE screen selects an `activity.rpe` value on the 1–10 scale. The event layer emits the button events; the RPE value-selection state machine belongs to the app layer.
 
 ### 8.2 MAX30102
 
@@ -511,10 +511,9 @@ The driver config owns the output rate, interrupt mask, and latched/pulsed choic
 ## 9. Sensor processing path
 
 - `sensor_task` is the sensor I2C owner. It reads BNO055 and MAX30102, clears their interrupts, re-arms the pins, and updates the LVGL label. `lvgl_task` flushes the panel over the shared bus.
-- Each read produces samples; PPG samples feed `HeartRate` (10 s ring buffer with an 8 s minimum, processed once per second).
-- **Not implemented yet:** the 5 s window aggregator, compact frame struct, upload queue, and persistence. `kFrameWindowMs = 5000` is reserved in `main/config/band_config.hpp`.
-- Planned window design: align `ts` to multiples of `dur` using the synced clock.
-- Frame fields follow `Server Client Data Protocol` §2 and the v3 delta (`battery`, `activity.rpe`).
+- Each read produces samples; PPG samples feed `HeartRate` (10 s ring buffer with an 8 s minimum, processed once per second). IMU samples feed the activity aggregator (`main/core/activity.*` via `main/app/activity_service.*`): per-window ENMO intensity, active fraction, worn gate, reps with the exercise-name period gate, and three quality subscores against the per-exercise NVS baseline — see `docs/ACTIVITY_SCORING.md`.
+- The frame builder (`main/app/band_protocol.cpp`) cuts exactly one window per frame at assembly time (`activityServiceSnapshot`); the Diagnostics Activity page peeks the last closed window without cutting (`activityServicePeek`). Still open: aligning `ts` to multiples of `dur` of the synced clock, the retransmit ring buffer, and frame persistence.
+- Frame fields follow `Server Client Data Protocol` §2 and the v3 delta (`battery`, `activity.rpe`, `activity.resting`/`activity.request`, `reps`/`intensity`/`quality`/`alg`).
 - Planned buffering: compact struct, not JSON. A 20–24 byte struct × 720 frames is ~15–17 KB; JSON would be ~180 KB. Serialize to JSON only when uploading.
 - Reboot persistence is an open decision. A RAM-only ring buffer loses unacked frames on reboot; use LittleFS/NVS if the product requirement is in scope.
 
@@ -611,9 +610,9 @@ public:
 
 **Integration**
 
-- Fake device/server: frames, acks, resume, commands (`set_zone`, `set_exercise`, `cue`), `command_ack`.
+- Fake device/server: frames, acks, resume, commands (`set_zone`, `set_exercise`, `set_block`, `cue`), `command_ack`.
 - Over-zone cue path: frame with `zone=above` → server `cue` → LED/buzzer.
-- RPE press → `activity.rpe` in the next frame.
+- RPE screen → `activity.rpe` in the next frame; resting toggle → `activity.resting` on every frame; call/urgent → `activity.request` on the carrying frame.
 - Frame with known `battery` → low-battery badge; frame without `battery` → no badge.
 
 ---
@@ -624,7 +623,7 @@ public:
 
 | Topic | Decision |
 | --- | --- |
-| RPE | Defined by `Product Design` §4.6 and `Data Protocol v3`: a button press logs `activity.rpe` on the 1–10 scale. The event layer emits `AppEventType::ButtonDown`/`ButtonUp`/`ButtonLong`; the app layer owns the value-selection UI. |
+| RPE | Defined by `Product Design` §4.6 and `Data Protocol v3`: the RPE screen selects `activity.rpe` on the 1–10 scale. The event layer emits `AppEventType::ButtonDown`/`ButtonUp`/`ButtonLong`; the app layer owns the value-selection UI. |
 | BNO055 | Config-driven. `adithya-187326/bno055` v1.0.1 (MIT) for init/read; INT configured directly on page 1 (`INT_EN`/`INT_MSK`, data-ready or any-motion bit) while in `CONFIG_MODE`, then NDOF. |
 | MAX30102 | In-tree register driver (based on Espressif's `esp-health` example): SpO2 mode, 100 sps, 4-sample average (~25 Hz), `FIFO_A_FULL=8`, `A_FULL_EN|PPG_RDY_EN`; `PPG_RDY` is the wake source. |
 | Sensor I2C | Deferred: `IrqResult::Deferred` → `sensor_task` reads/clears/re-arms. `irq_task` never touches I2C. `lvgl_task` flushes the SSD1306; the `I2cBus` mutex serializes it with sensor traffic. |
@@ -726,7 +725,7 @@ The first build resolves the component-manager dependencies into
 
 - [Product Design](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Product%20Design.md) §4.6 (RPE), §6 (measurement), §8 (hardware), §4.10 (exceptions).
 - [Server Client Data Protocol](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20Client%20Data%20Protocol.md) §2 (frames), §3 (messages), §5 (BLE), §6 (delivery), §7 (validation).
-- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery`, `activity.rpe`.
+- [Data Protocol v3 Delta](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Data%20Protocol%20v3%20Delta.md) — `battery`, `activity.rpe`, `activity.resting`/`activity.request`.
 - [Server API Specification](https://github.com/uwaterloo-ece198-2026-macroharder/azrust/blob/main/docs/Server%20API%20Specification.md) §1–2 — device upload and commands.
 - ESP32-C3 datasheet — strapping pins, power-up glitches, GPIO restrictions.
 - ESP32-C3 Super Mini pinout — GPIO8 LED, GPIO9 BOOT, native USB.

@@ -39,6 +39,10 @@ TIME = "0000fff3-0000-1000-8000-00805f9b34fb"
 COMMAND = "0000fff4-0000-1000-8000-00805f9b34fb"
 COMMAND_ACK = "0000fff5-0000-1000-8000-00805f9b34fb"
 
+# Cloudflare in front of the server rejects urllib's default User-Agent with
+# error 1010, so identify the relay explicitly.
+USER_AGENT = "macroband-relay/0.1"
+
 
 class ChunkReader:
     """Reassembles one length-prefixed message from BLE notifications."""
@@ -94,7 +98,7 @@ def utc_offset_seconds() -> int:
 
 
 def _request(url: str, token: str, method: str = "GET", payload: bytes | None = None):
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, data=payload, headers=headers, method=method)

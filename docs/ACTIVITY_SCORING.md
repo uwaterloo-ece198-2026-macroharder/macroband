@@ -1,6 +1,6 @@
 # Activity Scoring — Accelerometer Metrics (ENMO, reps, quality)
 
-**Status:** proposed. The filters and thresholds in §8 were verified offline (§11) and are ready to port; everything marked *(tune)* is a starting value to be refitted against labelled band data before it is trusted.
+**Status:** implemented (`alg = "q1"`). Slices 1–3 are ported to `main/core/activity.{hpp,cpp}` (host-tested in `test/activity_test.cpp`), wired through `main/app/activity_service.*` (25 Hz feed from `sensor_task`, explicit window cut at frame-assembly time, per-exercise NVS baseline, peek for the Diagnostics page), and emitted by `main/app/band_protocol.cpp` as `reps`/`intensity`/`quality`/`alg`. Everything marked *(tune)* is still a starting value to be refitted against labelled band data before it is trusted; the on-target acceptance criteria in §11 still apply.
 **Scope:** the band's per-window activity aggregation (`main/app/activity.*`), the `activity` fields it emits, and how the server consumes them.
 **Non-goals:** heart-rate zones, the attention score (`Azrust/src/scorer.rs`), RPE, and any clinical inference.
 
@@ -440,6 +440,7 @@ On-target acceptance for the real build:
 
 | Date | Change |
 | --- | --- |
+| 2026-11-09 | Implemented `q1` end to end: aggregator in `main/core/activity.*`, service glue + NVS baseline + explicit cut/peek in `main/app/activity_service.*`, frame emission in `main/app/band_protocol.cpp`, Diagnostics Activity page peeks the last closed window. |
 | 2026-11-09 | Initial spec: ENMO intensity, linear-acceleration active fraction, adaptive hysteresis rep detection with period gate, CV-based consistency, curvature smoothness, `alg = "q1"`. |
 
 Related: `docs/MacroBand UI & Interaction Design.md` §Home 3, `Azrust/docs/Server Client Data Protocol.md` §2.2, `Azrust/docs/Data Protocol v3 Delta.md`.

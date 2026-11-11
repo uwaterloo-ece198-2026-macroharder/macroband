@@ -8,6 +8,8 @@ flash / monitor commands**; everything else lives in the linked docs.
 - `README.md` — project overview.
 - `docs/CPP_GUIDELINES.md` — C++ subset, naming, errors, ISR/memory rules.
 - `docs/REPO_STATUS.md` — current behavior, build size, risks, next steps.
+- `docs/ACTIVITY_SCORING.md` — per-window ENMO/reps/quality definitions and gates.
+- `docs/MacroBand UI & Interaction Design.md` + `docs/UI_ALIGNMENT_PLAN.md` — UI spec and staged alignment.
 - `docs/BAND_PIN_DEFINITIONS.md` — pin map and Super Mini caveats.
 - `docs/BAND_ISR_ARCHITECTURE.md` — IRQ/event design and task layout.
 - `docs/IRQ_BUS_INVESTIGATION.md` — IRQ failure/fix history and on-target results.

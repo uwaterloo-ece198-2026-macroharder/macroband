@@ -1,9 +1,10 @@
 # MacroBand UI Alignment Plan
 
 Source spec: [`MacroBand UI & Interaction Design.md`](MacroBand%20UI%20&%20Interaction%20Design.md) (draft v0.1)
-Status: M0–M5 implemented; the band-side protocol hooks are live. The local
-Azrust server still ignores the additive `activity.resting` / `activity.request`
-fields until the matching server protocol delta lands (see §9).
+Status: M0–M5 implemented; the band-side protocol hooks are live, and the
+current Azrust server latches `activity.request` and renders
+`activity.resting` (see `Azrust/src/live.rs`, `Azrust/src/dashboard.rs`,
+`Azrust/docs/Data Protocol v3 Delta.md`).
 
 This plan maps the current on-band UI to the interaction spec and marks every
 feature that has no producer yet as an explicit placeholder. Sensing, the data
@@ -19,11 +20,11 @@ protocol, and the server/dashboard are out of scope.
 | Button semantics | `V` scrolls down (list position), `O` = OK / select / acknowledge, `<` = cancel/back and "next" on horizontal pagers |
 | Home paging | Home has nothing to scroll, so both `V` and `<` advance to the next page |
 | Long press | single threshold **1.5 s** for every long action and combo |
-| Dev screens | reachable from the menu as **Diagnostics**; 3 pages, `O` advances the page (wrapping), `<` backs out, `V` scrolls rows, list-style |
+| Dev screens | reachable from the menu as **Diagnostics**; 5 pages (IMU, Oximeter, LED test, System, Activity), `O` advances the page (wrapping), `<` backs out, `V` scrolls rows, list-style |
 | Font | unchanged: UNSCII 8, 16 characters per line |
 | Battery | placeholder `--%` (no gauge in hardware) |
-| Zone state | placeholder `--` until zone configuration exists |
-| Alerts | full-screen inverted, framework implemented; only connection-lost has a real producer today |
+| Zone state | live from `set_zone`: zone word/arrow on Home 1, over-zone alert + cue; `--` only until the first zone arrives |
+| Alerts | full-screen inverted: new assignment, above zone, link lost, low battery, signal weak — all with real producers |
 
 ### 1.1 Physical mapping
 
@@ -40,8 +41,8 @@ protocol, and the server/dashboard are out of scope.
 | Short `V` | Move down one row (wraps); on Home, advance to the next page | Home has no scrolling, so `V` pages |
 | Short `O` | OK: select, acknowledge, open menu | |
 | Short `<` | Cancel/back; on Home, advance to the next page | Direction matches the left-pointing icon; Diagnostics pages with `O` and uses `<` to leave |
-| Long `V` | Toggle "I'm resting" | Local only; upload is a placeholder |
-| Long `O` | Call instructor | Local state machine; send is a placeholder |
+| Long `V` | Toggle "I'm resting" | Uploaded as `activity.resting` on every frame; the server renders it and suppresses the idle penalty |
+| Long `O` | Call instructor | State machine + upload on the carrying frame (`activity.request: "call"`); 5 s undo, 10 s retry, `Delivered` on the frame ack |
 | Long `<` | Cancel pending request, return Home | |
 | `O`+`<` held | Force-disconnect Bluetooth (with confirmation) | Blocked during a session (session state is a placeholder) |
 | `O`+`V` held | Feeling unwell / urgent | Same states as call, different copy |
@@ -63,7 +64,7 @@ candidate is dropped. Without this, long `O` fires before `O`+`<` can exist.
 | Home pages (4) | pager + fixed layout | done |
 | Status bar (clock / BT / Wi-Fi / battery) | HH:MM clock, inverted link badges, battery slot only when known | done |
 | Heart rate screen (value + word, IR plot) | Line 1 is `<bpm> <zone word>` (`120 bpm OK`; `--` until the zone arrives); an `lv_canvas` polyline below plots the last 4 s of IR DC, min-max normalised, so signal presence is glanceable | done |
-| Assignment / reps / quality | assignment + target from `set_exercise`; reps/quality still placeholders | assignment done, reps/quality pending sensing |
+| Assignment / reps / quality | assignment + target from `set_exercise`; reps/quality/intensity live on the wire and on Diagnostics → Activity, Home page 3 still a placeholder | assignment done, Home 3 pending the composer binding |
 | Menu (7 rows) | list with navigation; RPE/call/resting are real | done |
 | RPE 1–10 | local selection, `activity.rpe` upload | done |
 | Call / urgent / resting | local state machine, 5 s undo, retry; upload rides `frames` | band-side done; server interpretation pending |
@@ -155,13 +156,13 @@ Placeholders are rendered, never blank, and never look like an error.
 | Home 3 | reps/quality aggregator | `-- reps`, `Not tracking` |
 | Home 4 | band number / participant code | `Band ----`, `P ----` |
 | Home 4 | Wi-Fi state | `Wi -` |
-| Menu 3 | outbound request path | state machine runs; `activity.request` rides the next frame (current server ignores the field) |
+| Menu 3 | outbound request path | state machine runs; `activity.request` rides the carrying frame and the server latches it until an instructor acks |
 | Menu 4 | pairing stack | row reads `Re-pair N/A`; activating it logs only |
 | Menu 5 | brightness control | `Brightness N/A` (buzzer mute is real) |
 | Menu 6 | band number | `Band ----` |
 | Menu 4 → Connection | peer name | `Peer ----` |
-| RPE | server submission | value stored and sent as `activity.rpe` |
-| Resting | upload | flag toggles and `activity.resting` rides the next frame; `RESTING` in task line |
+| RPE | server submission | value stored and sent as `activity.rpe` (server ingests it) |
+| Resting | upload | flag toggles and `activity.resting` rides every frame; `RESTING` in task line; server renders it |
 | Alerts | low battery / signal weak producers | local battery/HR quality; no fuel gauge on the current board |
 | Staff gestures | pairing / factory reset | log only |
 
@@ -315,12 +316,11 @@ safety cues and stay audible when operation sounds are muted.
 
 M0 and M1 deliver most of the visible alignment and are independently flashable.
 
-M5 caveat: the current Azrust `Activity` struct understands `rpe` and `battery`
-but not `resting` or `request`. The band and relay send those as additive
-optional fields (`protocol §1`: unknown fields are ignored), so frames still
-ingest and ack end-to-end, but the dashboard will not show call/urgent/resting
-until the server adds the two fields. Assignment, zone, cue and `command_ack`
-are fully understood by the current server.
+M5 caveat: resolved. The current Azrust server understands `rpe`, `resting`
+and `request`: `request` is latched per participant until an instructor acks
+(`POST /participants/{id}/ack`), and `resting` suppresses the idle penalty and
+renders as a `😴 resting` note. Assignment, zone, cue and `command_ack` are
+likewise understood end to end.
 
 ## 10. Test plan
 

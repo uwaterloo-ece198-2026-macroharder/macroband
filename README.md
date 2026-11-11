@@ -64,11 +64,15 @@ the alignment status is in [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.
 | --- | --- |
 | SW1 / GPIO7 (`V`) | Scroll down; on Home, next page |
 | SW2 / GPIO5 (`<`) | Back/cancel; next page on Home |
-| SW3 / GPIO6 (`O`) | OK; opens the menu (placeholder until M2) |
+| SW3 / GPIO6 (`O`) | OK; opens the menu |
 | SW1 + SW2 during boot | Hold for 800 ms on the splash logo to disable Wi-Fi for this boot |
 
-Home has four pages: heart rate, assignment, reps, status. Pages 2–4 and the
-status values are placeholders until the session/protocol producers exist. The
+Home has four pages: heart rate (value + zone word plus a 4 s IR-trace plot),
+assignment, reps, status. The assignment, zone word, RPE and alerts have real
+producers now; Home page 3 (reps/quality) still shows placeholders — the live
+numbers are on the wire and under Menu → Diagnostics → Activity. The band and
+participant identifiers, BLE peer, re-pair and brightness remain placeholders
+until their producers exist. The
 previous debug screens move under Menu → Diagnostics in M2.
 
 ---
@@ -190,7 +194,9 @@ Technical detail lives in `docs/`, not here:
 - [`docs/MacroBand UI & Interaction Design.md`](docs/MacroBand%20UI%20&%20Interaction%20Design.md)
   — the on-band UI specification.
 - [`docs/UI_ALIGNMENT_PLAN.md`](docs/UI_ALIGNMENT_PLAN.md) — how the firmware
-  will align with that spec, including placeholders for missing producers.
+  aligns with that spec, including placeholders for missing producers.
+- [`docs/ACTIVITY_SCORING.md`](docs/ACTIVITY_SCORING.md) — per-window ENMO
+  intensity, rep detection, quality subscores, gates, and validation criteria.
 - [`tools/README.md`](tools/README.md) — host BLE scan and relay tools.
 
 ---
@@ -208,11 +214,11 @@ Technical detail lives in `docs/`, not here:
 | BLE relay | ✅ starts after Wi-Fi resolves; Wi-Fi retried every 5 min |
 | 5 s frame emission | ✅ over BLE (Wi-Fi frame transport pending) |
 | Frame ring buffer / acks | ⚠️ ack parsed; no retransmit ring |
-| Server commands / zones / RPE value | ✅ `set_zone`, `set_exercise`, `cue`, `command_ack` |
+| Server commands / zones / RPE value | ✅ `set_zone`, `set_exercise`, `set_block`, `cue`, `command_ack` |
 | Activity scoring (reps / quality) | ✅ on the wire; readable under Menu → Diagnostics → Act |
 
 See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Nov. 9, 2026
+Last update: Nov. 11, 2026
