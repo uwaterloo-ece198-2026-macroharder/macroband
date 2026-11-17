@@ -41,7 +41,7 @@ struct UiFrame {
     BadgeDecor clock_decor = BadgeDecor::None;
     bool battery_known = false;  // hide the battery slot when false
     char main[96]{};    // body, up to three lines
-    // IR waveform for the heart-rate page: min-max normalised DC levels,
+    // Pulse waveform for the heart-rate page: the smoothed pulse scaled to
     // 0..255, oldest first. The composer fills it (see core/plot.hpp); the
     // driver only maps bytes to pixels. When `show_plot` is set the canvas
     // below replaces body rows 2-3, so `main` carries just the header line.
@@ -51,6 +51,8 @@ struct UiFrame {
     uint8_t plot[kPlotPoints]{};
     uint8_t plot_count = 0;  // valid prefix of plot (<= kPlotPoints)
     bool show_plot = false;
+    uint64_t plot_beats = 0;  // bit i set: a beat was detected at plot[i]
+    static_assert(kPlotPoints <= 64, "plot_beats is a 64-bit mask");
     char task[24]{};    // current assignment
     // Hint bar, one slot per physical button so the text sits under the key it
     // describes: V (left), O (centre), `<` (right).

@@ -63,6 +63,52 @@ void testNewestSamplesWinWhenOverCapacity()
     expect(out[3] == 255, "newest maximum maps to 255");
 }
 
+void testTrimmedZeroMatchesPlain()
+{
+    const uint32_t hist[] = {1000, 2500, 1800, 4000, 3100};
+    uint8_t a[8]{};
+    uint8_t b[8]{};
+    const size_t na = band::normalizePlot(hist, 5, a, sizeof(a));
+    const size_t nb = band::normalizePlotTrimmed(hist, 5, b, sizeof(b), 0);
+    bool same = na == nb;
+    for (size_t i = 0; i < na; ++i) {
+        same = same && a[i] == b[i];
+    }
+    expect(same, "trim 0 is identical to normalizePlot");
+}
+
+void testTrimmedIgnoresSpike()
+{
+    // A steady wave between 1000 and 2000 with one spike to 9000. Untrimmed,
+    // the spike squeezes the wave into the bottom eighth; trimmed, the wave
+    // keeps the full height and the spike clamps to the top.
+    uint32_t hist[32]{};
+    for (size_t i = 0; i < 32; ++i) {
+        hist[i] = (i % 4 < 2) ? 1000u : 2000u;
+    }
+    hist[10] = 9000u;
+    uint8_t plain[32]{};
+    uint8_t trimmed[32]{};
+    band::normalizePlot(hist, 32, plain, sizeof(plain));
+    band::normalizePlotTrimmed(hist, 32, trimmed, sizeof(trimmed), 2);
+    expect(plain[2] < 40, "untrimmed spike flattens the wave");
+    expect(trimmed[0] == 0 && trimmed[2] == 255, "trimmed wave spans the full range");
+    expect(trimmed[10] == 255, "spike clamps to the top");
+}
+
+void testTrimmedEdgeCases()
+{
+    uint8_t out[8]{};
+    const uint32_t two[] = {100, 200};
+    expect(band::normalizePlotTrimmed(two, 2, out, sizeof(out), 5) == 2, "oversized trim still draws");
+    expect(out[0] == 0 && out[1] == 255, "oversized trim falls back to the full range");
+    const uint32_t one[] = {100};
+    expect(band::normalizePlotTrimmed(one, 1, out, sizeof(out), 0) == 0, "one sample draws nothing");
+    const uint32_t flat[] = {7, 7, 7, 7};
+    band::normalizePlotTrimmed(flat, 4, out, sizeof(out), 1);
+    expect(out[0] == 128 && out[3] == 128, "flat window is a midline");
+}
+
 }  // namespace
 
 int main()
@@ -71,6 +117,9 @@ int main()
     testRampSpansFullRange();
     testFlatWindowReadsMidline();
     testNewestSamplesWinWhenOverCapacity();
+    testTrimmedZeroMatchesPlain();
+    testTrimmedIgnoresSpike();
+    testTrimmedEdgeCases();
     if (failures == 0) {
         std::printf("plot_test: all passed\n");
     }

@@ -15,6 +15,7 @@ idf_component_register(
         "core/activity.cpp"
         "core/clock.cpp"
         "core/plot.cpp"
+        "core/ppg_signal.cpp"
         "core/ui_model.cpp"
         "irq/irq.cpp"
         "irq/app_event.cpp"

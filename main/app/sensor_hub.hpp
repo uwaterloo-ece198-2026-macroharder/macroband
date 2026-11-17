@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "app/sensor_state.hpp"
+#include "core/ppg_signal.hpp"
 #include "drivers/battery.hpp"
 #include "drivers/bno055.hpp"
 #include "drivers/heart_rate.hpp"
@@ -44,6 +45,9 @@ private:
     Bno055 imu_;
     Max30102 ppg_;
     HeartRate hr_;
+    PpgSignal ppg_signal_;
+    BpmSmoother bpm_smoother_;
+    PulseTrace pulse_trace_;
     UnknownBattery battery_;
     SensorStore *store_ = nullptr;
     IrqBus *irq_ = nullptr;
@@ -59,6 +63,9 @@ private:
     uint32_t last_hr_process_ms_ = 0;
     uint32_t last_imu_read_ms_ = 0;
     uint32_t last_ppg_read_ms_ = 0;
+    // Measured PPG rate for the telemetry SPS field.
+    uint32_t ppg_first_sample_ms_ = 0;
+    uint32_t ppg_sample_total_ = 0;  // samples after the first batch
     uint32_t last_imu_error_log_ms_ = 0;
     bool imu_ready_ = false;
     bool ppg_ready_ = false;

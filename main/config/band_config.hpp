@@ -66,15 +66,19 @@ inline constexpr uint32_t kBootSplashMs = 1200;
 inline constexpr uint32_t kFrameWindowMs = 5000;
 // Bicep contact runs lower than the finger demo (which used 12000).
 inline constexpr uint32_t kPpgFingerThreshold = 3000;
-// Perfusion index (AC/DC of the red channel): separates "something is touching
-// the sensor" from "there is a usable pulse". Tune on the bicep strap.
-inline constexpr uint16_t kPpgMinPerfusionPermille = 10;  // 1.0%
+// Perfusion index (pulse strength of the drift-removed IR, core/ppg_signal):
+// separates "something is touching the sensor" from "there is a usable pulse".
+// Starting guess for the arm, where the pulse is a few tenths of a percent.
+// Tune on the bicep strap: sit still, read PI on the OXIMETER log line, and set
+// this to about half the typical value.
+inline constexpr uint16_t kPpgMinPerfusionPermille = 1;  // 0.1%
 inline constexpr uint32_t kPpgSampleRateHz = 25;        // 100 sps / 4-sample average
-// IR history for the heart-rate page plot: the trace spans the last 4 s.
-// One DC level per push; 125 ms keeps it smooth across 128 px without
-// storing the full 25 Hz stream.
-inline constexpr uint32_t kIrPlotWindowMs = 4000;
-inline constexpr uint32_t kIrHistoryPushMs = 125;
+// Pulse trace for the heart-rate page plot: every PPG sample (25 Hz), 64 of
+// them, so the trace spans the last 2.56 s, about three beats at rest. A
+// beat's upstroke lasts 0.1-0.15 s, so plotting less often than every sample
+// blunts or skips it.
+inline constexpr uint32_t kIrPlotWindowMs = 2560;
+inline constexpr uint32_t kIrHistoryPushMs = 40;  // one PPG sample
 
 // Staleness limits for consumers of SensorStore. Past these ages a reading is
 // treated as absent rather than repeated.

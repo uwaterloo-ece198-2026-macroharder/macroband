@@ -63,7 +63,7 @@ candidate is dropped. Without this, long `O` fires before `O`+`<` can exist.
 | Three buttons, short/long/combo | chord engine, 1.5 s threshold, wake-only press, 5 s undo on requests | done |
 | Home pages (4) | pager + fixed layout | done |
 | Status bar (clock / BT / Wi-Fi / battery) | HH:MM clock, inverted link badges, battery slot only when known | done |
-| Heart rate screen (value + word, IR plot) | Line 1 is `<bpm> <zone word>` (`120 bpm OK`; `--` until the zone arrives); an `lv_canvas` polyline below plots the last 4 s of IR DC, min-max normalised, so signal presence is glanceable | done |
+| Heart rate screen (value + word, IR plot) | Line 1 is `<bpm> <zone word>` (`120 bpm OK`; `--` until the zone arrives); an `lv_canvas` polyline below plots the last 2.56 s of the smoothed pulse (every sample, inverted so beats point up), scaled with the extremes trimmed, with a tick above each detected beat, so signal presence is glanceable | done |
 | Assignment / reps / quality | assignment + target from `set_exercise`; reps/quality/intensity live on the wire and on Diagnostics → Activity, Home page 3 still a placeholder | assignment done, Home 3 pending the composer binding |
 | Menu (7 rows) | list with navigation; RPE/call/resting are real | done |
 | RPE 1–10 | local selection, `activity.rpe` upload | done |
