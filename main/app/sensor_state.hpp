@@ -34,8 +34,9 @@ struct PpgReading {
 
 struct HrReading {
     uint16_t bpm = 0;  // 0 means "no valid reading"; omit from the frame
-    // AC/DC ratio of the red channel in tenths of a percent (perfusion index).
-    // A contact-quality signal, not SpO2.
+    // Pulse strength of the drift-removed IR signal in tenths of a percent
+    // (perfusion index, see core/ppg_signal). A contact-quality signal, not
+    // SpO2.
     uint16_t perfusion_permille = 0;
     ContactState contact = ContactState::None;
 };
@@ -48,14 +49,16 @@ struct ImuState {
 struct PpgState {
     PpgReading reading{};
     uint32_t updated_ms = 0;
-    // Recent IR DC levels for the heart-rate page plot, oldest first. The
-    // companion `ir_hist_count` caps the valid prefix; the composer normalises
-    // over it (see core/plot.hpp), so the plot always spans its own window.
+    // Recent pulse-trace values (core/ppg_signal PulseTrace, offset to stay
+    // positive) for the heart-rate page plot, one per PPG sample, oldest
+    // first. `ir_hist_count` caps the valid prefix; the composer scales over
+    // it (see core/plot.hpp), so the plot always spans its own window.
     // Size = kIrPlotWindowMs / kIrHistoryPushMs (asserted in sensor_state.cpp).
-    static constexpr size_t kIrHistoryLen = 32;
+    static constexpr size_t kIrHistoryLen = 64;
     uint32_t ir_hist[kIrHistoryLen]{};
     uint8_t ir_hist_count = 0;
-    uint32_t ir_hist_ms = 0;  // last push, for the hub's cadence gate
+    // Bit i set: the beat detector fired at ir_hist[i].
+    uint64_t ir_hist_beats = 0;
 };
 
 struct HrState {
@@ -137,10 +140,9 @@ public:
     // mixes esp_timer and FreeRTOS ticks.
     void setImu(const ImuSample &sample, uint32_t now_ms);
     void setPpg(const PpgReading &reading, uint32_t now_ms);
-    // Record one IR DC level for the plot window. Time-gated to
-    // kIrHistoryPushMs so the window spans seconds, not FIFO chunks; drops
-    // the oldest entry once full.
-    void pushIrHistory(uint32_t ir, uint32_t now_ms);
+    // Record one plot value per PPG sample, with its beat mark; drops the
+    // oldest entry once full.
+    void pushIrHistory(uint32_t value, bool beat);
     void setHr(const HrReading &reading, uint32_t now_ms);
 
     // Contact lost: stamp the group and clear the value, so readers see "no

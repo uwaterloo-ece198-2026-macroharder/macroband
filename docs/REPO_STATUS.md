@@ -58,7 +58,7 @@ remain outstanding. `ts` is still sampled at send time rather than aligned to a
 | RPE / call / resting | ✅ UI + upload + server | RPE 1–10, 5 s undo, call/urgent state machine; `activity.rpe` + additive `resting`/`request` fields ride `frames`, and the current Azrust server latches `request` and renders `resting` |
 | Reps / quality / intensity | ✅ on the wire + diagnostics | `main/core/activity.*` per-window aggregation with the exercise-name period gate and NVS per-exercise baseline; emitted as `reps`/`intensity`/`quality`/`alg` on every worn window and readable under Menu → Diagnostics → Activity. Home page 3 still shows placeholders |
 | Frame persistence | ❌ | Design note only |
-| Host tests | ✅ clock + ui_model + activity + plot | `test/clock_test.cpp`, `test/ui_model_test.cpp`, `test/activity_test.cpp`, `test/plot_test.cpp` run on the host |
+| Host tests | ✅ clock + ui_model + activity + plot + ppg_signal | `test/clock_test.cpp`, `test/ui_model_test.cpp`, `test/activity_test.cpp`, `test/plot_test.cpp`, `test/ppg_signal_test.cpp` run on the host |
 | Hardware bring-up | ⚠️ partial | Sensors init and buttons verified; OLED visual and HR contact still to confirm |
 
 ---
@@ -135,6 +135,7 @@ MacroBand/
 │   ├── clock_test.cpp             # host test for core/clock (no board)
 │   ├── activity_test.cpp          # host test for core/activity (no board)
 │   ├── plot_test.cpp              # host test for core/plot (no board)
+│   ├── ppg_signal_test.cpp        # host test for core/ppg_signal (no board)
 │   └── ui_model_test.cpp          # host test for core/ui_model (no board)
 ├── tools/
 │   ├── README.md                  # host tool usage (uv)
@@ -248,7 +249,7 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 | BNO055 | GPIO 10 reset, NDOF, auto-detect `0x28`/`0x29`, external crystal left off; rising-edge INT on GPIO0 uses any-motion on SW 3.8; Euler/accel/gyro/temp/calibration are read at 25 Hz |
 | MAX30102 | `0x57`, SpO2 mode, 100 sps / 4-sample average (~25 Hz), LED drive `0x1F`; falling-edge `PPG_RDY` IRQ on GPIO1, verified at ~25 Hz |
 | SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled). A 64×64 1 bpp boot mark is blitted at `(32, 0)` on a white background before LVGL starts. The LVGL task composes each screen from a `SensorStore` snapshot; the sensor task never formats text or touches LVGL. |
-| Heart rate | `esp_health` over a 10 s red-PPG window at 25 Hz, processed once per second. A perfusion index (AC/DC of the red channel) separates "touching" from "usable" and is reported as the contact state. |
+| Heart rate | `esp_health` over a 10 s IR-PPG window at 25 Hz, processed once per second. The window restarts when a sample falls below the contact threshold or the IR level jumps by more than 3% between samples, so gaps and contact steps never reach the algorithm. Results pass through `core/ppg_signal`'s `BpmSmoother` (median of five, changes over 15 bpm must persist). The perfusion index is the pulse strength of the drift-removed IR (1 s moving average subtracted) over 3 s and is reported as the contact state. |
 | Battery | Unknown (`-1`); protocol `battery` can be omitted |
 | Time | `core::Clock` maps the monotonic counter to epoch ms. The system clock is bootstrapped from the build timestamp so TLS can validate before the first server sync. |
 
@@ -572,8 +573,9 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 - The RPE screen queues `activity.rpe` for the next frame; a long `V` toggles the resting flag uploaded on every frame.
 - The cue/mode mapping is demo behavior, not final product behavior.
 - `activity` always carries the last explicitly cut window (`reps`/`intensity`/`quality`/`alg` when worn and gated); `hr`/`zone` still come from the latest `SensorStore` snapshot.
-- The naive perfusion index (10 s peak-to-peak) is inflated by motion and
-  contact transients; treat the contact state as advisory until it is reworked.
+- The perfusion index is now the detrended 3 s pulse strength, but its
+  threshold (`kPpgMinPerfusionPermille`) is a starting guess until tuned on
+  the arm; treat the contact state as advisory until then.
 
 ---
 
@@ -603,14 +605,14 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
 | BNO055 live data in IMU mode | ⚠️ polled at 25 Hz; data-ready INT unavailable (SW 3.8) |
 | MAX30102 INT | ✅ `PPG_RDY` at ~25 Hz (`isr=224` over 20 s, no drops) |
 | MAX30102 FIFO drain | ✅ 25–26 samples/s sustained; `OVF_COUNTER` ignored; one-second telemetry stays continuous across an enterprise association (sensor task priority 8) |
-| HR BPM | ⚠️ needs sustained contact |
-| Perfusion index | ❌ naive 10 s peak-to-peak; inflated by transients |
+| HR BPM | ⚠️ needs sustained contact; smoothed and restarted on contact jumps (host-tested), on-arm accuracy still to validate |
+| Perfusion index | ⚠️ detrended 3 s pulse strength (host-tested); threshold not yet tuned on the arm |
 | BLE advertising + GATT | ✅ `MacroBand-BLE`, MTU 247, value handle resolved |
 | BLE relay frames | ✅ 4 frames / 20 s at `hr` values from the sensor |
 | BLE fallback | ✅ starts after Wi-Fi resolves; host connect, time-status read, 12-byte time write (only when needed), 3 frames received |
 | BLE command path | ⚠️ built, not yet hardware-tested: framed `command` (`set_zone`/`set_exercise`/`set_block`/`cue`), `command_ack` notification |
 | Activity window cut + baseline | ⚠️ built, host-tested: explicit cut per frame, Diagnostics peek never cuts, NVS per-exercise baseline; on-target rep/quality accuracy still to validate against labelled data |
-| Home IR plot | ⚠️ built (`core/plot`, 4 s IR trace on Home 1), not yet visually confirmed on the panel |
+| Home IR plot | ⚠️ built (`core/plot`, 2.56 s pulse trace at 25 Hz with beat marks on Home 1), not yet visually confirmed on the panel |
 | UI M3–M5 | ⚠️ built, not yet visually confirmed on the panel |
 | Wi-Fi association | ✅ `eduroam` WPA2-Enterprise (PEAP/MSCHAPv2), DHCP + SNTP; occasional RF-driven retries at -70 to -84 dBm |
 | Local time zone lookup | ✅ `NET: timezone: America/Toronto (UTC-05:00)`; status clock and `TZ` row are local |
@@ -655,9 +657,9 @@ The connected board currently enumerates as `/dev/cu.usbmodem1301` on this machi
      `esp_eap_client_set_domain_name()` hostname pinning, and re-test after
      GlobalSign rotates the RADIUS certificate chain. Raise
      `kWifiMaxTxPowerQdbm` to 10 dBm (40) only if range suffers.
-6. **Perfusion index rework**
-   - Detrended RMS over 2–4 s, computed independently of the HR algorithm's 8 s
-     warm-up; drives the "signal weak" state.
+6. **Perfusion index threshold**
+   - The detrended 3 s pulse strength is in (`core/ppg_signal`); tune
+     `kPpgMinPerfusionPermille` on the arm strap.
 7. **Tests**
    - Host tests for `SensorStore` staleness, frame encoding, ring/ack, zone
      hysteresis; a fake server for the relay.

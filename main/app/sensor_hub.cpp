@@ -30,6 +30,21 @@ ContactState contactFor(uint32_t ir, uint16_t perfusion_permille)
     return ContactState::Good;
 }
 
+// The plot takes unsigned levels and scales its own window, so a
+// fixed offset keeps the signed pulse positive without changing its shape.
+uint32_t plotLevel(float ac)
+{
+    constexpr float kBias = 1048576.0f;  // 2^20, far beyond any pulse swing
+    const float v = ac + kBias;
+    if (v <= 0.0f) {
+        return 0;
+    }
+    if (v >= 2.0f * kBias) {
+        return 2u * 1048576u;
+    }
+    return static_cast<uint32_t>(v);
+}
+
 }  // namespace
 
 esp_err_t SensorHub::init(I2cBus &bus, SensorStore &store, bool enable_irq)
@@ -138,28 +153,58 @@ void SensorHub::readPpg(uint32_t now)
     esp_err_t err = ppg_.readFifo(red, ir, 32, &got);
 
     if (err == ESP_OK && got > 0) {
-        bool finger_present = false;
+        if (ppg_first_sample_ms_ == 0) {
+            ppg_first_sample_ms_ = now != 0 ? now : 1;
+        } else {
+            ppg_sample_total_ += static_cast<uint32_t>(got);
+        }
         uint32_t max_ir = 0;
         for (size_t i = 0; i < got; ++i) {
             if (ir[i] > max_ir) {
                 max_ir = ir[i];
             }
             if (ir[i] > kPpgFingerThreshold) {
-                hr_.addSample(red[i]);
-                finger_present = true;
+                const PpgStep step = ppg_signal_.update(ir[i]);
+                if (step.jump) {
+                    // The level stepped (band put on, bumped, strap shifted).
+                    // The HR algorithm counts a step as beats, so start its
+                    // window over rather than let the step in.
+                    hr_.reset();
+                    bpm_smoother_.reset();
+                    pulse_trace_.reset();
+                }
+                // IR, not red: on the arm the IR pulse is usually the stronger
+                // channel. Red only worked on a fingertip, where either
+                // channel has plenty of signal.
+                hr_.addSample(ir[i]);
+                // Every sample goes to the plot: a beat's upstroke is only a
+                // few samples long.
+                const TraceStep trace = pulse_trace_.update(step.ac, ir[i]);
+                store_->pushIrHistory(plotLevel(trace.value), trace.beat);
+            } else {
+                // Contact broke for this sample. Skipping it but keeping the
+                // buffer would join the waveform on either side of the gap as
+                // if no time had passed, which the HR algorithm reads as a
+                // wrong beat interval. Start the window over instead.
+                hr_.reset();
+                ppg_signal_.reset();
+                bpm_smoother_.reset();
+                pulse_trace_.reset();
+                // Flat trace while contact is broken, instead of freezing.
+                store_->pushIrHistory(plotLevel(0.0f), false);
             }
         }
+        // Contact is judged on the newest sample: a gap earlier in this batch
+        // has already restarted the window above.
+        const bool finger_present = ir[got - 1] > kPpgFingerThreshold;
 
         store_->setPpg({red[got - 1], ir[got - 1]}, now);
-        // One DC level per push for the heart-rate page plot (time-gated
-        // inside the store). Pushed even without a finger so the plot shows
-        // the dropout instead of freezing.
-        store_->pushIrHistory(max_ir, now);
 
         if (finger_present) {
-            const int bpm_value = hr_.bpm();
-            const uint16_t bpm = static_cast<uint16_t>(bpm_value < 0 ? 0 : bpm_value);
-            const uint16_t permille = hr_.perfusionPermille();
+            // Smoothed result (core/ppg_signal): one wild window cannot
+            // reach the screen or the server.
+            const uint16_t bpm = bpm_smoother_.value();
+            const uint16_t permille = ppg_signal_.perfusionPermille();
             const ContactState contact = contactFor(max_ir, permille);
             store_->setHr({bpm, permille, contact}, now);
             if (contact != last_contact_) {
@@ -179,6 +224,9 @@ void SensorHub::readPpg(uint32_t now)
     } else if (err == ESP_ERR_INVALID_STATE) {
         // FIFO overflow: the stream has a discontinuity.
         hr_.reset();
+        ppg_signal_.reset();
+        bpm_smoother_.reset();
+        pulse_trace_.reset();
         store_->clearHr(now);
     } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "MAX30102 read: %s", esp_err_to_name(err));
@@ -192,7 +240,24 @@ void SensorHub::logTelemetry(uint32_t now)
 {
     const SensorData snap = store_->snapshot();
 
-    ESP_LOGI("OXIMETER", "RAW_IR:%6lu RAW_RED:%6lu BPM:%3u CONTACT:%s PI:%u.%u%%",
+    // Fields for checking BPM against a watch or a counted pulse: ALG_BPM is
+    // the algorithm's latest raw result (before smoothing), BEAT_BPM the beat
+    // detector's last beat-to-beat interval, SPS the PPG sample rate measured
+    // since the first sample. The algorithm assumes kPpgSampleRateHz, so a
+    // real rate above it makes every BPM read low by the same ratio.
+    const uint32_t interval = pulse_trace_.lastIntervalSamples();
+    const unsigned beat_bpm =
+        interval != 0 ? static_cast<unsigned>((60u * kPpgSampleRateHz + interval / 2) / interval)
+                      : 0u;
+    uint32_t sps_x100 = 0;
+    if (ppg_first_sample_ms_ != 0 && now - ppg_first_sample_ms_ >= 1000) {
+        sps_x100 = static_cast<uint32_t>(static_cast<uint64_t>(ppg_sample_total_) * 100000u /
+                                         (now - ppg_first_sample_ms_));
+    }
+
+    ESP_LOGI("OXIMETER",
+             "RAW_IR:%6lu RAW_RED:%6lu BPM:%3u CONTACT:%s PI:%u.%u%% ALG_BPM:%3d BEAT_BPM:%3u "
+             "SPS:%lu.%02lu",
              static_cast<unsigned long>(snap.ppg.reading.ir),
              static_cast<unsigned long>(snap.ppg.reading.red),
              static_cast<unsigned>(snap.hr.reading.bpm),
@@ -200,7 +265,9 @@ void SensorHub::logTelemetry(uint32_t now)
                  : snap.hr.reading.contact == ContactState::Weak ? "WEAK"
                                                                : "NONE",
              snap.hr.reading.perfusion_permille / 10,
-             snap.hr.reading.perfusion_permille % 10);
+             snap.hr.reading.perfusion_permille % 10, hr_.bpm(), beat_bpm,
+             static_cast<unsigned long>(sps_x100 / 100),
+             static_cast<unsigned long>(sps_x100 % 100));
 
     const ImuSample &s = snap.imu.sample;
     if (s.valid) {
@@ -258,7 +325,7 @@ void SensorHub::run()
 
         if (now - last_hr_process_ms_ >= 1000) {
             last_hr_process_ms_ = now;
-            hr_.process();
+            bpm_smoother_.push(hr_.process());
         }
 
         if (now - last_log_ms_ >= 1000) {

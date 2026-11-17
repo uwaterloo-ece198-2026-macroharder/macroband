@@ -222,20 +222,24 @@ void writeRows(UiFrame &frame, const RowList &rows, uint8_t index, uint8_t top)
 // Home
 // ---------------------------------------------------------------------------
 
-// Fill the heart-rate page IR plot from the store window. Layout is 4 s of
-// min-max normalised DC, oldest first; returns true when it can be drawn.
+// Fill the heart-rate page plot from the store window: the last 2.56 s of the
+// pulse trace, oldest first, plus its beat marks. Scaling skips the top and
+// bottom 1/16 of the window (4 of 64 samples), so one spike cannot flatten
+// the beats. Returns true when it can be drawn.
 bool fillIrPlot(UiFrame &frame, const SensorData &data)
 {
     static_assert(UiFrame::kPlotPoints >= PpgState::kIrHistoryLen,
                   "frame plot buffer must hold the whole IR window");
     uint8_t plot[UiFrame::kPlotPoints]{};
-    const size_t n = normalizePlot(data.ppg.ir_hist, data.ppg.ir_hist_count, plot,
-                                   UiFrame::kPlotPoints);
+    const size_t count = data.ppg.ir_hist_count;
+    const size_t n = normalizePlotTrimmed(data.ppg.ir_hist, count, plot, UiFrame::kPlotPoints,
+                                          count / 16);
     frame.show_plot = n >= 2;
     frame.plot_count = static_cast<uint8_t>(frame.show_plot ? n : 0);
     for (size_t i = 0; i < frame.plot_count; ++i) {
         frame.plot[i] = plot[i];
     }
+    frame.plot_beats = frame.show_plot ? (data.ppg.ir_hist_beats >> (count - n)) : 0;
     return frame.show_plot;
 }
 

@@ -6,6 +6,9 @@ namespace band {
 
 static_assert(PpgState::kIrHistoryLen * kIrHistoryPushMs == kIrPlotWindowMs,
               "IR history length must cover exactly one plot window");
+static_assert(kIrHistoryPushMs * kPpgSampleRateHz == 1000,
+              "the plot takes one entry per PPG sample");
+static_assert(PpgState::kIrHistoryLen <= 64, "beat marks are a 64-bit mask");
 
 void SensorStore::setImu(const ImuSample &sample, uint32_t now_ms)
 {
@@ -23,21 +26,25 @@ void SensorStore::setPpg(const PpgReading &reading, uint32_t now_ms)
     });
 }
 
-void SensorStore::pushIrHistory(uint32_t ir, uint32_t now_ms)
+void SensorStore::pushIrHistory(uint32_t value, bool beat)
 {
-    ppg_.update([ir, now_ms](PpgState &state) {
-        if (state.ir_hist_count != 0 && (now_ms - state.ir_hist_ms) < kIrHistoryPushMs) {
-            return;
-        }
+    ppg_.update([value, beat](PpgState &state) {
         if (state.ir_hist_count < PpgState::kIrHistoryLen) {
-            state.ir_hist[state.ir_hist_count++] = ir;
+            const size_t i = state.ir_hist_count++;
+            state.ir_hist[i] = value;
+            if (beat) {
+                state.ir_hist_beats |= uint64_t{1} << i;
+            }
         } else {
             for (size_t i = 1; i < PpgState::kIrHistoryLen; ++i) {
                 state.ir_hist[i - 1] = state.ir_hist[i];
             }
-            state.ir_hist[PpgState::kIrHistoryLen - 1] = ir;
+            state.ir_hist[PpgState::kIrHistoryLen - 1] = value;
+            state.ir_hist_beats >>= 1;
+            if (beat) {
+                state.ir_hist_beats |= uint64_t{1} << (PpgState::kIrHistoryLen - 1);
+            }
         }
-        state.ir_hist_ms = now_ms;
     });
 }
 

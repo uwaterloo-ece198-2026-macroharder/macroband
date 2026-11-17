@@ -418,14 +418,17 @@ void DisplayUi::drawPlot(const UiFrame &frame)
     if (n >= 2) {
         const int32_t w = kDisplayWidth;
         const int32_t h = UiFrame::kPlotHeight;
+        // The top kMarkRows rows hold the beat marks; the trace uses the rows
+        // below them so a mark never hides a peak.
+        constexpr int32_t kMarkRows = 3;
+        const int32_t span = h - 1 - (kMarkRows + 1);
         // Oldest sample at the left edge, newest at the right; 0 at the
-        // bottom row, 255 at the top.
+        // bottom row, 255 at the top of the trace area.
         int32_t px = 0;
         int32_t py = 0;
         for (size_t i = 0; i < n; ++i) {
             const int32_t x = static_cast<int32_t>(i * (w - 1) / (n - 1));
-            const int32_t y =
-                static_cast<int32_t>(h - 1 - frame.plot[i] * (h - 1) / 255);
+            const int32_t y = static_cast<int32_t>(h - 1 - frame.plot[i] * span / 255);
             if (i == 0) {
                 lv_canvas_set_px(plot_canvas_, x, y, fg, LV_OPA_COVER);
             } else {
@@ -455,6 +458,19 @@ void DisplayUi::drawPlot(const UiFrame &frame)
             }
             px = x;
             py = y;
+        }
+        // Beat marks: a short tick above each sample where a beat was found.
+        for (size_t i = 0; i < n; ++i) {
+            if (((frame.plot_beats >> i) & 1u) == 0) {
+                continue;
+            }
+            const int32_t x = static_cast<int32_t>(i * (w - 1) / (n - 1));
+            for (int32_t y = 0; y < kMarkRows; ++y) {
+                lv_canvas_set_px(plot_canvas_, x, y, fg, LV_OPA_COVER);
+                if (x + 1 < w) {
+                    lv_canvas_set_px(plot_canvas_, x + 1, y, fg, LV_OPA_COVER);
+                }
+            }
         }
     }
     lv_obj_invalidate(plot_canvas_);
@@ -626,6 +642,7 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     }
     if (plot_canvas_ != nullptr && frame.show_plot &&
         (!has_frame_ || invert_changed || frame.plot_count != last_frame_.plot_count ||
+         frame.plot_beats != last_frame_.plot_beats ||
          std::memcmp(frame.plot, last_frame_.plot, UiFrame::kPlotPoints) != 0)) {
         drawPlot(frame);
     }

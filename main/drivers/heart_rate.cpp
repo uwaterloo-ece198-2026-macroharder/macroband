@@ -44,9 +44,9 @@ esp_err_t HeartRate::init(uint32_t sample_rate_hz)
     return ESP_OK;
 }
 
-void HeartRate::addSample(uint32_t red_count)
+void HeartRate::addSample(uint32_t count)
 {
-    const float value = static_cast<float>(red_count);
+    const float value = static_cast<float>(count);
 
     if (count_ < kCapacity) {
         samples_[(head_ + count_) % kCapacity] = value;
@@ -64,13 +64,12 @@ void HeartRate::reset()
     bpm_ = 0;
     min_bpm_ = 0;
     max_bpm_ = 0;
-    perfusion_permille_ = 0;
 }
 
-void HeartRate::process()
+uint16_t HeartRate::process()
 {
     if (handle_ == nullptr || count_ < min_samples_) {
-        return;
+        return 0;
     }
 
     const size_t n = count_ < window_samples_ ? count_ : window_samples_;
@@ -79,31 +78,12 @@ void HeartRate::process()
         window_[i] = samples_[(start + i) % kCapacity];
     }
 
-    // Perfusion index from the same window: the AC component's share of the DC
-    // level. Computed before the algorithm call so the contact gate still has
-    // a value when esp_health refuses the window.
-    float min_v = window_[0];
-    float max_v = window_[0];
-    float sum = 0.0f;
-    for (size_t i = 0; i < n; ++i) {
-        const float v = window_[i];
-        if (v < min_v) min_v = v;
-        if (v > max_v) max_v = v;
-        sum += v;
-    }
-    const float mean = sum / static_cast<float>(n);
-    if (mean > 0.0f) {
-        const float pi = (max_v - min_v) / mean;
-        const uint32_t permille = static_cast<uint32_t>(pi * 1000.0f + 0.5f);
-        perfusion_permille_ = static_cast<uint16_t>(permille > 0xFFFFu ? 0xFFFFu : permille);
-    }
-
     esp_health_hr_result_t result{};
     esp_health_err_t err = esp_health_hr_process(handle_, window_.data(),
                                                  static_cast<int>(n), &result);
     if (err != ESP_HEALTH_ERR_OK) {
         ESP_LOGW(TAG, "esp_health_hr_process failed: %d", static_cast<int>(err));
-        return;
+        return 0;
     }
 
     if (result.avg_bpm > 0) {
@@ -111,6 +91,7 @@ void HeartRate::process()
         min_bpm_ = result.min_bpm;
         max_bpm_ = result.max_bpm;
     }
+    return result.avg_bpm;
 }
 
 }  // namespace band
