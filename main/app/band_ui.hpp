@@ -28,6 +28,7 @@ struct BandUiState {
     volatile bool dimmed = false;      // reduced contrast
     volatile bool locked = false;      // navigation ignored
     volatile bool buzzer_on = true;    // Settings: operation sounds
+    volatile uint8_t brightness = 1;   // Settings: 0 low, 1 medium, 2 high
     volatile bool resting = false;     // "I'm resting" upload flag
 };
 

@@ -1,6 +1,7 @@
 #include "app/sensor_hub.hpp"
 
 #include "app/activity_service.hpp"
+#include "app/ble_service.hpp"
 #include "config/band_config.hpp"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -137,6 +138,8 @@ void SensorHub::readImu(uint32_t now)
         // The activity window is a measurement pipeline of its own: it consumes
         // the raw sample, not a snapshot of the store (ACTIVITY_SCORING §9).
         activityServiceOnImu(sample, now);
+        // Raw samples for offline tuning, only while a recorder is subscribed.
+        bleRecordImu(sample);
     } else if (now - last_imu_error_log_ms_ >= 1000) {
         last_imu_error_log_ms_ = now;
         ESP_LOGW(TAG, "BNO055 read: %s", esp_err_to_name(err));

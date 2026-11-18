@@ -52,6 +52,30 @@ the band-to-host path end to end. With a server, start it first from the
 (`cargo run`) and use a seeded device token such as `dev-token-1`. The relay
 runs until interrupted when `--seconds 0` (the default).
 
+## `ble_record.py`
+
+Records the band's raw 25 Hz IMU stream (accelerometer, gyroscope and
+orientation) to CSV, for tuning the rep counter against real sets
+(`docs/ACTIVITY_SCORING.md` §11.1). Stop the relay first: the band accepts
+one Bluetooth connection at a time.
+
+```bash
+uv run ble_record.py                      # writes recording-<time>.csv
+uv run ble_record.py --out alice_day1.csv
+uv run ble_record.py --seconds 120
+```
+
+While it runs, type a label and press Enter when a set starts (for example
+`goblet_squat 12`), and press Enter on an empty line when it ends. Every row
+of the set carries that label. It prints a progress line every 10 s,
+including lost batches.
+
+The decoder has its own test, which needs no band:
+
+```bash
+python -m unittest test_ble_record
+```
+
 ## Notes
 
 - **macOS** prompts for Bluetooth permission the first time a terminal runs

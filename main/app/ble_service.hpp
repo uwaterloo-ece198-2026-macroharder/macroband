@@ -2,6 +2,7 @@
 
 #include "app/sensor_state.hpp"
 #include "app/time_base.hpp"
+#include "drivers/bno055.hpp"
 #include "esp_err.h"
 
 namespace band {
@@ -22,6 +23,11 @@ esp_err_t bleStart(TimeBase &time, SensorStore &store);
 // True while a host/relay is connected. The app uses this to fail a request
 // immediately instead of waiting for the frame timeout when there is no link.
 bool bleRelayConnected();
+
+// sensor_task, every IMU read. Queues the raw sample for tools/ble_record.py
+// while a host is subscribed to the recording characteristic (0xFFF6); a
+// no-op otherwise, and before bleStart(). Never blocks.
+void bleRecordImu(const ImuSample &sample);
 
 // Pause/resume advertising around a Wi-Fi association window. The NimBLE host
 // task outranks the WPA2 supplicant, and the shared 2.4 GHz radio makes an

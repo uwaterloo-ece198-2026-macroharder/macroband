@@ -22,7 +22,8 @@ constexpr const char *TAG = "PROTO";
 constexpr uint32_t kNoSeq = 0xFFFFFFFFu;
 // Tag for intensity/quality (ACTIVITY_SCORING §1): bump when a definition
 // changes, never reuse a value for different math.
-constexpr const char *kActivityAlg = "q1";
+// q2: the rep gate comes from the clinic category and `tracking`, not the name.
+constexpr const char *kActivityAlg = "q2";
 
 AppEventBus *g_events = nullptr;
 TimeBase *g_time = nullptr;
@@ -144,6 +145,7 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
     } else if (std::strcmp(cmd->valuestring, "set_exercise") == 0) {
         const cJSON *exercise = cJSON_GetObjectItemCaseSensitive(root, "exercise");
         const cJSON *category = cJSON_GetObjectItemCaseSensitive(root, "category");
+        const cJSON *tracking = cJSON_GetObjectItemCaseSensitive(root, "tracking");
         const cJSON *reps = cJSON_GetObjectItemCaseSensitive(root, "target_reps");
         if (cJSON_IsString(exercise) && exercise->valuestring != nullptr &&
             exercise->valuestring[0] != '\0') {
@@ -151,14 +153,21 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
             const uint16_t target_reps =
                 (target > 0 && target <= 999) ? static_cast<uint16_t>(target) : 0;
             uiStatusSetAssignment(exercise->valuestring, target_reps);
-            // The activity gate keys on the exercise name; the category only
-            // vetoes non-repetition blocks (ACTIVITY_SCORING §5.3).
-            activityServiceSetAssignment(
-                exercise->valuestring,
+            // The category picks the measuring method and the optional
+            // `tracking` overrides it (ACTIVITY_SCORING §5.3). Both are
+            // optional so older servers still work.
+            const char *category_str =
                 (cJSON_IsString(category) && category->valuestring != nullptr)
                     ? category->valuestring
-                    : nullptr);
-            ESP_LOGI(TAG, "assignment \"%s\" target=%u", exercise->valuestring,
+                    : nullptr;
+            const char *tracking_str =
+                (cJSON_IsString(tracking) && tracking->valuestring != nullptr)
+                    ? tracking->valuestring
+                    : nullptr;
+            activityServiceSetAssignment(exercise->valuestring, category_str, tracking_str);
+            ESP_LOGI(TAG, "assignment \"%s\" category=%s tracking=%s target=%u",
+                     exercise->valuestring, category_str != nullptr ? category_str : "-",
+                     tracking_str != nullptr ? tracking_str : "-",
                      static_cast<unsigned>(target_reps));
             postNotice(ProtocolNotice::Assignment);
             result.known = true;
@@ -368,6 +377,12 @@ size_t protocolBuildFrame(char *out, size_t capacity, uint32_t seq, uint32_t now
         }
         apos = appendf(activity, sizeof(activity), apos, "%s\"intensity\":%.2f",
                        apos > 0 ? "," : "", static_cast<double>(act.window.intensity));
+        // Hold/timed seconds for planks, wall sits, stretches and carries
+        // (ACTIVITY_SCORING §5.5). Additive: older servers ignore the field.
+        if (act.window.has_timed) {
+            apos = appendf(activity, sizeof(activity), apos, "%s\"timed_s\":%.1f",
+                           apos > 0 ? "," : "", static_cast<double>(act.window.timed_s));
+        }
         if (act.window.has_quality) {
             apos = appendf(
                 activity, sizeof(activity), apos,

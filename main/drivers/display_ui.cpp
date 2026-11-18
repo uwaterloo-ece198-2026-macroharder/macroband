@@ -536,8 +536,9 @@ void DisplayUi::applyFrame(const UiFrame &frame)
     if (!has_frame_ || frame.asleep != last_frame_.asleep) {
         display_->setDisplayOn(!frame.asleep);
     }
-    if (!has_frame_ || frame.dim != last_frame_.dim) {
-        display_->setContrast(frame.dim ? 24 : 128);
+    if (!has_frame_ || frame.dim != last_frame_.dim ||
+        frame.contrast != last_frame_.contrast) {
+        display_->setContrast(frame.dim ? 24 : frame.contrast);
     }
 
     const bool invert_changed = !has_frame_ || frame.inverted != last_frame_.inverted;

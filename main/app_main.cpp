@@ -24,9 +24,27 @@
 #include "freertos/task.h"
 #include "irq/app_event.hpp"
 #include "irq/irq.hpp"
+#include "nvs_flash.h"
 
 namespace {
 constexpr const char *TAG = "MAIN";
+
+// NVS backs the Settings and the activity baselines, so it has to be up before
+// the app restores them, with or without Wi-Fi. NetTask calls nvs_flash_init()
+// again later; on an initialised partition that returns ESP_OK.
+void initNvs()
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_LOGW(TAG, "NVS needs a format: %s", esp_err_to_name(err));
+        if (nvs_flash_erase() == ESP_OK) {
+            err = nvs_flash_init();
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS unavailable (%s); settings will not persist", esp_err_to_name(err));
+    }
+}
 
 // Wi-Fi is preferred. This task starts the BLE relay once the station's boot
 // outcome is settled: connected, or failed after net_cfg::kWifiMaxConnectAttempts.
@@ -184,6 +202,7 @@ extern "C" void app_main(void)
     // Clock and session identity come first: every later log line, TLS
     // connection, and frame timestamp depends on them.
     ESP_ERROR_CHECK(time.init());
+    initNvs();
     // Commands, acks and frame assembly share the event bus, clock and sensor
     // store. The pointers are captured here; BLE starts later.
     band::protocolInit(events, time, sensors);

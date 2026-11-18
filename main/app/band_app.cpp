@@ -10,6 +10,50 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "nvs.h"
+
+namespace {
+// Settings that survive a reboot (Settings screen), in their own NVS
+// namespace, apart from the activity baselines. Missing keys keep defaults.
+constexpr const char *kSettingsNamespace = "settings";
+constexpr const char *kSettingsTag = "SETTINGS";
+
+void loadSettings(band::UiState &ui)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open(kSettingsNamespace, NVS_READONLY, &handle) != ESP_OK) {
+        return;  // first boot, or NVS unavailable: defaults
+    }
+    uint8_t value = 0;
+    if (nvs_get_u8(handle, "buzzer", &value) == ESP_OK) {
+        ui.buzzer_on = value != 0;
+    }
+    if (nvs_get_u8(handle, "bright", &value) == ESP_OK && value < band::kUiBrightnessLevels) {
+        ui.brightness = value;
+    }
+    nvs_close(handle);
+}
+
+// Runs on app_task after a Settings press, never on a per-sample path.
+void saveSettings(const band::UiState &ui)
+{
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kSettingsNamespace, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(handle, "buzzer", ui.buzzer_on ? 1 : 0);
+        if (err == ESP_OK) {
+            err = nvs_set_u8(handle, "bright", ui.brightness);
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(kSettingsTag, "settings not saved: %s", esp_err_to_name(err));
+    }
+}
+}  // namespace
 
 namespace band {
 namespace {
@@ -68,6 +112,7 @@ esp_err_t BandApp::init(AppEventBus &events, CueEngine &cue, Battery &battery,
 
     ui_ = UiState{};
     ui_.last_input_ms = nowMs();
+    loadSettings(ui_);
     if (cue_ != nullptr) {
         cue_->setBuzzerEnabled(ui_.buzzer_on);
     }
@@ -251,6 +296,11 @@ void BandApp::dispatch(UiAction action)
                 cue_->setBuzzerEnabled(ui_.buzzer_on);
             }
             ESP_LOGI(TAG, "buzzer %s", ui_.buzzer_on ? "on" : "off");
+            saveSettings(ui_);
+            break;
+        case UiAction::CycleBrightness:
+            ESP_LOGI(TAG, "brightness %u", static_cast<unsigned>(ui_.brightness));
+            saveSettings(ui_);
             break;
         case UiAction::ApplyLedPattern:
             ESP_LOGI(TAG, "led test pattern %u", static_cast<unsigned>(ui_.led_pattern));
@@ -474,6 +524,7 @@ void BandApp::syncUiState()
     ui_state_->dimmed = ui_.dimmed;
     ui_state_->locked = ui_.locked;
     ui_state_->buzzer_on = ui_.buzzer_on;
+    ui_state_->brightness = ui_.brightness;
     ui_state_->resting = ui_.resting;
 
     // The longest hold drives the one progress bar, so a chord shows a single

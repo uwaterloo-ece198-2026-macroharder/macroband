@@ -41,12 +41,30 @@ enum class RepGate : uint8_t {
     Generic = 3,   // assigned but unrecognised: 0.8-6.0 s
 };
 
-// Exercise names in the wild are free text (`goblet_squat`, `step_ups`,
-// `bodyweight_rows`, ...), and the protocol is ambiguous about `category`: the
-// schema seeds `strength`/`endurance`, while the protocol example shows
-// `squat_lunge`. So the name decides the band, and the category only rules out
-// non-repetition work. Both interpretations therefore land somewhere sensible.
-RepGate repGateFor(const char *exercise, const char *category);
+// Picks the band from the assignment (ACTIVITY_SCORING §5.3). In order:
+//   1. No exercise: Off.
+//   2. `tracking` set: "reps" counts (on the category's band, else the name's);
+//      "hold", "timed", "none" or any unknown mode never counts.
+//   3. A clinic category decides: squat_lunge -> LowerBody, push/pull ->
+//      UpperBody, hinge/core -> Generic, carry/stretch/mobility -> Off.
+//   4. No clinic category (missing, or older values like `strength`): the
+//      pre-category rule guesses from words in the exercise name.
+// Any argument may be null.
+RepGate repGateFor(const char *exercise, const char *category, const char *tracking = nullptr);
+
+// Time-based measurement for exercises that are not counted in reps
+// (ACTIVITY_SCORING §5.5). Hold counts the worn seconds the arm stays still
+// (plank, wall sit, stretch); Timed counts the seconds it is moving (carry).
+enum class TimedMode : uint8_t {
+    None = 0,
+    Hold = 1,
+    Timed = 2,
+};
+
+// `tracking` wins when set: "hold" -> Hold, "timed" -> Timed, anything else
+// -> None. Unset, the category decides: stretch -> Hold, carry -> Timed,
+// everything else -> None. Any argument may be null.
+TimedMode timedModeFor(const char *exercise, const char *category, const char *tracking = nullptr);
 
 // Movement quality for the assigned exercise (ACTIVITY_SCORING §6). All three
 // are 0..1, higher is better, and all three are always produced together — the
@@ -82,6 +100,10 @@ struct ActivityWindow {
     // most of the first set: the object is omitted rather than defaulted.
     bool has_quality = false;
     QualityScores quality;
+    // Seconds of the window spent holding still (Hold) or moving (Timed).
+    // Only meaningful when has_timed; the caller omits it when not worn.
+    bool has_timed = false;
+    float timed_s = 0.0f;
 };
 
 class ActivityAggregator {
@@ -99,11 +121,22 @@ public:
     // strap was moved.
     void reset(uint32_t now_ms);
 
-    // The current assignment. Both may be null. Reps are gated by the exercise
-    // name (see repGateFor); changing the assignment mid-window restarts rep
-    // detection so a half-rep from the old movement cannot be counted.
-    void setAssignment(const char *exercise, const char *category);
+    // The current assignment. Any argument may be null. Reps are gated by the
+    // category and tracking mode (see repGateFor); changing the assignment
+    // mid-window restarts rep detection so a half-rep from the old movement
+    // cannot be counted.
+    void setAssignment(const char *exercise, const char *category,
+                       const char *tracking = nullptr);
     RepGate repGate() const { return gate_; }
+    TimedMode timedMode() const { return timed_; }
+
+    // Running totals since the last setAssignment(), for the band's Home reps
+    // page. They count every closed window, including one the frame builder
+    // never took (no relay connected) or one dropped for low coverage, so the
+    // participant sees what they did, not what reached the server. reset()
+    // leaves them alone: a strap re-fit is still the same set.
+    uint16_t totalReps() const { return total_reps_; }
+    float totalTimedS() const { return total_timed_s_; }
 
     // Feed one sample. `valid == false` is ignored, which is how a failed I2C
     // read becomes a gap rather than a spike at zero.
@@ -211,6 +244,15 @@ private:
     RepTracker secondary_{};
     float last_rep_amp_g_ = 0.0f;
     float last_rep_period_s_ = 0.0f;
+
+    // Hold/timed seconds (§5.5): samples in the open window that matched the
+    // mode, turned into seconds at close.
+    TimedMode timed_ = TimedMode::None;
+    uint32_t timed_samples_ = 0;
+
+    // Totals for the current assignment (see totalReps()).
+    uint16_t total_reps_ = 0;
+    float total_timed_s_ = 0.0f;
 
     // Quality (§6, §7).
     RepRecord reps_[6];

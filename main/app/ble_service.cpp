@@ -8,9 +8,11 @@
 #include "app/time_zone.hpp"
 #include "app/ui_status.hpp"
 #include "config/band_config.hpp"
+#include "core/imu_record.hpp"
 #include "config/net_config.hpp"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
@@ -31,6 +33,7 @@ constexpr uint16_t kAckUuid = 0xFFF2;        // write: `ack` message
 constexpr uint16_t kTimeUuid = 0xFFF3;       // write: 8-byte BE epoch ms
 constexpr uint16_t kCommandUuid = 0xFFF4;    // write: `command` message
 constexpr uint16_t kCommandAckUuid = 0xFFF5; // notify: `command_ack` message
+constexpr uint16_t kRecordUuid = 0xFFF6;     // notify: raw IMU batches (recording)
 
 constexpr uint16_t kPreferredMtu = 247;
 constexpr uint32_t kFramePeriodMs = kFrameWindowMs;
@@ -48,6 +51,19 @@ volatile bool g_radio_quiet = false;
 
 TimeBase *g_time = nullptr;
 SensorStore *g_store = nullptr;
+
+// Raw IMU recording (core/imu_record.hpp, tools/ble_record.py). sensor_task
+// only enqueues while a host is subscribed; the record task drains the queue
+// and sends one packed batch per notification. With no recorder connected,
+// normal operation pays one bool read per sample.
+constexpr UBaseType_t kRecordQueueDepth = 64;  // ~2.5 s at 25 Hz
+constexpr uint32_t kRecordFlushMs = 200;
+constexpr size_t kRecordMaxBatch = 11;         // fits MTU 247
+QueueHandle_t g_record_queue = nullptr;
+uint16_t g_record_handle = 0;
+volatile bool g_record_subscribed = false;
+volatile uint32_t g_record_dropped = 0;
+uint16_t g_record_seq = 0;
 
 void startAdvertising();
 const ble_uuid16_t &serviceUuid();
@@ -220,6 +236,18 @@ int framesAccess(uint16_t conn_handle, uint16_t attr_handle,
     return 0;
 }
 
+int recordAccess(uint16_t conn_handle, uint16_t attr_handle,
+                 ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)arg;
+    g_record_handle = attr_handle;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return 0;
+}
+
 int commandAckAccess(uint16_t conn_handle, uint16_t attr_handle,
                      ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -379,6 +407,7 @@ static const ble_uuid16_t kAckUuidDef = BLE_UUID16_INIT(kAckUuid);
 static const ble_uuid16_t kTimeUuidDef = BLE_UUID16_INIT(kTimeUuid);
 static const ble_uuid16_t kCommandUuidDef = BLE_UUID16_INIT(kCommandUuid);
 static const ble_uuid16_t kCommandAckUuidDef = BLE_UUID16_INIT(kCommandAckUuid);
+static const ble_uuid16_t kRecordUuidDef = BLE_UUID16_INIT(kRecordUuid);
 
 const ble_uuid16_t &serviceUuid()
 {
@@ -409,6 +438,11 @@ const ble_gatt_chr_def kCharacteristics[] = {
     {
         .uuid = &kCommandAckUuidDef.u,
         .access_cb = commandAckAccess,
+        .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ,
+    },
+    {
+        .uuid = &kRecordUuidDef.u,
+        .access_cb = recordAccess,
         .flags = BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_READ,
     },
     {0},
@@ -473,6 +507,93 @@ void sendCommandAck(int32_t cmd_id, bool applied)
              applied ? "applied" : "ignored");
 }
 
+// Resolves the recording characteristic's value handle once.
+uint16_t recordHandle()
+{
+    if (g_record_handle == 0) {
+        uint16_t def_handle = 0;
+        uint16_t value_handle = 0;
+        if (ble_gatts_find_chr(&serviceUuid().u, &kRecordUuidDef.u, &def_handle,
+                               &value_handle) == 0) {
+            g_record_handle = value_handle;
+        }
+    }
+    return g_record_handle;
+}
+
+void stopRecording(const char *why)
+{
+    if (!g_record_subscribed) {
+        return;
+    }
+    g_record_subscribed = false;
+    if (g_record_queue != nullptr) {
+        xQueueReset(g_record_queue);
+    }
+    ESP_LOGI(TAG, "recording stopped (%s), dropped=%lu", why,
+             static_cast<unsigned long>(g_record_dropped));
+}
+
+// Sends everything queued, in batches that fit one notification each.
+void flushRecording()
+{
+    if (!g_record_subscribed || g_record_queue == nullptr ||
+        g_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    const uint16_t mtu = ble_att_mtu(g_conn_handle);
+    const size_t payload = mtu > 3 ? static_cast<size_t>(mtu - 3) : 0;
+    size_t per_batch = imuRecordMaxSamples(payload);
+    if (per_batch == 0) {
+        // MTU 23 cannot carry even one sample; the host must negotiate more.
+        static bool warned = false;
+        if (!warned) {
+            ESP_LOGW(TAG, "recording needs MTU >= 31 (have %u)", static_cast<unsigned>(mtu));
+            warned = true;
+        }
+        xQueueReset(g_record_queue);
+        return;
+    }
+    if (per_batch > kRecordMaxBatch) {
+        per_batch = kRecordMaxBatch;
+    }
+
+    ImuRecordSample batch[kRecordMaxBatch];
+    uint8_t packed[kImuRecordHeaderBytes + kRecordMaxBatch * kImuRecordSampleBytes];
+    for (;;) {
+        size_t n = 0;
+        while (n < per_batch && xQueueReceive(g_record_queue, &batch[n], 0) == pdTRUE) {
+            ++n;
+        }
+        if (n == 0) {
+            return;
+        }
+        if (g_radio_quiet) {
+            g_record_dropped = g_record_dropped + n;  // Wi-Fi association owns the radio
+            continue;
+        }
+        const size_t len = imuRecordPack(batch, n, g_record_seq, packed, sizeof(packed));
+        const uint16_t handle = recordHandle();
+        os_mbuf *om = (len > 0 && handle != 0)
+                          ? ble_hs_mbuf_from_flat(packed, static_cast<uint16_t>(len))
+                          : nullptr;
+        if (om == nullptr || ble_gatts_notify_custom(g_conn_handle, handle, om) != 0) {
+            // A lost batch shows up as a batch_seq gap on the host; keep going.
+            g_record_dropped = g_record_dropped + n;
+        }
+        ++g_record_seq;
+    }
+}
+
+void recordTask(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(kRecordFlushMs));
+        flushRecording();
+    }
+}
+
 void frameTask(void *arg)
 {
     (void)arg;
@@ -505,6 +626,7 @@ int gapEvent(ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGW(TAG, "relay disconnected, reason=%d", event->disconnect.reason);
             g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            stopRecording("disconnected");
             resetAssemblers();
             protocolRequestLinkLost();
             uiStatusSetBt(LinkState::Standby);
@@ -519,6 +641,23 @@ int gapEvent(ble_gap_event *event, void *arg)
 
         case BLE_GAP_EVENT_MTU:
             ESP_LOGI(TAG, "mtu=%d", event->mtu.value);
+            break;
+
+        case BLE_GAP_EVENT_SUBSCRIBE:
+            if (event->subscribe.attr_handle == recordHandle()) {
+                if (event->subscribe.cur_notify != 0) {
+                    if (g_record_queue != nullptr) {
+                        xQueueReset(g_record_queue);
+                    }
+                    g_record_dropped = 0;
+                    g_record_seq = 0;
+                    g_record_subscribed = g_record_queue != nullptr;
+                    ESP_LOGI(TAG, "recording %s",
+                             g_record_subscribed ? "started" : "unavailable");
+                } else {
+                    stopRecording("unsubscribed");
+                }
+            }
             break;
 
         default:
@@ -633,9 +772,42 @@ esp_err_t bleStart(TimeBase &time, SensorStore &store)
         return ESP_ERR_NO_MEM;
     }
 
+    // Recording is optional: without its queue or task the relay still works.
+    g_record_queue = xQueueCreate(kRecordQueueDepth, sizeof(ImuRecordSample));
+    if (g_record_queue == nullptr ||
+        xTaskCreate(recordTask, "ble_record", 4096, nullptr, 3, nullptr) != pdPASS) {
+        ESP_LOGW(TAG, "recording unavailable: no memory");
+        if (g_record_queue != nullptr) {
+            vQueueDelete(g_record_queue);
+            g_record_queue = nullptr;
+        }
+    }
+
     ESP_LOGI(TAG, "BLE relay starting (name \"%s\")", net_cfg::kBleDeviceName);
     g_started = true;
     return ESP_OK;
+}
+
+void bleRecordImu(const ImuSample &sample)
+{
+    if (!g_record_subscribed || g_record_queue == nullptr || !sample.valid) {
+        return;
+    }
+    ImuRecordSample s;
+    s.accel_m_s2[0] = sample.accel_x;
+    s.accel_m_s2[1] = sample.accel_y;
+    s.accel_m_s2[2] = sample.accel_z;
+    s.gyro_dps[0] = sample.gyro_x;
+    s.gyro_dps[1] = sample.gyro_y;
+    s.gyro_dps[2] = sample.gyro_z;
+    s.euler_deg[0] = sample.yaw;
+    s.euler_deg[1] = sample.roll;
+    s.euler_deg[2] = sample.pitch;
+    s.t_ms = sample.timestamp_ms;
+    // Never block the sensor task: a full queue drops this sample.
+    if (xQueueSend(g_record_queue, &s, 0) != pdTRUE) {
+        g_record_dropped = g_record_dropped + 1;
+    }
 }
 
 bool bleRelayConnected()
