@@ -226,15 +226,58 @@ float correlation(const float *a, const float *b, uint32_t n)
 
 }  // namespace
 
-RepGate repGateFor(const char *exercise, const char *category)
+namespace {
+
+// Exact, case-insensitive match. Categories and tracking modes come from fixed
+// dashboard dropdowns, so a substring test would only add false matches.
+bool iequals(const char *a, const char *b)
 {
-    if (exercise == nullptr || exercise[0] == '\0') {
-        return RepGate::Off;
+    if (a == nullptr || b == nullptr) {
+        return false;
     }
-    // Endurance/cardio blocks are prescribed in minutes, not repetitions. The
-    // schema seeds `strength`/`endurance`; the protocol example shows
-    // `squat_lunge`. Only the non-repetition words matter here, so both land
-    // somewhere sensible.
+    while (*a != '\0' && *b != '\0') {
+        if (lowerAscii(*a) != lowerAscii(*b)) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+enum class CategoryGate : uint8_t { Unknown, Counted, NotCounted };
+
+// The clinic's functional categories (Sample Exercises and Categories). The
+// category, not the free-text name, decides how a movement is measured.
+// Hinge uses the wide band because kettlebell swings run near 1 s per rep,
+// which the lower-body band (1.2 s minimum) would reject.
+CategoryGate gateForCategory(const char *category, RepGate& gate)
+{
+    if (iequals(category, "squat_lunge")) {
+        gate = RepGate::LowerBody;
+        return CategoryGate::Counted;
+    }
+    if (iequals(category, "push") || iequals(category, "pull")) {
+        gate = RepGate::UpperBody;
+        return CategoryGate::Counted;
+    }
+    if (iequals(category, "hinge") || iequals(category, "core")) {
+        gate = RepGate::Generic;
+        return CategoryGate::Counted;
+    }
+    if (iequals(category, "carry") || iequals(category, "stretch") ||
+        iequals(category, "mobility")) {
+        gate = RepGate::Off;
+        return CategoryGate::NotCounted;
+    }
+    return CategoryGate::Unknown;
+}
+
+// The pre-category rule, kept for assignments without a clinic category
+// (missing, or the older block-style values such as `strength`).
+RepGate legacyGateFor(const char *exercise, const char *category)
+{
+    // Endurance/cardio blocks are prescribed in minutes, not repetitions.
     if (icontains(category, "endurance") || icontains(category, "cardio") ||
         icontains(category, "warmup") || icontains(category, "cooldown") ||
         icontains(category, "mobility") || icontains(category, "balance")) {
@@ -257,6 +300,68 @@ RepGate repGateFor(const char *exercise, const char *category)
     return RepGate::Generic;
 }
 
+}  // namespace
+
+RepGate repGateFor(const char *exercise, const char *category, const char *tracking)
+{
+    if (exercise == nullptr || exercise[0] == '\0') {
+        return RepGate::Off;
+    }
+
+    RepGate category_gate = RepGate::Off;
+    const CategoryGate kind = gateForCategory(category, category_gate);
+
+    const bool tracking_set = tracking != nullptr && tracking[0] != '\0';
+    if (tracking_set) {
+        if (iequals(tracking, "reps")) {
+            // The instructor asked for a count. A counted category keeps its
+            // band; anything else falls back to the name, and never to Off,
+            // because an explicit "reps" outranks a category veto.
+            if (kind == CategoryGate::Counted) {
+                return category_gate;
+            }
+            const RepGate legacy = legacyGateFor(exercise, nullptr);
+            return legacy == RepGate::Off ? RepGate::Generic : legacy;
+        }
+        // hold, timed, none, and any mode this firmware does not know yet:
+        // never guess a rep count for them (ACTIVITY_SCORING §1, rule 2).
+        return RepGate::Off;
+    }
+
+    switch (kind) {
+    case CategoryGate::Counted:
+        return category_gate;
+    case CategoryGate::NotCounted:
+        return RepGate::Off;
+    case CategoryGate::Unknown:
+    default:
+        return legacyGateFor(exercise, category);
+    }
+}
+
+TimedMode timedModeFor(const char *exercise, const char *category, const char *tracking)
+{
+    if (exercise == nullptr || exercise[0] == '\0') {
+        return TimedMode::None;
+    }
+    if (tracking != nullptr && tracking[0] != '\0') {
+        if (iequals(tracking, "hold")) {
+            return TimedMode::Hold;
+        }
+        if (iequals(tracking, "timed")) {
+            return TimedMode::Timed;
+        }
+        return TimedMode::None;
+    }
+    if (iequals(category, "stretch")) {
+        return TimedMode::Hold;
+    }
+    if (iequals(category, "carry")) {
+        return TimedMode::Timed;
+    }
+    return TimedMode::None;
+}
+
 void ActivityAggregator::reset(uint32_t now_ms)
 {
     g_z1_[0] = g_z1_[1] = g_z1_[2] = 0.0f;
@@ -270,6 +375,7 @@ void ActivityAggregator::reset(uint32_t now_ms)
     sum_enmo_ = 0.0f;
     active_samples_ = 0;
     max_gyro_dps_ = 0.0f;
+    timed_samples_ = 0;
 
     env_abs_ = 0.0f;
     env_init_ = false;
@@ -285,9 +391,15 @@ void ActivityAggregator::reset(uint32_t now_ms)
     have_pending_ = false;
 }
 
-void ActivityAggregator::setAssignment(const char *exercise, const char *category)
+void ActivityAggregator::setAssignment(const char *exercise, const char *category,
+                                       const char *tracking)
 {
-    gate_ = repGateFor(exercise, category);
+    gate_ = repGateFor(exercise, category, tracking);
+    timed_ = timedModeFor(exercise, category, tracking);
+    // Seconds measured under the old assignment belong to it, not this one.
+    timed_samples_ = 0;
+    total_reps_ = 0;
+    total_timed_s_ = 0.0f;
     switch (gate_) {
     case RepGate::LowerBody:
         band_min_s_ = kLowerBodyMinS;
@@ -382,6 +494,7 @@ void ActivityAggregator::onSample(const ActivitySample &sample)
         sum_enmo_ = 0.0f;
         active_samples_ = 0;
         max_gyro_dps_ = 0.0f;
+        timed_samples_ = 0;
         primary_.count = 0;
         secondary_.count = 0;
     }
@@ -441,8 +554,14 @@ void ActivityAggregator::onSample(const ActivitySample &sample)
                     : kActiveFloorG;
 
     sum_enmo_ += enmo;
-    if (linear_mag > active_floor) {
+    const bool moving = linear_mag > active_floor;
+    if (moving) {
         ++active_samples_;
+    }
+    // A hold is the absence of motion; a carry is its presence. The same
+    // adaptive floor decides both, so a shaky strap does not eat hold time.
+    if ((timed_ == TimedMode::Hold && !moving) || (timed_ == TimedMode::Timed && moving)) {
+        ++timed_samples_;
     }
 
     const float gx = sample.gyro_dps[0];
@@ -710,6 +829,7 @@ bool ActivityAggregator::cut(uint32_t now_ms)
     sum_enmo_ = 0.0f;
     active_samples_ = 0;
     max_gyro_dps_ = 0.0f;
+    timed_samples_ = 0;
     primary_.count = 0;
     secondary_.count = 0;
     return published;
@@ -717,6 +837,12 @@ bool ActivityAggregator::cut(uint32_t now_ms)
 
 bool ActivityAggregator::closeWindow(uint32_t now_ms)
 {
+    // Reps completed in this window count towards the set total even when the
+    // window is too thin to publish (a stall during Wi-Fi association): the
+    // participant did them.
+    const uint32_t reps_total = static_cast<uint32_t>(total_reps_) + primary_.count;
+    total_reps_ = static_cast<uint16_t>(reps_total > 0xFFFFu ? 0xFFFFu : reps_total);
+
     const uint32_t expected =
         window_ms_ * kNominalSampleHz / 1000u * kMinCoveragePercent / 100u;
     if (window_samples_ < expected) {
@@ -749,6 +875,25 @@ bool ActivityAggregator::closeWindow(uint32_t now_ms)
 
     // Quality is all-or-nothing (ACTIVITY_SCORING §6.4): whenever any gate
     // fails the object is omitted, never defaulted.
+    // Seconds, from the share of samples that matched and the real elapsed
+    // time, so a window cut early or stretched by a stall stays honest.
+    pending_.has_timed = timed_ != TimedMode::None;
+    pending_.timed_s = 0.0f;
+    if (pending_.has_timed) {
+        const uint32_t elapsed_ms = now_ms - window_start_ms_;
+        pending_.timed_s = static_cast<float>(elapsed_ms) / 1000.0f *
+                           static_cast<float>(timed_samples_) /
+                           static_cast<float>(window_samples_);
+        // The frame says `dur` = one window, so never claim more than that,
+        // even when the frame task cut a little late.
+        pending_.timed_s =
+            std::min(pending_.timed_s, static_cast<float>(window_ms_) / 1000.0f);
+        // Off the body, a still band is not a plank.
+        if (pending_.worn) {
+            total_timed_s_ += pending_.timed_s;
+        }
+    }
+
     pending_.has_quality = false;
     pending_.quality = QualityScores{};
     if (pending_.worn && pending_.reps_consistent && gate_ != RepGate::Off) {

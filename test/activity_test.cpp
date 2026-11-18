@@ -411,6 +411,300 @@ void testRepGateMapping()
            "an unrecognised exercise still counts, on the wide band");
 }
 
+void testCategoryGateMapping()
+{
+    using band::RepGate;
+    using band::repGateFor;
+    // The clinic categories decide the band, whatever the name says.
+    expect(repGateFor("goblet_squat", "squat_lunge") == RepGate::LowerBody,
+           "squat_lunge is lower body");
+    expect(repGateFor("chest_press", "push") == RepGate::UpperBody, "push is upper body");
+    expect(repGateFor("bicep_curl", "pull") == RepGate::UpperBody, "pull is upper body");
+    expect(repGateFor("kettlebell_swing", "hinge") == RepGate::Generic,
+           "hinge uses the wide band");
+    expect(repGateFor("glute_bridge", "hinge") == RepGate::Generic,
+           "category beats the 'bridge' name token");
+    expect(repGateFor("mountain_climbers", "core") == RepGate::Generic,
+           "core uses the wide band");
+    expect(repGateFor("farmers_carry", "carry") == RepGate::Off, "carry is not counted");
+    expect(repGateFor("hamstring_stretch", "stretch") == RepGate::Off,
+           "stretch is not counted");
+    expect(repGateFor("arm_rainbows", "mobility") == RepGate::Off,
+           "mobility is not counted");
+    expect(repGateFor("Goblet Squat", "Squat_Lunge") == RepGate::LowerBody,
+           "category match ignores case");
+    expect(repGateFor("chest_press", "push_pull") == RepGate::UpperBody,
+           "an unknown category uses the name rule (press -> upper)");
+
+    // `tracking` overrides the category default.
+    expect(repGateFor("wall_sit", "squat_lunge", "hold") == RepGate::Off,
+           "a hold never counts reps");
+    expect(repGateFor("plank", "core", "hold") == RepGate::Off, "plank hold is off");
+    expect(repGateFor("chest_press", "push", "timed") == RepGate::Off, "timed is off");
+    expect(repGateFor("chest_press", "push", "none") == RepGate::Off, "none is off");
+    expect(repGateFor("chest_press", "push", "future_mode") == RepGate::Off,
+           "an unknown tracking mode never guesses a count");
+    expect(repGateFor("chest_press", "push", "") == RepGate::UpperBody,
+           "an empty tracking string is treated as unset");
+    expect(repGateFor("dead_bug", "core", "reps") == RepGate::Generic,
+           "reps on a counted category keeps its band");
+    expect(repGateFor("leg_raise", "stretch", "reps") == RepGate::LowerBody,
+           "explicit reps on a non-counted category falls back to the name");
+    expect(repGateFor("mystery", "mobility", "reps") == RepGate::Generic,
+           "explicit reps never ends up Off");
+    expect(repGateFor("goblet_squat", nullptr, "reps") == RepGate::LowerBody,
+           "reps without a category uses the name");
+    expect(repGateFor(nullptr, "push", "reps") == RepGate::Off,
+           "no exercise is always off");
+}
+
+float totalTimed(const std::vector<band::ActivityWindow> &windows)
+{
+    float total = 0.0f;
+    for (const auto &w : windows) {
+        if (w.has_timed) {
+            total += w.timed_s;
+        }
+    }
+    return total;
+}
+
+void testTimedModeMapping()
+{
+    using band::TimedMode;
+    using band::timedModeFor;
+    expect(timedModeFor("wall_sit", "squat_lunge", "hold") == TimedMode::Hold, "hold tracking");
+    expect(timedModeFor("plank", "core", "hold") == TimedMode::Hold, "plank hold");
+    expect(timedModeFor("farmers_carry", "carry", nullptr) == TimedMode::Timed,
+           "carry defaults to timed");
+    expect(timedModeFor("hamstring_stretch", "stretch", nullptr) == TimedMode::Hold,
+           "stretch defaults to hold");
+    expect(timedModeFor("farmers_carry", "carry", "none") == TimedMode::None,
+           "tracking none overrides the carry default");
+    expect(timedModeFor("goblet_squat", "squat_lunge", nullptr) == TimedMode::None,
+           "rep categories are not timed");
+    expect(timedModeFor("goblet_squat", "squat_lunge", "reps") == TimedMode::None,
+           "reps tracking is not timed");
+    expect(timedModeFor("arm_rainbows", "mobility", nullptr) == TimedMode::None,
+           "mobility is neither counted nor timed");
+    expect(timedModeFor("plank", "core", "future_mode") == TimedMode::None,
+           "an unknown tracking mode is not timed");
+    expect(timedModeFor(nullptr, "stretch", "hold") == TimedMode::None,
+           "no exercise is never timed");
+}
+
+void testStillHoldCountsFullWindows()
+{
+    band::ActivityAggregator agg;
+    agg.setHrContact(true);  // a still band is only worn with skin contact
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("plank", "core", "hold");
+
+    FeedSpec still{};
+    still.duration_ms = 15000;
+    const auto windows = feed(agg, rng, still, cursor);
+
+    expect(agg.timedMode() == band::TimedMode::Hold, "plank hold sets the timed mode");
+    expect(windows.size() == 3, "15 s of hold closes three windows");
+    for (const auto &w : windows) {
+        expect(w.worn, "a still band with contact is worn");
+        expect(w.has_timed, "every hold window carries timed seconds");
+        expectIn(w.timed_s, 4.5f, 5.0f, "a still 5 s window is ~5 s of hold");
+        expect(w.reps == 0, "a hold counts no reps");
+    }
+    expectIn(totalTimed(windows), 14.0f, 15.0f, "15 s still is ~15 s of hold");
+}
+
+void testMovingDuringHoldEarnsLittleTime()
+{
+    band::ActivityAggregator agg;
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("wall_sit", "squat_lunge", "hold");
+
+    FeedSpec squats{};
+    squats.duration_ms = 15000;
+    squats.squat_amp_g = 0.18f;
+    squats.squat_period_s = 3.2f;
+    const auto windows = feed(agg, rng, squats, cursor);
+
+    // Squat motion is above the active floor ~82 % of the time, so a "hold"
+    // that is really a squat set earns at most a few seconds.
+    expect(totalTimed(windows) < 4.5f, "moving through a hold earns little hold time");
+}
+
+void testCarryCountsMovingTime()
+{
+    band::ActivityAggregator agg;
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("farmers_carry", "carry", nullptr);
+
+    FeedSpec walk{};
+    walk.duration_ms = 15000;
+    walk.squat_amp_g = 0.18f;
+    walk.squat_period_s = 1.1f;
+    const auto windows = feed(agg, rng, walk, cursor);
+
+    expect(agg.timedMode() == band::TimedMode::Timed, "carry sets the timed mode");
+    expect(agg.repGate() == band::RepGate::Off, "carry counts no reps");
+    expectIn(totalTimed(windows), 9.0f, 15.0f, "15 s of carrying is mostly moving time");
+    expect(totalReps(windows) == 0, "carry windows report zero reps");
+
+    FeedSpec still{};
+    still.duration_ms = 10000;
+    agg.setHrContact(true);
+    const auto rest = feed(agg, rng, still, cursor);
+    expect(totalTimed(rest) < 1.5f, "standing still earns no carry time");
+}
+
+void testTimedSecondsResetOnReassignment()
+{
+    band::ActivityAggregator agg;
+    agg.setHrContact(true);
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("plank", "core", "hold");
+
+    FeedSpec part{};
+    part.duration_ms = 3000;
+    part.flush = false;
+    (void)feed(agg, rng, part, cursor);
+
+    // Switch mid-window: the 3 s of plank must not show up under the squat.
+    agg.setAssignment("goblet_squat", "squat_lunge", nullptr);
+    FeedSpec rest{};
+    rest.duration_ms = 2000;
+    const auto windows = feed(agg, rng, rest, cursor);
+    expect(!windows.empty(), "the window still closes after reassignment");
+    for (const auto &w : windows) {
+        expect(!w.has_timed, "a rep exercise carries no timed seconds");
+    }
+}
+
+void testCutClampsTimedSecondsToTheWindow()
+{
+    band::ActivityAggregator agg;
+    agg.setHrContact(true);
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("plank", "core", "hold");
+
+    FeedSpec still{};
+    still.duration_ms = 4800;
+    still.flush = false;
+    (void)feed(agg, rng, still, cursor);
+    // A late frame tick cuts well after the 5 s mark.
+    expect(agg.cut(cursor + 2000), "the late cut publishes the window");
+    band::ActivityWindow w;
+    expect(agg.takeWindow(w), "the cut window can be taken");
+    expect(w.has_timed && w.timed_s <= 5.0f, "timed seconds never exceed the window");
+}
+
+void testTotalsRunAcrossWindows()
+{
+    band::ActivityAggregator agg;
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("goblet_squat", "squat_lunge");
+
+    FeedSpec squats{};
+    squats.duration_ms = 30000;
+    squats.squat_amp_g = 0.18f;
+    squats.squat_period_s = 3.2f;
+    const auto windows = feed(agg, rng, squats, cursor);
+
+    expect(windows.size() >= 5, "30 s closes several windows");
+    expect(agg.totalReps() == totalReps(windows),
+           "the running total equals the sum of the published windows");
+    expectIn(static_cast<float>(agg.totalReps()), 8.0f, 10.0f,
+             "30 s of 3.2 s squats totals ~9 reps");
+
+    // A new assignment starts the total from zero.
+    agg.setAssignment("bicep_curl", "pull");
+    expect(agg.totalReps() == 0, "reassignment clears the rep total");
+    expect(agg.totalTimedS() == 0.0f, "reassignment clears the time total");
+}
+
+void testTotalsCountWindowsNobodyTook()
+{
+    // No relay: the frame builder never calls cut(), windows close on the
+    // sample boundary and are never taken. The total must still count them.
+    band::ActivityAggregator agg;
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("goblet_squat", "squat_lunge");
+    uint32_t t = cursor;
+    for (uint32_t i = 0; i < 20000 / kStepMs; ++i) {
+        const float t_s = static_cast<float>(t) / 1000.0f;
+        const float motion = 0.18f * std::sin(2.0f * kPi * t_s / 3.2f);
+        agg.onSample(makeSample(rng, t, motion, 0.006f, 0.5f));
+        t += kStepMs;
+    }
+    expectIn(static_cast<float>(agg.totalReps()), 4.0f, 7.0f,
+             "reps are totalled even when no window is taken");
+}
+
+void testHoldTotalAccumulates()
+{
+    band::ActivityAggregator agg;
+    agg.setHrContact(true);
+    Rng rng;
+    uint32_t cursor = calibrate(agg, rng);
+    agg.setAssignment("plank", "core", "hold");
+
+    FeedSpec still{};
+    still.duration_ms = 20000;
+    (void)feed(agg, rng, still, cursor);
+    expectIn(agg.totalTimedS(), 19.0f, 20.0f, "20 s still totals ~20 s of hold");
+    expect(agg.totalReps() == 0, "a hold totals no reps");
+
+    // Off the body (no contact, no motion) adds nothing.
+    agg.setHrContact(false);
+    const float before = agg.totalTimedS();
+    (void)feed(agg, rng, still, cursor);
+    expectNear(agg.totalTimedS(), before, 0.01f, "a band on a table adds no hold time");
+}
+
+void testHoldTrackingCountsNothing()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("wall_sit", "squat_lunge", "hold");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    FeedSpec squats{};
+    squats.duration_ms = 15000;
+    squats.squat_amp_g = 0.18f;
+    squats.squat_period_s = 3.2f;
+    const auto windows = feed(agg, rng, squats, cursor);
+
+    expect(agg.repGate() == band::RepGate::Off, "hold tracking turns the gate off");
+    expect(totalReps(windows) == 0, "a hold sends no reps even if the arm moves");
+    expect(!windows.empty() && windows.back().intensity > 0.3f,
+           "intensity is still measured during a hold");
+}
+
+void testPullCategoryCountsCurls()
+{
+    band::ActivityAggregator agg;
+    // A name the old token rule did not know: only the category says "pull".
+    agg.setAssignment("hammer_thing", "pull");
+    Rng rng;
+
+    uint32_t cursor = calibrate(agg, rng);
+    FeedSpec curls{};
+    curls.duration_ms = 20000;
+    curls.squat_amp_g = 0.22f;
+    curls.squat_period_s = 1.1f;
+    const auto windows = feed(agg, rng, curls, cursor);
+
+    expect(agg.repGate() == band::RepGate::UpperBody, "pull maps to the upper-body band");
+    expectIn(static_cast<float>(totalReps(windows)), 16.0f, 19.0f,
+             "20 s of 1.1 s reps counts ~18 on the pull band");
+}
+
 void testAssignedSquatCountsReps()
 {
     band::ActivityAggregator agg;
@@ -817,6 +1111,18 @@ int main()
     testShortWindowAfterAStallIsDropped();
     testGyroAloneMarksWorn();
     testRepGateMapping();
+    testCategoryGateMapping();
+    testHoldTrackingCountsNothing();
+    testTotalsRunAcrossWindows();
+    testTotalsCountWindowsNobodyTook();
+    testHoldTotalAccumulates();
+    testTimedModeMapping();
+    testStillHoldCountsFullWindows();
+    testMovingDuringHoldEarnsLittleTime();
+    testCarryCountsMovingTime();
+    testTimedSecondsResetOnReassignment();
+    testCutClampsTimedSecondsToTheWindow();
+    testPullCategoryCountsCurls();
     testAssignedSquatCountsReps();
     testLongSetDoesNotDrift();
     testStillBandWithAssignmentCountsNoReps();

@@ -437,10 +437,13 @@ void testSettingsBuzzer()
     expect(state.buzzer_on, "buzzer on");
 
     moveTo(state, settings, 1, 1'500);
-    expect(activate(state, 1'600) == UiAction::Placeholder,
-           "brightness has no backlight control");
+    expect(state.brightness == 1, "brightness starts at medium");
+    expect(activate(state, 1'600) == UiAction::CycleBrightness, "O cycles brightness");
+    expect(state.brightness == 2, "medium -> high");
+    expect(activate(state, 1'700) == UiAction::CycleBrightness, "O cycles again");
+    expect(state.brightness == 0, "high wraps to low");
 
-    shortPress(state, kNext, 1'700);
+    shortPress(state, kNext, 1'800);
     expect(band::uiScreen(state) == band::UiScreen::Menu, "back pops Settings");
     expectEq(indexOf(state, band::UiScreen::Menu), 4, "the menu cursor is preserved");
 }

@@ -36,6 +36,7 @@ enum class UiAction : uint8_t {
     DismissAlert,
     Cancel,
     ToggleBuzzer,
+    CycleBrightness,
     ApplyLedPattern,
     Placeholder,
 };
@@ -81,6 +82,7 @@ enum class UiSettingsRow : uint8_t {
     Brightness,
 };
 inline constexpr uint8_t kUiSettingsRowCount = 2;
+inline constexpr uint8_t kUiBrightnessLevels = 3;  // Low, Med, High
 
 // Diagnostics pages cycle with `O`; `V` scrolls the rows of the current page.
 enum class UiDiagPage : uint8_t {
@@ -91,7 +93,8 @@ enum class UiDiagPage : uint8_t {
     Activity,
 };
 inline constexpr uint8_t kUiDiagPageCount = 5;
-inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 7, 6};
+// Activity: Worn, Int, Active, Reps, Time, Qual, Gate (app/screen.cpp).
+inline constexpr uint8_t kUiDiagRowCounts[kUiDiagPageCount] = {5, 4, 4, 7, 7};
 
 // LED test patterns, in list order. `O` applies the selected row.
 enum class UiLedPattern : uint8_t {
@@ -148,6 +151,7 @@ struct UiState {
     uint8_t diag_page = 0;    // 0..kUiDiagPageCount-1
     uint8_t led_pattern = 0;  // applied UiLedPattern
     bool buzzer_on = true;    // Settings; safety cues ignore it (M4)
+    uint8_t brightness = 1;   // Settings: 0 low, 1 medium, 2 high
 
     // RPE draft while the rate-effort screen is open, and the last value the
     // participant confirmed. 0 means "no value yet".

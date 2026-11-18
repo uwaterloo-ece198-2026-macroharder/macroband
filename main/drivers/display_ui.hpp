@@ -70,6 +70,7 @@ struct UiFrame {
     uint8_t scroll_count = 0;
     bool inverted = false;      // full-screen alert style
     bool dim = false;           // reduced contrast after the dim timeout
+    uint8_t contrast = 128;     // contrast when not dimmed (Settings brightness)
     bool asleep = false;        // panel off until the next input
     uint8_t hold_percent = 0;   // held-button progress, 0 hides the bar
 };

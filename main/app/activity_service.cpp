@@ -224,6 +224,16 @@ bool activityServiceSnapshot(ActivitySnapshot &out, uint32_t now_ms)
     return out.valid;
 }
 
+void activityServiceTotals(ActivityTotals &out)
+{
+    lock();
+    out.gate = g_agg.repGate();
+    out.timed = g_agg.timedMode();
+    out.reps = g_agg.totalReps();
+    out.timed_s = g_agg.totalTimedS();
+    unlock();
+}
+
 bool activityServicePeek(ActivitySnapshot &out)
 {
     lock();
@@ -232,7 +242,8 @@ bool activityServicePeek(ActivitySnapshot &out)
     return out.valid;
 }
 
-void activityServiceSetAssignment(const char *exercise, const char *category)
+void activityServiceSetAssignment(const char *exercise, const char *category,
+                                  const char *tracking)
 {
     char key[sizeof(g_key)] = {};
     if (exercise != nullptr && exercise[0] != '\0') {
@@ -245,7 +256,7 @@ void activityServiceSetAssignment(const char *exercise, const char *category)
     g_saved = StoredBaseline{};
     g_dirty = false;
     g_last_save_ms = 0;
-    g_agg.setAssignment(exercise, category);
+    g_agg.setAssignment(exercise, category, tracking);
     gate = g_agg.repGate();
     g_gate = gate;
     g_latest = ActivitySnapshot{};

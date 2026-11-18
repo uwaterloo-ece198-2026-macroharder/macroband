@@ -234,7 +234,9 @@ UiAction shortPress(UiState &state, uint8_t source, uint32_t now_ms)
                     state.buzzer_on = !state.buzzer_on;
                     return UiAction::ToggleBuzzer;
                 }
-                return UiAction::Placeholder;  // brightness has no backlight control
+                state.brightness =
+                    static_cast<uint8_t>((state.brightness + 1) % kUiBrightnessLevels);
+                return UiAction::CycleBrightness;
             }
             if (source == ui_cfg::kButtonScroll) {
                 moveDown(state, listCount(state));

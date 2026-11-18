@@ -14,6 +14,7 @@ idf_component_register(
         "app/ui_status.cpp"
         "core/activity.cpp"
         "core/clock.cpp"
+        "core/imu_record.cpp"
         "core/plot.cpp"
         "core/ppg_signal.cpp"
         "core/ui_model.cpp"

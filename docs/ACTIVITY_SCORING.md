@@ -15,6 +15,7 @@ Everything here exists to fill three protocol fields without lying to the instru
 | `intensity` | 0.0–1.0 | Motion volume for the window (ENMO, calibrated) | The band is worn and the IMU is fresh |
 | `reps` | int | Completed repetitions of the assigned exercise in this window | An exercise is assigned and the band is worn |
 | `quality` | object | `{consistency, rom, smoothness}`, each 0.0–1.0 | All three can be computed honestly — see §6.4 |
+| `timed_s` | number | Seconds of the window spent holding still (hold) or moving (timed), §5.5 | A hold/timed exercise is assigned and the band is worn |
 | `alg` | string | Algorithm version, e.g. `"q1"` | Whenever `intensity` or `quality` is sent |
 
 Three rules that matter more than the math:
@@ -182,16 +183,31 @@ Segment bookkeeping (`min`, `max` of `m`) starts at the DOWN transition and cont
 
 Raw periodicity cannot distinguish a squat from an arm swing: a 1.5 Hz arm swing produces 70 clean "reps" in 60 s in simulation. The assignment disambiguates it.
 
-**Read the gate from the exercise name, not from `category`.** The two sources disagree about what `category` means: the schema seeds it as a block type (`strength`, `endurance`), while the protocol example sends a movement family (`squat_lunge`). The name is always present and always identifies the movement, so it decides the band, and the category is only allowed to veto rep counting:
+**Read the gate from the category and `tracking`, not the name (`q2`).** The category is one of the clinic's functional categories (CCCARE "Sample Exercises and Categories"), picked from a dashboard dropdown. The exercise name is free text and only labels the set and keys the baseline. `repGateFor(exercise, category, tracking)` decides in this order:
 
-| Gate | Matches the name | Accepted period |
+1. No exercise: `Off`.
+2. `tracking` set: `reps` counts on the category's band (or, for a non-counted or unknown category, the name rule below, never `Off`). `hold`, `timed`, `none` and any unknown mode never count reps.
+3. A clinic category decides:
+
+| Category | Gate | Accepted period |
+| --- | --- | --- |
+| `squat_lunge` | `LowerBody` | 1.2–6.0 s |
+| `push`, `pull` | `UpperBody` | 0.8–5.0 s |
+| `hinge`, `core` | `Generic` | 0.8–6.0 s |
+| `carry`, `stretch`, `mobility` | `Off` | never counts |
+
+Hinge uses the wide band because kettlebell swings run near 1 s per rep. Category matching is exact and case-insensitive.
+
+4. No clinic category (missing, or the older block values `strength`, `endurance`, …): the `q1` name rule still applies, so older assignments keep working.
+
+| Gate | Matches the name (fallback only) | Accepted period |
 | --- | --- | --- |
 | `LowerBody` | squat, lunge, stand, step, leg, chair, calf, bridge | 1.2–6.0 s |
 | `UpperBody` | row, curl, press, raise, pull, extension, fly | 0.8–5.0 s |
 | `Generic` | any other named exercise | 0.8–6.0 s |
-| `Off` | no exercise, or category endurance/cardio/warmup/cooldown/mobility/balance | never counts |
+| `Off` | category endurance/cardio/warmup/cooldown/mobility/balance | never counts |
 
-Lower-body tokens are tested first, so `leg_press` is lower body despite the `press`. An unrecognised name still counts on the wide band: exercise names are free text, and a rough count beats no count when the instructor typed something the firmware has never seen.
+Holds and timed work (planks, wall sits, carries) send no `reps` in `q2`; timing them is a separate feature. Intensity and active fraction are still reported.
 
 Apply the gate at rep completion: a segment outside the window is not counted and its features are discarded. This is why a 0.67 s arm swing never reaches the counter, and why the same movement assigned to the wrong gate counts zero (measured both ways in §11).
 
@@ -214,6 +230,14 @@ When the counters disagree, the window's `reps` is still sent — the primary co
 (An autocorrelation cross-check was considered and rejected: a 5 s window cannot observe a 4 s repetition, which is exactly the population this is for.)
 
 ---
+
+### 5.5 Hold and timed seconds (`timed_s`)
+
+Planks, wall sits, stretches and carries are prescribed in time, not reps. `timedModeFor(exercise, category, tracking)` picks the mode: a `tracking` of `hold` or `timed` wins; unset, `stretch` defaults to Hold and `carry` to Timed; everything else is None and sends no `timed_s`.
+
+Hold counts samples whose `|lin|` is at or below the adaptive active floor (§4.2); Timed counts samples above it. At window close `timed_s = elapsed × matched / samples`, clamped to the window length so a late cut never claims more than `dur`. It is sent with one decimal, only on worn windows. Reassigning drops the open window's seconds.
+
+Limit: hold time means "the arm was still". It cannot tell a held plank from a participant who sat down, so the instructor's eye and "I'm resting" still matter. The server sums `timed_s` since the current assignment for the card (`time m:ss`) and over the session for the summary and export (`total_timed_s`).
 
 ## 6. Quality
 
@@ -426,6 +450,12 @@ On-target acceptance for the real build:
 
 ---
 
+### 11.1 Recording raw data for tuning
+
+The tilt counter and every *(tune)* constant need labelled recordings of real sets. While a host is subscribed to characteristic `0xFFF6`, the band streams every 25 Hz IMU sample (accel, gyro, Euler angles) in packed batches, one notification each; the layout is in `main/core/imu_record.hpp`. `tools/ble_record.py` writes them to CSV and lets the operator type a label when a set starts and press Enter when it ends. Nothing is queued while no recorder is subscribed. Batches carry a 16-bit sequence number, so the recorder reports lost batches instead of silently stitching across them.
+
+The band accepts one Bluetooth connection, so recording and the relay cannot run at the same time.
+
 ## 12. Open risks
 
 - **Arm-dominant measurement.** The bicep sensor is a proxy for torso motion in squats. If validation shows poor rep agreement for leg-dominant movements, the answer is a different wear site, not a smarter threshold.
@@ -440,6 +470,8 @@ On-target acceptance for the real build:
 
 | Date | Change |
 | --- | --- |
+| 2026-11-17 | `timed_s` (§5.5): hold/timed seconds per window for holds, stretches and carries. Recording mode (§11.1): raw IMU stream on `0xFFF6` and `tools/ble_record.py`. Both ship with `q2`, which was not yet released, so the tag is unchanged. |
+| 2026-11-17 | `q2`: the rep gate comes from the clinic category (`squat_lunge`, `push`, `pull`, `hinge`, `core`, `carry`, `stretch`, `mobility`) and the optional `set_exercise.tracking` field (`reps`/`hold`/`timed`/`none`); the name rule is only a fallback (§5.3). Host tests cover the mapping. |
 | 2026-11-09 | Implemented `q1` end to end: aggregator in `main/core/activity.*`, service glue + NVS baseline + explicit cut/peek in `main/app/activity_service.*`, frame emission in `main/app/band_protocol.cpp`, Diagnostics Activity page peeks the last closed window. |
 | 2026-11-09 | Initial spec: ENMO intensity, linear-acceleration active fraction, adaptive hysteresis rep detection with period gate, CV-based consistency, curvature smoothness, `alg = "q1"`. |
 

@@ -72,6 +72,12 @@ inline constexpr const char *kUnknownClock = "--:--";
 inline constexpr const char *kUnknownId = "----";
 inline constexpr const char *kNotAvailable = "N/A";
 
+// Settings brightness: SSD1306 contrast per level (kUiBrightnessLevels = 3)
+// and the row label. The dim level (24) stays below the lowest so dimming is
+// always visible.
+inline constexpr uint8_t kBrightnessContrast[3] = {64, 128, 255};
+inline constexpr const char *kBrightnessNames[3] = {"Low", "Med", "High"};
+
 // Region rows from the interaction spec §7.
 inline constexpr int16_t kStatusY = 0;
 inline constexpr int16_t kMainY = 12;

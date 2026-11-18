@@ -40,9 +40,21 @@ bool activityServiceSnapshot(ActivitySnapshot &out, uint32_t now_ms);
 // reps. Returns false before the first window closes.
 bool activityServicePeek(ActivitySnapshot &out);
 
-// New assignment from `set_exercise` (protocol §3.2). Either may be null; an
-// empty exercise turns rep counting off. Persists the outgoing exercise's
-// baseline and restores the incoming one.
-void activityServiceSetAssignment(const char *exercise, const char *category);
+// Running totals for the current assignment, for the Home reps page. Unlike
+// activityServicePeek() these update every window, with or without a relay.
+struct ActivityTotals {
+    RepGate gate = RepGate::Off;
+    TimedMode timed = TimedMode::None;
+    uint16_t reps = 0;
+    float timed_s = 0.0f;
+};
+void activityServiceTotals(ActivityTotals &out);
+
+// New assignment from `set_exercise` (protocol §3.2). Any argument may be null;
+// an empty exercise turns rep counting off, and `tracking` (reps/hold/timed/none)
+// overrides the category's default. Persists the outgoing exercise's baseline
+// and restores the incoming one.
+void activityServiceSetAssignment(const char *exercise, const char *category,
+                                  const char *tracking = nullptr);
 
 }  // namespace band

@@ -315,15 +315,39 @@ void composeAssignment(UiFrame &frame, const UiStatus &status, const BandUiState
     }
 }
 
+// Home page 3: what the band has counted for the current assignment, totalled
+// on the band (ActivityAggregator::totalReps), so it works without a relay.
 void composeReps(UiFrame &frame, const UiStatus &status)
 {
-    if (status.hasAssignment()) {
-        std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracking");
-        std::snprintf(frame.task, sizeof(frame.task), "%.16s", status.assignment);
-    } else {
-        std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracking");
+    if (!status.hasAssignment()) {
+        std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNo exercise");
         std::snprintf(frame.task, sizeof(frame.task), "No session");
+        return;
     }
+    std::snprintf(frame.task, sizeof(frame.task), "%.16s", status.assignment);
+
+    ActivityTotals totals;
+    activityServiceTotals(totals);
+    if (totals.gate != RepGate::Off) {
+        if (status.target_reps != 0) {
+            std::snprintf(frame.main, sizeof(frame.main), "%u / %u reps\nCounting",
+                          static_cast<unsigned>(totals.reps),
+                          static_cast<unsigned>(status.target_reps));
+        } else {
+            std::snprintf(frame.main, sizeof(frame.main), "%u reps\nCounting",
+                          static_cast<unsigned>(totals.reps));
+        }
+        return;
+    }
+    if (totals.timed != TimedMode::None) {
+        const unsigned secs = static_cast<unsigned>(totals.timed_s + 0.5f);
+        const bool hold = totals.timed == TimedMode::Hold;
+        std::snprintf(frame.main, sizeof(frame.main), "%u:%02u %s\n%s", secs / 60, secs % 60,
+                      hold ? "hold" : "moving", hold ? "Hold still" : "Keep going");
+        return;
+    }
+    // Mobility, or tracking "none": the band measures intensity only.
+    std::snprintf(frame.main, sizeof(frame.main), "-- reps\nNot tracked");
 }
 
 void composeStatusPage(UiFrame &frame, const SensorData &data, const UiStatus &status,
@@ -541,8 +565,8 @@ void composeSettings(UiFrame &frame, const BandUiState &ui)
 {
     RowList rows;
     rows.addf("Buzzer %s", ui.buzzer_on ? "On" : "Off");
-    // The SSD1306 has no backlight control on this board.
-    rows.addf("Brightness %s", ui_cfg::kNotAvailable);
+    // OLED brightness is the SSD1306 contrast register; there is no backlight.
+    rows.addf("Brightness %s", ui_cfg::kBrightnessNames[ui.brightness % kUiBrightnessLevels]);
 
     writeRows(frame, rows, ui.list_index, ui.list_top);
     std::snprintf(frame.task, sizeof(frame.task), "# Settings");
@@ -690,6 +714,7 @@ void buildActivityRows(RowList &rows, const ActivitySnapshot &snapshot)
     char active[8]{};
     char reps[8]{};
     char quality[12]{};
+    char timed[8]{};
     const char *worn = ui_cfg::kUnknownNumber;
     const char *gate = ui_cfg::kUnknownNumber;
 
@@ -703,6 +728,11 @@ void buildActivityRows(RowList &rows, const ActivitySnapshot &snapshot)
         std::snprintf(active, sizeof(active), "%.2f",
                       static_cast<double>(w.active_fraction));
         std::snprintf(reps, sizeof(reps), "%u", static_cast<unsigned>(w.reps));
+        if (w.has_timed) {
+            std::snprintf(timed, sizeof(timed), "%.1fs", static_cast<double>(w.timed_s));
+        } else {
+            std::snprintf(timed, sizeof(timed), "%s", ui_cfg::kUnknownNumber);
+        }
         if (w.has_quality) {
             std::snprintf(quality, sizeof(quality), "%02u/%02u/%02u",
                           static_cast<unsigned>(qualityPercent(w.quality.consistency)),
@@ -721,12 +751,14 @@ void buildActivityRows(RowList &rows, const ActivitySnapshot &snapshot)
         std::snprintf(active, sizeof(active), "%s", ui_cfg::kUnknownNumber);
         std::snprintf(reps, sizeof(reps), "%s", ui_cfg::kUnknownNumber);
         std::snprintf(quality, sizeof(quality), "%s", ui_cfg::kUnknownNumber);
+        std::snprintf(timed, sizeof(timed), "%s", ui_cfg::kUnknownNumber);
     }
 
     addValueRow(rows, "Worn", worn);
     addValueRow(rows, "Int", intensity);
     addValueRow(rows, "Active", active);
     addValueRow(rows, "Reps", reps);
+    addValueRow(rows, "Time", timed);
     addValueRow(rows, "Qual", quality);
     addValueRow(rows, "Gate", gate);
 }
@@ -845,6 +877,7 @@ void composeScreen(void *ctx, UiFrame &frame)
     // The driver draws the bar over the hint line while a button is held.
     frame.hold_percent = ui.hold_percent;
     frame.dim = ui.dimmed;
+    frame.contrast = ui_cfg::kBrightnessContrast[ui.brightness % kUiBrightnessLevels];
 
     composeStatusBar(frame, data, status, epoch_ms, screen->time != nullptr, now);
 
