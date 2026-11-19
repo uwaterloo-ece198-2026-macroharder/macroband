@@ -93,7 +93,9 @@ def utc_offset_seconds() -> int:
     gmtoff = getattr(local, "tm_gmtoff", None)
     if gmtoff is not None:
         return int(gmtoff)
-    # time.timezone is seconds west of UTC on POSIX.
+    # time.timezone / time.altzone are seconds west of UTC on POSIX.
+    if local.tm_isdst > 0 and time.daylight:
+        return -time.altzone
     return -time.timezone
 
 
@@ -125,6 +127,8 @@ class Relay:
         # One write at a time across both the frame path and the command poller;
         # interleaving slices would corrupt the band's reassembler.
         self.write_lock = asyncio.Lock()
+        self.tasks: set[asyncio.Task] = set()
+        self.last_ingest_ts = 0.0
         self.count = 0
         self.commands = 0
 
@@ -135,6 +139,19 @@ class Relay:
         self.commands_url = base + "/api/device/commands" if base else ""
         self.command_ack_url = base + "/api/device/command_ack" if base else ""
 
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self.tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self.tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    print(f"  background task error: {exc}")
+
+        task.add_done_callback(_done)
+
     # ------------------------------------------------------------- BLE writes
 
     async def write_message(self, characteristic: str, payload: bytes) -> None:
@@ -143,8 +160,10 @@ class Relay:
         async with self.write_lock:
             for offset in range(0, len(framed), chunk):
                 try:
+                    # Write With Response prevents dropped slices from wedging
+                    # the band's MessageAssembler on multi-chunk payloads.
                     await self.client.write_gatt_char(
-                        characteristic, framed[offset : offset + chunk], response=False
+                        characteristic, framed[offset : offset + chunk], response=True
                     )
                 except Exception as exc:  # noqa: BLE001 - link loss is handled by run()
                     print(f"  write failed: {exc}")
@@ -178,12 +197,12 @@ class Relay:
     def on_frame(self, _characteristic, data: bytearray) -> None:
         message = self.frame_reader.feed(bytes(data))
         if message is not None:
-            asyncio.create_task(self.handle_frame(message))
+            self._spawn(self.handle_frame(message))
 
     def on_command_ack(self, _characteristic, data: bytearray) -> None:
         message = self.ack_reader.feed(bytes(data))
         if message is not None:
-            asyncio.create_task(self.handle_command_ack(message))
+            self._spawn(self.handle_command_ack(message))
 
     async def handle_frame(self, message: bytes) -> None:
         self.count += 1
@@ -196,6 +215,7 @@ class Relay:
             ack = await self.post_ingest(message)
             if not ack:
                 return
+            self.last_ingest_ts = time.monotonic()
 
             # The ingest response piggybacks queued commands. Write them to the
             # command characteristic and keep the ack itself small; the band
@@ -221,36 +241,45 @@ class Relay:
             await asyncio.sleep(10)
             if not self.client.is_connected:
                 return
-            try:
-                response = await self.get_commands()
-            except Exception as exc:  # noqa: BLE001 - run() handles the reconnect
-                print(f"  command poll failed: {exc}")
-                return
-            if not response:
+            # Skip redundant polling when /api/ingest already drained commands
+            # within the last 8 s, avoiding duplicate delivery races.
+            if time.monotonic() - self.last_ingest_ts < 8.0:
                 continue
-            for command in response.get("commands", []) or []:
-                await self.write_command(command)
+            async with self.upload_lock:
+                try:
+                    response = await self.get_commands()
+                except Exception as exc:  # noqa: BLE001 - run() handles the reconnect
+                    print(f"  command poll failed: {exc}")
+                    return
+                if not response:
+                    continue
+                for command in response.get("commands", []) or []:
+                    await self.write_command(command)
 
     # -------------------------------------------------------------------- run
 
     async def sync_time(self) -> None:
         # Read-only status byte: non-zero means another transport already set
-        # the clock, so leave it alone.
+        # the clock. Still write the payload so the band picks up the local UTC
+        # offset if Wi-Fi synced via SNTP without geolocation; the band safely
+        # ignores the epoch when Wi-Fi already owns the clock.
         status = await self.client.read_gatt_char(TIME)
-        if status and status[0] != 0:
-            print("band already has a synced clock; skipping the time write")
-            return
-
+        already_synced = bool(status and status[0] != 0)
         now_ms = int(time.time() * 1000)
         offset = utc_offset_seconds()
         payload = struct.pack(">Qi", now_ms, offset)
-        await self.client.write_gatt_char(TIME, payload, response=False)
-        print(f"wrote time {now_ms} offset {offset:+d}s")
+        await self.client.write_gatt_char(TIME, payload, response=True)
+        if already_synced:
+            print(f"band already synced; wrote tz offset {offset:+d}s")
+        else:
+            print(f"wrote time {now_ms} offset {offset:+d}s")
 
     async def run(self) -> int:
-        await self.sync_time()
+        # Subscribe BEFORE writing time so the band never drops the first frame
+        # or loses a command_ack before notifications are armed.
         await self.client.start_notify(FRAMES, self.on_frame)
         await self.client.start_notify(COMMAND_ACK, self.on_command_ack)
+        await self.sync_time()
 
         poller = asyncio.create_task(self.poll_commands()) if self.commands_url else None
         try:
@@ -263,6 +292,8 @@ class Relay:
         finally:
             if poller is not None:
                 poller.cancel()
+            for task in list(self.tasks):
+                task.cancel()
             if self.client.is_connected:
                 try:
                     await self.client.stop_notify(FRAMES)
@@ -311,8 +342,11 @@ async def run(args) -> int:
 
         if args.seconds > 0:
             return 1
-        print("reconnecting in 2 s ...")
+        print("reconnecting in 2 s (re-scanning) ...")
         await asyncio.sleep(2)
+        fresh = await find_device(args.name, args.scan_seconds)
+        if fresh is not None:
+            device = fresh
 
 
 def main() -> int:

@@ -436,6 +436,12 @@ void ActivityAggregator::setAssignment(const char *exercise, const char *categor
     seg_len_ = 0;
     baseline_ = QualityBaseline{};
     calibration_reps_ = 0;
+
+    // Drop any unconsumed pending window from the old exercise so stale reps
+    // or quality cannot be attributed to the new set; keep the open window's
+    // intensity/worn accumulators so the current 5 s window still closes on time.
+    pending_ = ActivityWindow{};
+    have_pending_ = false;
 }
 
 QualityBaseline ActivityAggregator::baseline() const
@@ -605,6 +611,16 @@ void ActivityAggregator::feedTracker(RepTracker &t, float m, float h, uint32_t n
         }
         break;
     case RepState::Trough:
+        // Stopping mid-rep in Trough would leave start_ms stale and drop the
+        // first rep of the next set; time out cleanly back to Idle.
+        if (static_cast<int32_t>(now_ms - t.start_ms) > 0 &&
+            static_cast<float>(now_ms - t.start_ms) / 1000.0f > band_max_s_) {
+            t.state = RepState::Idle;
+            if (primary) {
+                seg_len_ = 0;
+            }
+            break;
+        }
         t.min_g = std::min(t.min_g, m);
         t.max_g = std::max(t.max_g, m);
         if (primary) {
@@ -615,6 +631,14 @@ void ActivityAggregator::feedTracker(RepTracker &t, float m, float h, uint32_t n
         }
         break;
     case RepState::Peak:
+        if (static_cast<int32_t>(now_ms - t.start_ms) > 0 &&
+            static_cast<float>(now_ms - t.start_ms) / 1000.0f > band_max_s_) {
+            t.state = RepState::Idle;
+            if (primary) {
+                seg_len_ = 0;
+            }
+            break;
+        }
         t.min_g = std::min(t.min_g, m);
         t.max_g = std::max(t.max_g, m);
         if (primary) {
@@ -729,9 +753,12 @@ void ActivityAggregator::computeQuality(ActivityWindow &window, uint32_t now_ms)
     }
 
     // Reps that still describe "now". A set that paused for 20 s is over.
+    // Guard against sensor_task preemption stamping completed_ms slightly after
+    // a lower-priority caller's `now_ms` (which would otherwise underflow).
     uint32_t n = 0;
     for (uint32_t i = 0; i < rep_fill_; ++i) {
-        if (now_ms - reps_[i].completed_ms <= kQualityBufferMs) {
+        const int32_t age_ms = static_cast<int32_t>(now_ms - reps_[i].completed_ms);
+        if (age_ms <= static_cast<int32_t>(kQualityBufferMs)) {
             ++n;
         }
     }

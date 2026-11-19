@@ -18,19 +18,20 @@ inline constexpr uint8_t kHomePageCount = 4;
 inline constexpr uint32_t kDimTimeoutMs = 20000;
 inline constexpr uint32_t kSleepTimeoutMs = 30000;
 
-// Temporary-screen timings. A request can be taken back for this long after it
-// was sent, a delivered request keeps its confirmation on screen for a short
-// dwell, and an unacknowledged request fails after the timeout.
+// Temporary-screen timings. A request is held for kUndoWindowMs so `<` can
+// genuinely retract it before the frame task uploads it, a delivered request
+// keeps its confirmation on screen for a short dwell, and an unacknowledged
+// request fails after kRequestTimeoutMs (5 s undo + 10 s delivery window).
 inline constexpr uint32_t kUndoWindowMs = 5000;
 inline constexpr uint32_t kAckDwellMs = 3000;
-inline constexpr uint32_t kRequestTimeoutMs = 10000;
+inline constexpr uint32_t kRequestTimeoutMs = 15000;
 
 // Alerts. Above-zone and link-lost conditions have to hold for a moment before
 // the full-screen alert replaces the current screen, so a single noisy sample
 // does not flash the whole panel.
 inline constexpr uint32_t kAboveZoneHoldMs = 2000;
 inline constexpr uint32_t kLinkLostHoldMs = 10000;
-inline constexpr uint32_t kSignalWeakHoldMs = 3000;
+inline constexpr uint32_t kSignalWeakHoldMs = 15000;
 
 // 128 px / 8 px per UNSCII glyph. Every line, including hint copy, stays inside
 // this so LVGL never clips a value away from its label.
@@ -54,14 +55,16 @@ struct HintSet {
 };
 
 inline constexpr HintSet kHintHome{"V:PG", "O:MENU", "<:PG"};
+inline constexpr HintSet kHintLocked{"", "LOCKED", "V+<"};
 inline constexpr HintSet kHintList{"V:DN", "O:OK", "<:BK"};
-inline constexpr HintSet kHintAbout{"", "", "<:Bk"};
+inline constexpr HintSet kHintAbout{"", "", "<:BK"};
 inline constexpr HintSet kHintDiag{"V:DN", "O:PG", "<:BK"};
 inline constexpr HintSet kHintRpe{"V:+", "O:OK", "<:-"};
 inline constexpr HintSet kHintAlert{"", "O:OK", ""};
 // Call copy is state-specific: confirmation and retry share the centre slot.
 inline constexpr HintSet kHintCallConfirm{"", "O:SEND", "<:BK"};
-inline constexpr HintSet kHintCallSent{"", "", "<:BK"};
+inline constexpr HintSet kHintCallUndo{"", "", "<UNDO"};
+inline constexpr HintSet kHintCallSent{"", "", "<CNCL"};
 inline constexpr HintSet kHintCallDone{"", "O:OK", ""};
 inline constexpr HintSet kHintCallFailed{"", "O:SEND", "<:BK"};
 

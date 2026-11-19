@@ -90,7 +90,8 @@ void CueEngine::play(CueKind kind)
     }
 
     // A safety cue is audible even when operation sounds are muted.
-    pattern_audible_ = buzzer_enabled_ || isSafetyCue(kind);
+    pattern_is_safety_ = isSafetyCue(kind);
+    pattern_audible_ = buzzer_enabled_ || pattern_is_safety_;
 
     switch (kind) {
         case CueKind::OverZone:
@@ -126,10 +127,12 @@ void CueEngine::resetOverZone()
 void CueEngine::setBuzzerEnabled(bool enabled)
 {
     buzzer_enabled_ = enabled;
-    // Silence an operation cue that is sounding right now; a safety cue keeps
-    // playing.
-    if (!enabled && !pattern_audible_ && buzzer_ != nullptr) {
-        buzzer_->set(false);
+    // Silence an active operation cue immediately; safety cues keep sounding.
+    if (pattern_ != nullptr && !pattern_is_safety_) {
+        pattern_audible_ = enabled;
+        if (!enabled && buzzer_ != nullptr) {
+            buzzer_->set(false);
+        }
     }
 }
 

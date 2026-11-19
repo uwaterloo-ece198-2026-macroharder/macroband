@@ -81,10 +81,13 @@ struct SensorData {
 };
 
 // Wrap-safe staleness check. `updated_ms == 0` means the group was never
-// written, which is always stale.
+// written, which is always stale. Using signed difference also handles the
+// benign preemption case where higher-priority sensor_task stamps updated_ms
+// slightly after a consumer captured now_ms.
 inline bool freshFor(uint32_t updated_ms, uint32_t now_ms, uint32_t max_age_ms)
 {
-    return updated_ms != 0 && (now_ms - updated_ms) <= max_age_ms;
+    return updated_ms != 0 &&
+           static_cast<int32_t>(now_ms - updated_ms) <= static_cast<int32_t>(max_age_ms);
 }
 
 // One small POD group behind its own portMUX.

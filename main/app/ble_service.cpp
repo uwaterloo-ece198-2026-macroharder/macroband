@@ -11,6 +11,7 @@
 #include "core/imu_record.hpp"
 #include "config/net_config.hpp"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -39,15 +40,38 @@ constexpr uint16_t kPreferredMtu = 247;
 constexpr uint32_t kFramePeriodMs = kFrameWindowMs;
 
 uint8_t g_own_addr_type = 0;
+portMUX_TYPE g_ble_mux = portMUX_INITIALIZER_UNLOCKED;
 uint16_t g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 uint16_t g_frames_handle = 0;
 uint16_t g_command_ack_handle = 0;
+volatile bool g_frames_subscribed = false;
+volatile bool g_command_ack_subscribed = false;
 uint32_t g_seq = 0;
 bool g_started = false;
 // Set while a Wi-Fi attempt is in flight. Every restart path goes through
 // startAdvertising(), so one flag covers adv_complete, disconnect, and a failed
 // connect; sendFrame() also skips notifications while it is set.
 volatile bool g_radio_quiet = false;
+
+uint32_t bleNowMs()
+{
+    return static_cast<uint32_t>(esp_timer_get_time() / 1000);
+}
+
+uint16_t connHandle()
+{
+    portENTER_CRITICAL(&g_ble_mux);
+    const uint16_t handle = g_conn_handle;
+    portEXIT_CRITICAL(&g_ble_mux);
+    return handle;
+}
+
+void setConnHandle(uint16_t handle)
+{
+    portENTER_CRITICAL(&g_ble_mux);
+    g_conn_handle = handle;
+    portEXIT_CRITICAL(&g_ble_mux);
+}
 
 TimeBase *g_time = nullptr;
 SensorStore *g_store = nullptr;
@@ -75,11 +99,16 @@ const ble_uuid16_t &serviceUuid();
 class MessageAssembler {
 public:
     static constexpr uint16_t kCapacity = 512;
+    // Drop stale partial messages if a slice was lost so the next message starts cleanly.
+    static constexpr uint32_t kTimeoutMs = 2000;
 
-    bool feed(const uint8_t *data, uint16_t len)
+    bool feed(const uint8_t *data, uint16_t len, uint32_t now_ms)
     {
         if (data == nullptr || len == 0) {
             return false;
+        }
+        if (active_ && (now_ms - last_chunk_ms_) > kTimeoutMs) {
+            reset();
         }
 
         if (!active_) {
@@ -94,12 +123,14 @@ public:
             active_ = true;
             expected_ = announced;
             received_ = 0;
+            last_chunk_ms_ = now_ms;
             const uint16_t payload = static_cast<uint16_t>(len - 2);
             std::memcpy(buffer_, data + 2, payload);
             received_ = payload;
             return finishIfComplete();
         }
 
+        last_chunk_ms_ = now_ms;
         const uint16_t room = static_cast<uint16_t>(expected_ - received_);
         const uint16_t take = len < room ? len : room;
         std::memcpy(buffer_ + received_, data, take);
@@ -115,6 +146,7 @@ public:
         active_ = false;
         expected_ = 0;
         received_ = 0;
+        last_chunk_ms_ = 0;
     }
 
 private:
@@ -130,6 +162,7 @@ private:
     char buffer_[kCapacity + 1]{};
     uint16_t expected_ = 0;
     uint16_t received_ = 0;
+    uint32_t last_chunk_ms_ = 0;
     bool active_ = false;
 };
 
@@ -151,7 +184,8 @@ constexpr uint8_t kHciRemoteUserTerm = 0x13;
 bool notifyMessage(const ble_uuid16_t &uuid, uint16_t &value_handle, const char *data,
                    size_t len)
 {
-    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || data == nullptr || len == 0) {
+    const uint16_t conn = connHandle();
+    if (conn == BLE_HS_CONN_HANDLE_NONE || data == nullptr || len == 0) {
         return false;
     }
 
@@ -164,7 +198,7 @@ bool notifyMessage(const ble_uuid16_t &uuid, uint16_t &value_handle, const char 
         }
     }
 
-    uint16_t mtu = ble_att_mtu(g_conn_handle);
+    uint16_t mtu = ble_att_mtu(conn);
     if (mtu < 23) {
         mtu = 23;
     }
@@ -205,15 +239,15 @@ bool notifyMessage(const ble_uuid16_t &uuid, uint16_t &value_handle, const char 
             if (sent_any) {
                 // A partial framed message would desynchronise the host's
                 // reassembler. Drop the link so both ends restart cleanly.
-                ble_gap_terminate(g_conn_handle, kHciRemoteUserTerm);
+                ble_gap_terminate(conn, kHciRemoteUserTerm);
             }
             return false;
         }
-        const int rc = ble_gatts_notify_custom(g_conn_handle, value_handle, om);
+        const int rc = ble_gatts_notify_custom(conn, value_handle, om);
         if (rc != 0) {
             ESP_LOGW(TAG, "notify failed rc=%d", rc);
             if (sent_any) {
-                ble_gap_terminate(g_conn_handle, kHciRemoteUserTerm);
+                ble_gap_terminate(conn, kHciRemoteUserTerm);
             }
             return false;
         }
@@ -275,7 +309,7 @@ int ackAccess(uint16_t conn_handle, uint16_t attr_handle,
     if (ble_hs_mbuf_to_flat(ctxt->om, chunk, sizeof(chunk), &len) != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    if (g_ack_assembler.feed(chunk, len)) {
+    if (g_ack_assembler.feed(chunk, len, bleNowMs())) {
         protocolHandleAck(g_ack_assembler.data(), g_ack_assembler.size());
         g_ack_assembler.reset();
     }
@@ -384,7 +418,7 @@ int commandAccess(uint16_t conn_handle, uint16_t attr_handle,
     if (ble_hs_mbuf_to_flat(ctxt->om, chunk, sizeof(chunk), &len) != 0) {
         return BLE_ATT_ERR_UNLIKELY;
     }
-    if (g_command_assembler.feed(chunk, len)) {
+    if (g_command_assembler.feed(chunk, len, bleNowMs())) {
         const ProtocolCommandResult result =
             protocolHandleCommand(g_command_assembler.data(), g_command_assembler.size());
         g_command_assembler.reset();
@@ -461,9 +495,26 @@ const ble_gatt_svc_def kServices[] = {
 
 // ---------------------------------------------------------------- frame output
 
+uint16_t resolveHandle(const ble_uuid16_t &uuid, uint16_t &cache)
+{
+    if (cache == 0) {
+        uint16_t def_handle = 0;
+        uint16_t value_handle = 0;
+        if (ble_gatts_find_chr(&serviceUuid().u, &uuid.u, &def_handle, &value_handle) == 0) {
+            cache = value_handle;
+        }
+    }
+    return cache;
+}
+
+uint16_t framesHandle() { return resolveHandle(kFramesUuidDef, g_frames_handle); }
+uint16_t commandAckHandle() { return resolveHandle(kCommandAckUuidDef, g_command_ack_handle); }
+uint16_t recordHandle() { return resolveHandle(kRecordUuidDef, g_record_handle); }
+
 void sendFrame()
 {
-    if (g_conn_handle == BLE_HS_CONN_HANDLE_NONE || g_time == nullptr || g_store == nullptr) {
+    if (connHandle() == BLE_HS_CONN_HANDLE_NONE || !g_frames_subscribed ||
+        g_time == nullptr || g_store == nullptr) {
         return;
     }
     if (g_radio_quiet) {
@@ -492,6 +543,9 @@ void sendFrame()
 
 void sendCommandAck(int32_t cmd_id, bool applied)
 {
+    if (!g_command_ack_subscribed) {
+        return;
+    }
     char message[96]{};
     const int written = std::snprintf(message, sizeof(message),
                                       "{\"type\":\"command_ack\",\"cmd_id\":%ld,\"status\":\"%s\"}",
@@ -505,20 +559,6 @@ void sendCommandAck(int32_t cmd_id, bool applied)
     (void)notifyMessage(kCommandAckUuidDef, g_command_ack_handle, message, len);
     ESP_LOGI(TAG, "command_ack id=%ld %s", static_cast<long>(cmd_id),
              applied ? "applied" : "ignored");
-}
-
-// Resolves the recording characteristic's value handle once.
-uint16_t recordHandle()
-{
-    if (g_record_handle == 0) {
-        uint16_t def_handle = 0;
-        uint16_t value_handle = 0;
-        if (ble_gatts_find_chr(&serviceUuid().u, &kRecordUuidDef.u, &def_handle,
-                               &value_handle) == 0) {
-            g_record_handle = value_handle;
-        }
-    }
-    return g_record_handle;
 }
 
 void stopRecording(const char *why)
@@ -537,11 +577,12 @@ void stopRecording(const char *why)
 // Sends everything queued, in batches that fit one notification each.
 void flushRecording()
 {
+    const uint16_t conn = connHandle();
     if (!g_record_subscribed || g_record_queue == nullptr ||
-        g_conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        conn == BLE_HS_CONN_HANDLE_NONE) {
         return;
     }
-    const uint16_t mtu = ble_att_mtu(g_conn_handle);
+    const uint16_t mtu = ble_att_mtu(conn);
     const size_t payload = mtu > 3 ? static_cast<size_t>(mtu - 3) : 0;
     size_t per_batch = imuRecordMaxSamples(payload);
     if (per_batch == 0) {
@@ -577,7 +618,7 @@ void flushRecording()
         os_mbuf *om = (len > 0 && handle != 0)
                           ? ble_hs_mbuf_from_flat(packed, static_cast<uint16_t>(len))
                           : nullptr;
-        if (om == nullptr || ble_gatts_notify_custom(g_conn_handle, handle, om) != 0) {
+        if (om == nullptr || ble_gatts_notify_custom(conn, handle, om) != 0) {
             // A lost batch shows up as a batch_seq gap on the host; keep going.
             g_record_dropped = g_record_dropped + n;
         }
@@ -612,10 +653,12 @@ int gapEvent(ble_gap_event *event, void *arg)
     switch (event->type) {
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
-                g_conn_handle = event->connect.conn_handle;
+                g_frames_subscribed = false;
+                g_command_ack_subscribed = false;
+                setConnHandle(event->connect.conn_handle);
                 resetAssemblers();
                 uiStatusSetBt(LinkState::Up);
-                ESP_LOGI(TAG, "relay connected; waiting for the time characteristic");
+                ESP_LOGI(TAG, "relay connected; waiting for subscriptions and time");
             } else {
                 ESP_LOGW(TAG, "connect failed, status=%d", event->connect.status);
                 uiStatusSetBt(LinkState::Standby);
@@ -625,7 +668,9 @@ int gapEvent(ble_gap_event *event, void *arg)
 
         case BLE_GAP_EVENT_DISCONNECT:
             ESP_LOGW(TAG, "relay disconnected, reason=%d", event->disconnect.reason);
-            g_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+            setConnHandle(BLE_HS_CONN_HANDLE_NONE);
+            g_frames_subscribed = false;
+            g_command_ack_subscribed = false;
             stopRecording("disconnected");
             resetAssemblers();
             protocolRequestLinkLost();
@@ -644,7 +689,12 @@ int gapEvent(ble_gap_event *event, void *arg)
             break;
 
         case BLE_GAP_EVENT_SUBSCRIBE:
-            if (event->subscribe.attr_handle == recordHandle()) {
+            if (event->subscribe.attr_handle == framesHandle()) {
+                g_frames_subscribed = event->subscribe.cur_notify != 0;
+                ESP_LOGI(TAG, "frames %s", g_frames_subscribed ? "subscribed" : "unsubscribed");
+            } else if (event->subscribe.attr_handle == commandAckHandle()) {
+                g_command_ack_subscribed = event->subscribe.cur_notify != 0;
+            } else if (event->subscribe.attr_handle == recordHandle()) {
                 if (event->subscribe.cur_notify != 0) {
                     if (g_record_queue != nullptr) {
                         xQueueReset(g_record_queue);
@@ -812,7 +862,7 @@ void bleRecordImu(const ImuSample &sample)
 
 bool bleRelayConnected()
 {
-    return g_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+    return connHandle() != BLE_HS_CONN_HANDLE_NONE;
 }
 
 void blePauseAdvertising()
@@ -821,7 +871,7 @@ void blePauseAdvertising()
         return;
     }
     g_radio_quiet = true;
-    if (g_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+    if (connHandle() != BLE_HS_CONN_HANDLE_NONE) {
         // A connected relay does not advertise anyway; the flag keeps the next
         // disconnect from restarting it mid-association and gates notifications.
         ESP_LOGI(TAG, "notifications paused for a Wi-Fi attempt");
@@ -841,7 +891,7 @@ void bleResumeAdvertising()
         return;
     }
     g_radio_quiet = false;
-    if (g_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+    if (connHandle() != BLE_HS_CONN_HANDLE_NONE) {
         ESP_LOGI(TAG, "notifications resumed");
         return;
     }

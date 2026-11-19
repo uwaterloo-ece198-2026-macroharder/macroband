@@ -321,15 +321,19 @@ esp_err_t NetTask::start()
         return ESP_OK;
     }
 
+    // Initialize task-read fields before creating the higher-priority net_task.
+    started_ = true;
+    next_connect_ms_ = nowMs() + net_cfg::kWifiBackoffMinMs;
+
     BaseType_t ok = xTaskCreate(taskEntry, "net_task", 6144, this, 4, &task_);
     if (ok != pdPASS) {
         task_ = nullptr;
+        started_ = false;
+        next_connect_ms_ = 0;
         ESP_LOGE(TAG, "net task: no memory");
         return ESP_ERR_NO_MEM;
     }
 
-    started_ = true;
-    next_connect_ms_ = nowMs() + net_cfg::kWifiBackoffMinMs;
     return ESP_OK;
 }
 
@@ -488,6 +492,7 @@ void NetTask::onDisconnected(wifi_err_reason_t reason)
 {
     connected_ = false;
     attempt_started_ms_ = 0;
+    disconnect_pending_ = false;
     // Backing off or retrying reads as loading; giveUp() below overrides this
     // with Standby once the boot attempts are exhausted.
     uiStatusSetWifi(LinkState::Loading);
@@ -559,6 +564,7 @@ void NetTask::maybeConnect(uint32_t now_ms)
 
     ++connect_attempts_;
     attempt_started_ms_ = nowMs();
+    disconnect_pending_ = false;
     const esp_err_t err = esp_wifi_connect();
     if (err != ESP_OK) {
         // A failed call produces no disconnect event, so account for it here.
@@ -585,17 +591,30 @@ void NetTask::maybeCheckAttempt(uint32_t now_ms)
     if (connected_ || attempt_started_ms_ == 0) {
         return;
     }
-    if (now_ms - attempt_started_ms_ < net_cfg::kWifiAttemptTimeoutMs) {
+    const uint32_t limit_ms = disconnect_pending_ ? 3000u : net_cfg::kWifiAttemptTimeoutMs;
+    if (now_ms - attempt_started_ms_ < limit_ms) {
         return;
     }
 
-    attempt_started_ms_ = 0;
+    if (disconnect_pending_) {
+        // esp_wifi_disconnect() returned ESP_OK but no STA_DISCONNECTED event
+        // followed (pre-association stall). Force recovery so Wi-Fi retries
+        // and BLE is never left permanently quiet.
+        ESP_LOGW(TAG, "disconnect event did not arrive; forcing recovery");
+        onDisconnected(WIFI_REASON_ASSOC_FAIL);
+        return;
+    }
+
     ESP_LOGW(TAG, "association attempt timed out after %lu ms",
              static_cast<unsigned long>(net_cfg::kWifiAttemptTimeoutMs));
     const esp_err_t err = esp_wifi_disconnect();
     if (err != ESP_OK) {
         // No disconnect event will follow this call; count the failure here.
         onDisconnected(WIFI_REASON_ASSOC_FAIL);
+    } else {
+        // Arm a 3 s fallback in case STA_DISCONNECTED never fires.
+        disconnect_pending_ = true;
+        attempt_started_ms_ = now_ms;
     }
 }
 
@@ -772,7 +791,7 @@ bool NetTask::syncTimeFromServer()
                     break;
                 }
                 total += read;
-                if (total >= content_length) {
+                if (content_length > 0 && total >= content_length) {
                     break;
                 }
             }

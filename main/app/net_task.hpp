@@ -72,6 +72,7 @@ private:
     bool started_ = false;
     bool sntp_running_ = false;
     bool scanned_ = false;
+    bool disconnect_pending_ = false;
     volatile bool wifi_failed_ = false;
     uint8_t connect_attempts_ = 0;
     uint32_t backoff_ms_ = 0;

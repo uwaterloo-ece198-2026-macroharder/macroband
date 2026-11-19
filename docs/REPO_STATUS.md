@@ -249,7 +249,7 @@ OXIMETER: RAW_IR: ... RAW_RED: ... BPM: 0 FINGER:NO
 | BNO055 | GPIO 10 reset, NDOF, auto-detect `0x28`/`0x29`, external crystal left off; rising-edge INT on GPIO0 uses any-motion on SW 3.8; Euler/accel/gyro/temp/calibration are read at 25 Hz |
 | MAX30102 | `0x57`, SpO2 mode, 100 sps / 4-sample average (~25 Hz), LED drive `0x1F`; falling-edge `PPG_RDY` IRQ on GPIO1, verified at ~25 Hz |
 | SSD1306 | `0x3C`, 128×64, `esp_lcd` panel mirrored 180°, LVGL I1 flush with UNSCII 8 (Montserrat disabled). A 64×64 1 bpp boot mark is blitted at `(32, 0)` on a white background before LVGL starts. The LVGL task composes each screen from a `SensorStore` snapshot; the sensor task never formats text or touches LVGL. |
-| Heart rate | `esp_health` over a 10 s IR-PPG window at 25 Hz, processed once per second. The window restarts when a sample falls below the contact threshold or the IR level jumps by more than 3% between samples, so gaps and contact steps never reach the algorithm. Results pass through `core/ppg_signal`'s `BpmSmoother` (median of five, changes over 15 bpm must persist). The perfusion index is the pulse strength of the drift-removed IR (1 s moving average subtracted) over 3 s and is reported as the contact state. |
+| Heart rate | `core/ppg_signal`'s `HrTracker` over a 7.2 s IR-PPG window at ~25 Hz (scaled by measured SPS), processed once per second: step-absorbing DC blocker + 0.65–4.5 Hz Butterworth bandpass, 3-axis IMU NLMS adaptive motion cancellation, movement-onset down-weighting, 512-point FFT with IMU spectral masking, harmonic/subharmonic comb scoring, and slew-limited tracking with coasting. `esp_health` still runs alongside for `ALG_BPM` serial telemetry comparison. The perfusion index is the pulse strength of the drift-removed IR (1 s moving average subtracted) over 3 s and is reported as the contact state. |
 | Battery | Unknown (`-1`); protocol `battery` can be omitted |
 | Time | `core::Clock` maps the monotonic counter to epoch ms. The system clock is bootstrapped from the build timestamp so TLS can validate before the first server sync. |
 
@@ -567,7 +567,7 @@ Full notes and the staged verification checklist are in `docs/IRQ_BUS_INVESTIGAT
   device. 1 MHz is above the SSD1306 datasheet limit (400 kHz): measured
   ~11 ms/frame vs ~25 ms at 400 kHz with no NAKs over 50 consecutive flushes,
   but it is an overclock — drop to 400–700 kHz if the panel ever glitches.
-- `esp_health` is a **static/low-motion** HR algorithm. It needs continuous contact and has no motion-artifact suppression.
+- `esp_health` is a **static/low-motion** HR algorithm kept only for `ALG_BPM` comparison logging; live `BPM` now comes from `core/ppg_signal`'s IMU-assisted spectral `HrTracker`, which still needs on-arm exercise validation.
 - The bicep contact threshold is currently `3000` (raw IR). The Arduino finger demo used `12000`; tune for the actual strap/site.
 - HR needs ~8–10 s of continuous contact before BPM appears.
 - The RPE screen queues `activity.rpe` for the next frame; a long `V` toggles the resting flag uploaded on every frame.

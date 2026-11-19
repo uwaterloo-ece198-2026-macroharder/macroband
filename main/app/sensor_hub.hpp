@@ -46,7 +46,7 @@ private:
     Max30102 ppg_;
     HeartRate hr_;
     PpgSignal ppg_signal_;
-    BpmSmoother bpm_smoother_;
+    HrTracker hr_tracker_;
     PulseTrace pulse_trace_;
     UnknownBattery battery_;
     SensorStore *store_ = nullptr;
@@ -59,13 +59,19 @@ private:
     volatile uint32_t irq_pending_ = 0;
     portMUX_TYPE irq_mux_ = portMUX_INITIALIZER_UNLOCKED;
     ContactState last_contact_ = ContactState::None;
+    ImuSample last_imu_sample_{};
+    uint32_t last_imu_sample_ms_ = 0;
     uint32_t last_log_ms_ = 0;
     uint32_t last_hr_process_ms_ = 0;
     uint32_t last_imu_read_ms_ = 0;
     uint32_t last_ppg_read_ms_ = 0;
-    // Measured PPG rate for the telemetry SPS field.
+    // Measured PPG rate for the telemetry SPS field and spectral HR scaling.
     uint32_t ppg_first_sample_ms_ = 0;
     uint32_t ppg_sample_total_ = 0;  // samples after the first batch
+    uint32_t ppg_sec_samples_ = 0;
+    bool ppg_sec_gap_ = false;
+    float measured_sps_ = static_cast<float>(kPpgSampleRateHz);
+    uint8_t contact_lost_samples_ = 0;
     uint32_t last_imu_error_log_ms_ = 0;
     bool imu_ready_ = false;
     bool ppg_ready_ = false;

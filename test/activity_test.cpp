@@ -900,9 +900,12 @@ void testChangingAssignmentRestartsDetection()
     agg.setAssignment("goblet_squat", "strength");
     feed(agg, rng, squats, cursor);
 
-    // Mid-set reassignment must not carry a partial rep into the new exercise.
+    // Mid-set reassignment must not carry a partial rep or unconsumed pending
+    // window into the new exercise.
     agg.setAssignment("bicep_curl", "strength");
     expect(agg.lastRepPeriodS() == 0.0f, "reassignment clears the last-rep state");
+    band::ActivityWindow leaked{};
+    expect(!agg.takeWindow(leaked), "reassignment clears any unconsumed pending window");
 
     FeedSpec curls{};
     curls.duration_ms = 8000;

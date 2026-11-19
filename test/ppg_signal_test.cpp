@@ -277,6 +277,325 @@ void testSmootherReset()
     expect(m.push(90) == 0, "after reset it waits for three results again");
 }
 
+// Realistic arterial PPG waveform (sharp systole + 2nd/3rd harmonics).
+float arterialShape(float phase)
+{
+    return std::sin(2.0f * kPi * phase) +
+           0.35f * std::sin(4.0f * kPi * phase - 0.8f) +
+           0.10f * std::sin(6.0f * kPi * phase);
+}
+
+// Deterministic pseudo-noise in [-1, 1] so host tests are reproducible.
+float detNoise(size_t n)
+{
+    uint32_t x = static_cast<uint32_t>(n * 2654435761u);
+    x ^= x >> 13;
+    x *= 1274126177u;
+    x ^= x >> 16;
+    return (static_cast<float>(x & 0xFFFFu) / 32767.5f) - 1.0f;
+}
+
+void testTrackerSubharmonicRejection()
+{
+    // 100 bpm arm pulse hit with heavy 50 bpm alternating modulation and 0.72 Hz
+    // (43 bpm) drift for 10 s: must stay near 100 bpm and never drop to 40-55.
+    band::HrTracker tr;
+    band::HrImuInput still{};
+    still.accel_z = 9.81f;
+    still.valid = true;
+    float phase = 0.0f;
+    uint16_t min_seen = 999;
+    uint16_t max_seen = 0;
+    for (size_t n = 0; n < 30 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        phase += (100.0f / 60.0f) / kRateHz;
+        const float sub = (t >= 12.0f && t <= 22.0f)
+                              ? 0.45f * std::sin(2.0f * kPi * (50.0f / 60.0f) * t)
+                              : 0.0f;
+        const float drift = (t >= 12.0f && t <= 22.0f)
+                                ? 150.0f * std::sin(2.0f * kPi * 0.72f * t)
+                                : 0.0f;
+        const float ir_f = 98000.0f - 40.0f * t -
+                           180.0f * (1.0f + sub) * arterialShape(phase) +
+                           drift + 25.0f * detNoise(n);
+        tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            const uint16_t bpm = tr.estimate(kRateHz);
+            if ((n + 1) / 25 >= 8) {
+                if (bpm < min_seen) min_seen = bpm;
+                if (bpm > max_seen) max_seen = bpm;
+            }
+        }
+    }
+    std::printf("  tracker 100 bpm + 50 bpm subharmonic -> range [%u, %u]\n",
+                static_cast<unsigned>(min_seen), static_cast<unsigned>(max_seen));
+    expect(min_seen >= 95 && max_seen <= 105,
+           "tracker stays locked near 100 bpm despite subharmonic + 43 bpm drift");
+}
+
+void testTrackerExerciseOnsetAndCurls()
+{
+    // 95 bpm still -> at t=12 s: 5% IR strap shift + 1.5 s chaotic onset ->
+    // rhythmic 0.85 Hz (51/min) curls with 5x motion artifact while HR climbs
+    // from 95 to 130 bpm. Must not drop to 51 bpm or blank out on onset.
+    band::HrTracker tr;
+    float phase = 0.0f;
+    bool dipped_low = false;
+    bool dropped_zero = false;
+    uint16_t final_bpm = 0;
+    for (size_t n = 0; n < 38 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        const float bpm_true = t < 12.0f ? 95.0f
+                                         : (95.0f + 1.5f * (t - 12.0f) > 130.0f
+                                                ? 130.0f
+                                                : 95.0f + 1.5f * (t - 12.0f));
+        phase += (bpm_true / 60.0f) / kRateHz;
+        const float dc = t < 12.0f ? 98000.0f : 93000.0f;
+        band::HrImuInput imu{};
+        imu.accel_z = 9.81f;
+        imu.valid = true;
+        float motion_ppg = 0.0f;
+        if (t >= 12.0f && t < 13.5f) {
+            imu.accel_x = 4.0f * std::sin(2.0f * kPi * 1.3f * (t - 12.0f)) + 1.5f * detNoise(n + 11);
+            imu.accel_y = 3.0f * std::cos(2.0f * kPi * 0.9f * (t - 12.0f));
+            imu.gyro_x = 120.0f;
+            motion_ppg = 1200.0f * std::sin(2.0f * kPi * 0.75f * (t - 12.0f)) + 400.0f * detNoise(n + 7);
+        } else if (t >= 13.5f) {
+            imu.accel_x = 5.5f * std::sin(2.0f * kPi * 0.85f * (t - 13.5f));
+            imu.accel_y = 2.5f * std::sin(2.0f * kPi * 1.70f * (t - 13.5f) + 0.4f);
+            imu.gyro_x = 80.0f * std::cos(2.0f * kPi * 0.85f * (t - 13.5f));
+            motion_ppg = 900.0f * std::sin(2.0f * kPi * 0.85f * (t - 13.5f) - 0.25f) +
+                         300.0f * std::sin(2.0f * kPi * 1.70f * (t - 13.5f) + 0.1f);
+        }
+        const float ir_f = dc - 180.0f * arterialShape(phase) + motion_ppg + 25.0f * detNoise(n);
+        tr.pushSample(static_cast<uint32_t>(ir_f), imu);
+        if ((n + 1) % 25 == 0) {
+            const uint16_t est = tr.estimate(kRateHz);
+            const size_t sec = (n + 1) / 25;
+            if (sec >= 8) {
+                if (est == 0) dropped_zero = true;
+                if (est > 0 && est < 85) dipped_low = true;
+            }
+            final_bpm = est;
+        }
+    }
+    std::printf("  tracker onset + curls (51/min) -> final %u bpm (dipped=%d zero=%d)\n",
+                static_cast<unsigned>(final_bpm), dipped_low ? 1 : 0, dropped_zero ? 1 : 0);
+    expect(!dropped_zero, "onset step does not blank BPM to 0");
+    expect(!dipped_low, "never locks onto 51/min curl cadence or drops to 40s");
+    expect(final_bpm >= 118 && final_bpm <= 135, "tracks rising HR up near 130 bpm");
+}
+
+void testTrackerJoggingMotionCancellation()
+{
+    // 75 bpm -> jogging at 2.4 Hz (144 spm) with 5.5x motion artifact while HR
+    // climbs to 130 bpm.
+    band::HrTracker tr;
+    float phase = 0.0f;
+    bool jumped_to_cadence = false;
+    uint16_t final_bpm = 0;
+    for (size_t n = 0; n < 38 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        const float bpm_true = t < 10.0f ? 75.0f
+                                         : (75.0f + 2.0f * (t - 10.0f) > 130.0f
+                                                ? 130.0f
+                                                : 75.0f + 2.0f * (t - 10.0f));
+        phase += (bpm_true / 60.0f) / kRateHz;
+        band::HrImuInput imu{};
+        imu.accel_z = 9.81f;
+        imu.valid = true;
+        float motion_ppg = 0.0f;
+        if (t >= 10.0f) {
+            imu.accel_x = 8.0f * std::sin(2.0f * kPi * 2.4f * (t - 10.0f));
+            imu.accel_y = 4.0f * std::cos(2.0f * kPi * 2.4f * (t - 10.0f));
+            motion_ppg = 1100.0f * std::sin(2.0f * kPi * 2.4f * (t - 10.0f) - 0.3f);
+        }
+        const float ir_f = 95000.0f - 200.0f * arterialShape(phase) + motion_ppg + 25.0f * detNoise(n);
+        tr.pushSample(static_cast<uint32_t>(ir_f), imu);
+        if ((n + 1) % 25 == 0) {
+            const uint16_t est = tr.estimate(kRateHz);
+            const size_t sec = (n + 1) / 25;
+            if (sec >= 10 && sec <= 22 && est > 135) {
+                jumped_to_cadence = true;
+            }
+            final_bpm = est;
+        }
+    }
+    std::printf("  tracker jogging 144 spm -> final %u bpm\n", static_cast<unsigned>(final_bpm));
+    expect(!jumped_to_cadence, "does not jump to 144 spm jogging cadence");
+    expect(final_bpm >= 112 && final_bpm <= 135, "tracks rising HR during jogging");
+}
+
+void testTrackerLowAndHighRates()
+{
+    band::HrImuInput still{};
+    still.accel_z = 9.81f;
+    still.valid = true;
+
+    // Low resting HR = 52 bpm with strong 2nd harmonic at 104 bpm.
+    band::HrTracker low_tr;
+    float ph = 0.0f;
+    uint16_t low_est = 0;
+    for (size_t n = 0; n < 18 * 25; ++n) {
+        ph += (52.0f / 60.0f) / kRateHz;
+        const float ir_f = 98000.0f - 200.0f * arterialShape(ph) + 20.0f * detNoise(n);
+        low_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            low_est = low_tr.estimate(kRateHz);
+        }
+    }
+    expect(low_est >= 50 && low_est <= 54, "locks onto low 52 bpm without doubling to 104");
+
+    // High exercise HR = 165 bpm.
+    band::HrTracker high_tr;
+    ph = 0.0f;
+    uint16_t high_est = 0;
+    for (size_t n = 0; n < 18 * 25; ++n) {
+        ph += (165.0f / 60.0f) / kRateHz;
+        const float ir_f = 98000.0f - 220.0f * arterialShape(ph) + 20.0f * detNoise(n);
+        high_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            high_est = high_tr.estimate(kRateHz);
+        }
+    }
+    expect(high_est >= 162 && high_est <= 168, "locks onto high 165 bpm without halving");
+}
+
+void testTrackerReacquiresAndUsesMeasuredSps()
+{
+    band::HrImuInput still{};
+    still.accel_z = 9.81f;
+    still.valid = true;
+
+    // Bad 48 bpm artifact for first 8 s, then clean 102 bpm -> must re-lock.
+    band::HrTracker tr;
+    float ph = 0.0f;
+    uint16_t est = 0;
+    for (size_t n = 0; n < 28 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        ph += (102.0f / 60.0f) / kRateHz;
+        const float ir_f = t < 8.0f
+                               ? 98000.0f + 500.0f * std::sin(2.0f * kPi * (48.0f / 60.0f) * t)
+                               : 98000.0f - 180.0f * arterialShape(ph) + 15.0f * detNoise(n);
+        tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            est = tr.estimate(kRateHz);
+        }
+    }
+    expect(est >= 99 && est <= 105, "re-acquires true 102 bpm after bad initial lock");
+
+    // Non-nominal oscillator rate (26.2 Hz), true 100 bpm.
+    band::HrTracker sps_tr;
+    const float real_fs = 26.2f;
+    ph = 0.0f;
+    uint16_t sps_est = 0;
+    for (size_t n = 0; n < static_cast<size_t>(16.0f * real_fs); ++n) {
+        ph += (100.0f / 60.0f) / real_fs;
+        const float ir_f = 98000.0f - 180.0f * arterialShape(ph) + 15.0f * detNoise(n);
+        sps_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 26 == 0) {
+            sps_est = sps_tr.estimate(real_fs);
+        }
+    }
+    expect(sps_est >= 98 && sps_est <= 102, "measured sps compensates oscillator tolerance");
+}
+
+void testTrackerCoastsThenClearsOnDeadSignal()
+{
+    band::HrTracker tr;
+    band::HrImuInput no_imu{};
+    float ph = 0.0f;
+    for (size_t n = 0; n < 12 * 25; ++n) {
+        ph += (88.0f / 60.0f) / kRateHz;
+        const float ir_f = 98000.0f - 180.0f * arterialShape(ph);
+        tr.pushSample(static_cast<uint32_t>(ir_f), no_imu);
+        if ((n + 1) % 25 == 0) {
+            tr.estimate(kRateHz);
+        }
+    }
+    expect(tr.bpm() >= 86 && tr.bpm() <= 90, "locked at 88 bpm without IMU");
+
+    // 3 s of flat/dead signal -> should still coast at ~88 bpm.
+    for (size_t s = 0; s < 3; ++s) {
+        for (size_t n = 0; n < 25; ++n) {
+            tr.pushSample(98000u, no_imu);
+        }
+        tr.estimate(kRateHz);
+    }
+    expect(tr.bpm() >= 86 && tr.bpm() <= 90, "coasts through brief 3 s dropout");
+
+    // 25 more seconds of flat signal -> must clear rather than hold forever.
+    for (size_t s = 0; s < 25; ++s) {
+        for (size_t n = 0; n < 25; ++n) {
+            tr.pushSample(98000u, no_imu);
+        }
+        tr.estimate(kRateHz);
+    }
+    expect(tr.bpm() == 0, "clears BPM after prolonged loss of readable pulse");
+}
+
+void testTrackerIgnoresInanimateSurfaceNoise()
+{
+    // Band sitting face-down on a desk: high steady IR (~60,000) with tiny
+    // +/- 5 count ADC/ambient ripple (PI = 0.0%) must never false-lock.
+    band::HrTracker tr;
+    band::HrImuInput still{};
+    still.accel_z = 9.81f;
+    still.valid = true;
+    uint16_t max_bpm = 0;
+    for (size_t n = 0; n < 20 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        const float ripple = 4.0f * std::sin(2.0f * kPi * (168.0f / 60.0f) * t);
+        const float ir_f = 60040.0f + ripple + 3.0f * detNoise(n);
+        tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            const uint16_t bpm = tr.estimate(kRateHz);
+            if (bpm > max_bpm) max_bpm = bpm;
+        }
+    }
+    expect(max_bpm == 0, "inanimate surface ripple never false-locks a BPM");
+}
+
+void testTrackerWeakBicepAndRecoveryFrom50BpmTrap()
+{
+    // 1. Weak 0.08% bicep pulse at 86 bpm must not be rejected by the noise floor.
+    band::HrTracker weak_tr;
+    band::HrImuInput still{};
+    still.accel_z = 9.81f;
+    still.valid = true;
+    float ph = 0.0f;
+    uint16_t weak_est = 0;
+    for (size_t n = 0; n < 16 * 25; ++n) {
+        ph += (86.0f / 60.0f) / kRateHz;
+        const float ir_f = 95000.0f - 38.0f * arterialShape(ph) + 5.0f * detNoise(n);
+        weak_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            weak_est = weak_tr.estimate(kRateHz);
+        }
+    }
+    expect(weak_est >= 83 && weak_est <= 89, "weak 0.08% bicep pulse still locks cleanly");
+
+    // 2. Bad ~50 bpm lock at startup followed by true 98 bpm pulse + residual
+    //    50 bpm drift must NOT get trapped at 50 bpm by the 2x harmonic guard.
+    band::HrTracker trap_tr;
+    ph = 0.0f;
+    uint16_t trap_est = 0;
+    for (size_t n = 0; n < 24 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        ph += (98.0f / 60.0f) / kRateHz;
+        const float ir_f = t < 9.0f
+                               ? 95000.0f + 400.0f * std::sin(2.0f * kPi * (50.0f / 60.0f) * t)
+                               : 95000.0f - 120.0f * arterialShape(ph) +
+                                     45.0f * std::sin(2.0f * kPi * (50.0f / 60.0f) * t) +
+                                     10.0f * detNoise(n);
+        trap_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            trap_est = trap_tr.estimate(kRateHz);
+        }
+    }
+    expect(trap_est >= 95 && trap_est <= 101, "recovers from bad 50 bpm startup lock to 98 bpm");
+}
+
 }  // namespace
 
 int main()
@@ -299,6 +618,14 @@ int main()
     testTraceIgnoresNoiseAlone();
     testTraceBeatsPointUp();
     testTraceIntervalGoesStale();
+    testTrackerSubharmonicRejection();
+    testTrackerExerciseOnsetAndCurls();
+    testTrackerJoggingMotionCancellation();
+    testTrackerLowAndHighRates();
+    testTrackerReacquiresAndUsesMeasuredSps();
+    testTrackerCoastsThenClearsOnDeadSignal();
+    testTrackerIgnoresInanimateSurfaceNoise();
+    testTrackerWeakBicepAndRecoveryFrom50BpmTrap();
     if (failures == 0) {
         std::printf("ppg_signal_test: all passed\n");
     }
