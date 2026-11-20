@@ -114,6 +114,7 @@ inline constexpr uint8_t kUiListRows = 3;
 // spec's order.
 enum class UiAlert : uint8_t {
     None = 0,
+    HelpHandled,
     Assignment,
     AboveZone,
     LinkLost,
@@ -214,6 +215,7 @@ uint8_t uiTick(UiState &state, uint32_t now_ms, uint32_t sleep_timeout_ms);
 
 // External results, called by the app when the transport reports them.
 void uiRequestAcknowledged(UiState &state, uint32_t now_ms);
+void uiRequestHandled(UiState &state, uint32_t now_ms, uint32_t ttl_ms);
 void uiRequestFailed(UiState &state, uint32_t now_ms);
 
 // Alert producers. Raising the same alert refreshes its hold time; a lower

@@ -429,8 +429,8 @@ void testCategoryGateMapping()
     expect(repGateFor("farmers_carry", "carry") == RepGate::Off, "carry is not counted");
     expect(repGateFor("hamstring_stretch", "stretch") == RepGate::Off,
            "stretch is not counted");
-    expect(repGateFor("arm_rainbows", "mobility") == RepGate::Off,
-           "mobility is not counted");
+    expect(repGateFor("arm_rainbows", "mobility") == RepGate::Generic,
+           "mobility counts slow sweeps on the wide band");
     expect(repGateFor("Goblet Squat", "Squat_Lunge") == RepGate::LowerBody,
            "category match ignores case");
     expect(repGateFor("chest_press", "push_pull") == RepGate::UpperBody,
@@ -725,7 +725,8 @@ void testAssignedSquatCountsReps()
     expectIn(static_cast<float>(reps), 4.0f, 5.0f, "15 s of 3.2 s squats counts 4 reps");
     expect(agg.lastRepPeriodS() > 3.0f && agg.lastRepPeriodS() < 3.4f,
            "measured rep period is ~3.2 s");
-    expectIn(agg.lastRepAmplitudeG(), 0.28f, 0.42f, "rep amplitude is 2 x 0.18 g peak-to-peak");
+    expectIn(agg.lastRepAmplitude(), 50.0f, 100.0f,
+             "rep amplitude is ~78 cm vertical displacement");
     for (const auto &w : windows) {
         expect(w.reps_consistent, "clean squat reps agree at both thresholds");
     }
@@ -993,7 +994,7 @@ void testQualityAppearsAfterCalibration()
     band::ActivityWindow scored{};
     expect(lastQuality(windows, scored), "a later window carries quality");
     expect(agg.baseline().valid, "the baseline is captured by the third rep");
-    expectIn(agg.baseline().amp_g, 0.30f, 0.44f, "baseline amplitude is 2 x 0.18 g");
+    expectIn(agg.baseline().amp, 50.0f, 100.0f, "baseline amplitude is ~78 cm");
 }
 
 void testGoodRepsScoreHigh()
@@ -1064,8 +1065,10 @@ void testRestoredBaselineSkipsCalibration()
 {
     band::ActivityAggregator agg;
     agg.setAssignment("goblet_squat", "strength");
-    // What the application would load from NVS for a returning participant.
-    agg.setBaseline(band::QualityBaseline{0.36f, 0.0006f, true});
+    // What the application would load from NVS for a returning participant
+    // (vertical displacement in cm for a 0.18 g, 3.2 s squat).
+    agg.setBaseline(
+        band::QualityBaseline{63.0f, 0.0006f, band::MotionChannel::Vertical, true});
     Rng rng;
 
     uint32_t cursor = calibrate(agg, rng);
@@ -1096,6 +1099,131 @@ void testNoQualityWithoutAssignment()
         expect(!w.has_quality, "no assignment means no quality");
     }
     expect(!agg.baseline().valid, "no assignment means no baseline");
+}
+
+// Pure rotational movement (e.g. forearm curl or arm rainbow) rotating gravity
+// around an oblique body axis so nothing assumes strap alignment.
+band::ActivitySample makeRotSample(uint32_t t_ms, float angle_deg, float omega_dps)
+{
+    band::ActivitySample s{};
+    const float rad = angle_deg * (kPi / 180.0f);
+    // Rotating the body +rad around +Y moves world +Z gravity to [-sin, 0, cos]
+    // in the body frame (right-handed).
+    s.accel_m_s2[0] = -std::sin(rad) * kG;
+    s.accel_m_s2[1] = 0.0f;
+    s.accel_m_s2[2] = std::cos(rad) * kG;
+    s.gyro_dps[0] = 0.0f;
+    s.gyro_dps[1] = omega_dps;
+    s.gyro_dps[2] = 0.0f;
+    s.timestamp_ms = t_ms;
+    s.valid = true;
+    return s;
+}
+
+void testRotationalCurlsAndHalfRom()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("Bicep curls", "pull");
+    uint32_t t = 0;
+
+    // 5 s still lead-in.
+    for (int i = 0; i < 125; ++i) {
+        agg.onSample(makeRotSample(t, 0.0f, 0.0f));
+        t += kStepMs;
+    }
+
+    // 25 s of 120 deg peak-to-peak curls at 3.0 s period (~8.3 cycles).
+    std::vector<band::ActivityWindow> full_wins;
+    for (int i = 0; i <= 625; ++i) {
+        const float ts = static_cast<float>(i) * 0.04f;
+        const float ang = 60.0f * (1.0f - std::cos(2.0f * kPi * ts / 3.0f));
+        const float omg = 60.0f * (2.0f * kPi / 3.0f) * std::sin(2.0f * kPi * ts / 3.0f);
+        agg.onSample(makeRotSample(t, ang, omg));
+        t += kStepMs;
+        band::ActivityWindow w;
+        if (agg.takeWindow(w)) full_wins.push_back(w);
+    }
+    expect(agg.activeChannel() == band::MotionChannel::Rotational,
+           "bicep curls auto-select the rotational channel");
+    expectIn(static_cast<float>(totalReps(full_wins)), 7.0f, 9.0f,
+             "24 s of 3 s curls counts ~8 reps");
+    band::ActivityWindow full_q{};
+    expect(lastQuality(full_wins, full_q), "full curls produce quality");
+    expectIn(full_q.quality.rom, 0.85f, 1.0f, "full curls score high rom");
+    expectIn(full_q.quality.consistency, 0.80f, 1.0f, "steady curls score high consistency");
+
+    // 18 s of half-ROM (55 deg) curls -> rom must drop sharply!
+    std::vector<band::ActivityWindow> half_wins;
+    for (int i = 0; i < 450; ++i) {
+        const float ts = static_cast<float>(i) * 0.04f;
+        const float ang = 27.5f * (1.0f - std::cos(2.0f * kPi * ts / 3.0f));
+        const float omg = 27.5f * (2.0f * kPi / 3.0f) * std::sin(2.0f * kPi * ts / 3.0f);
+        agg.onSample(makeRotSample(t, ang, omg));
+        t += kStepMs;
+        band::ActivityWindow w;
+        if (agg.takeWindow(w)) half_wins.push_back(w);
+    }
+    band::ActivityWindow half_q{};
+    expect(lastQuality(half_wins, half_q), "half-ROM curls still produce quality");
+    expectIn(half_q.quality.rom, 0.0f, 0.25f, "half-ROM curls drop rom sharply");
+}
+
+void testMobilityArmRainbowsCountSlowSweeps()
+{
+    band::ActivityAggregator agg;
+    agg.setAssignment("Arm rainbows", "mobility");
+    uint32_t t = 0;
+    for (int i = 0; i < 125; ++i) {
+        agg.onSample(makeRotSample(t, 0.0f, 0.0f));
+        t += kStepMs;
+    }
+    // 25 s of slow 4.5 s, 180 deg arm rainbows (~5.5 cycles).
+    std::vector<band::ActivityWindow> wins;
+    for (int i = 0; i < 625; ++i) {
+        const float ts = static_cast<float>(i) * 0.04f;
+        const float ang = 90.0f * (1.0f - std::cos(2.0f * kPi * ts / 4.5f));
+        const float omg = 90.0f * (2.0f * kPi / 4.5f) * std::sin(2.0f * kPi * ts / 4.5f);
+        agg.onSample(makeRotSample(t, ang, omg));
+        t += kStepMs;
+        band::ActivityWindow w;
+        if (agg.takeWindow(w)) wins.push_back(w);
+    }
+    expectIn(static_cast<float>(totalReps(wins)), 4.0f, 6.0f,
+             "slow 4.5 s arm rainbows count ~5 reps on mobility category");
+}
+
+void testPostureBreakStopsHoldTimer()
+{
+    band::ActivityAggregator agg;
+    agg.setHrContact(true);
+    agg.setAssignment("Plank", "core", "hold");
+    uint32_t t = 0;
+
+    // 10 s solid horizontal plank hold -> earns ~10 s and high stability quality.
+    std::vector<band::ActivityWindow> hold_wins;
+    for (int i = 0; i < 251; ++i) {
+        agg.onSample(makeRotSample(t, 0.0f, 0.0f));
+        t += kStepMs;
+        band::ActivityWindow w;
+        if (agg.takeWindow(w)) hold_wins.push_back(w);
+    }
+    expectIn(totalTimed(hold_wins), 9.0f, 10.0f, "solid 10 s plank earns ~10 s");
+    expect(!hold_wins.empty() && hold_wins.back().has_quality &&
+               hold_wins.back().quality.consistency > 0.85f,
+           "steady plank reports high hold stability quality");
+
+    // Rotate 60 deg over 1 s (breaking plank posture) -> loses hold lock while moving.
+    std::vector<band::ActivityWindow> break_wins;
+    for (int i = 0; i < 125; ++i) {
+        const float ang = i < 25 ? static_cast<float>(i) * 2.4f : 60.0f;
+        const float omg = i < 25 ? 60.0f : 0.0f;
+        agg.onSample(makeRotSample(t, ang, omg));
+        t += kStepMs;
+        band::ActivityWindow w;
+        if (agg.takeWindow(w)) break_wins.push_back(w);
+    }
+    expect(!break_wins.empty() && break_wins.back().timed_s < 4.5f,
+           "breaking plank posture pauses hold accumulation during the transition");
 }
 
 }  // namespace
@@ -1144,6 +1272,9 @@ int main()
     testAmplitudeJitterLowersConsistency();
     testRestoredBaselineSkipsCalibration();
     testNoQualityWithoutAssignment();
+    testRotationalCurlsAndHalfRom();
+    testMobilityArmRainbowsCountSlowSweeps();
+    testPostureBreakStopsHoldTimer();
 
     if (failures == 0) {
         std::printf("activity_test: all checks passed\n");

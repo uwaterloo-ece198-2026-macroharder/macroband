@@ -1,4 +1,4 @@
-// Per-window accelerometer metrics (docs/ACTIVITY_SCORING.md §3-§7).
+// Per-window 6-axis IMU activity metrics (docs/ACTIVITY_SCORING.md, alg `q3`).
 // Pure C++: no ESP-IDF, no FreeRTOS, no heap. See test/activity_test.cpp.
 
 #include "core/activity.hpp"
@@ -10,30 +10,20 @@
 namespace band {
 namespace {
 
-// Gravity section: 2nd-order Butterworth low-pass at 0.08 Hz, fs = 25 Hz,
-// prewarped bilinear transform, Q = 1/sqrt(2). Slow enough that a 4 s
-// repetition (0.25 Hz) is not absorbed into "gravity" — at 0.3 Hz the section
-// is already 23 dB down, and the slowest rep this population produces is
-// around 0.17 Hz.
 struct Biquad {
     float b0, b1, b2, a1, a2;
 };
 
-constexpr Biquad kGravityLp{
-    0.0000996448f, 0.0001992895f, 0.0000996448f, -1.9715674247f, 0.9719660038f,
-};
-
-// Movement band-pass on the vertical channel: 0.15 Hz high-pass then 2.5 Hz
-// low-pass. The high-pass removes posture drift; the low-pass removes sensor
-// noise and the harmonics of arm swing. -0.3 dB at 0.3 Hz, -1.2 dB at 0.2 Hz.
+// Movement band-pass on the vertical acceleration channel: 0.15 Hz HP then
+// 2.5 Hz LP (2nd-order Butterworth, fs = 25 Hz). Removes residual posture
+// drift and high-frequency sensor noise while preserving 0.2-2.5 Hz motion
+// and 3.5 Hz jerk cues.
 constexpr Biquad kMovHp{0.9736948117f, -1.9473896234f, 0.9736948117f, -1.9466975408f,
                         0.9480817061f};
 constexpr Biquad kMovLp{0.0674552739f, 0.1349105478f, 0.0674552739f, -1.1429805025f,
                         0.4128015981f};
 
-// Transposed direct form II. The 0.08 Hz section's poles sit at r ~ 0.986,
-// which is well-conditioned at 25 Hz in float.
-inline float step(const Biquad& c, float x, float& z1, float& z2)
+inline float stepBiquad(const Biquad &c, float x, float &z1, float &z2)
 {
     const float y = c.b0 * x + z1;
     z1 = c.b1 * x - c.a1 * y + z2;
@@ -41,64 +31,68 @@ inline float step(const Biquad& c, float x, float& z1, float& z2)
     return y;
 }
 
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kDegToRad = kPi / 180.0f;
+constexpr float kRadToDeg = 180.0f / kPi;
 constexpr float kStandardGravity = 9.80665f;
 
-// ENMO quiet-baseline deadband. scorer.rs treats intensity < 0.05 as idle, so
-// the scale has to put standing still at ~0 and a real movement well above it;
-// a normal bicep squat measures ENMO ~0.055 g in a window (ACTIVITY_SCORING §4).
+// 6-axis complementary gravity tracker gain (rad/s, ~0.24 Hz crossover).
+constexpr float kGravityKp = 1.5f;
+
+// ENMO quiet-baseline deadband and intensity span (§4.1).
 constexpr float kQuietDefaultG = 0.010f;
-constexpr float kQuietMinG = 0.002f;  // a suspiciously dead band is not a baseline
+constexpr float kQuietMinG = 0.002f;
 constexpr float kQuietMaxG = 0.020f;
 constexpr float kIntensitySpanG = 0.12f;
 
-// "Meaningful movement" floor for the active fraction. This is deliberately not
-// an ENMO test: ENMO rectifies, so it is zero for the whole negative half of
-// every cycle and a continuous squat set would read ~0.44 active. The
-// gravity-removed magnitude stays above this floor for most of a rep (~0.82).
+// Adaptive quiet floor for active_fraction / carry (§4.2).
 constexpr float kActiveFloorG = 0.015f;
 constexpr float kActiveFloorMaxG = 0.05f;
 constexpr float kQuietEnmoG = 0.02f;
 constexpr float kFloorAlpha = 0.02f;
 constexpr uint32_t kFloorBootstrapSamples = 40;
-
-// A band lying on a table does not rotate. 10 deg/s is above strap settle and
-// breathing artifacts, below any deliberate arm movement.
 constexpr float kStillGyroDps = 10.0f;
 
-// Rep detection (§5.1). Threshold = half the running envelope of |m|: about a
-// third of the peak for a sinusoidal rep, deep enough to reject noise and
-// shallow enough not to clip the amplitude estimate.
-constexpr float kRepThresholdRatio = 0.5f;
-constexpr float kRepFloorG = 0.02f;
-constexpr float kRepEnvelopeAlpha = 0.05f;
+// Dual-channel turnaround rep detection (`q3`):
+//   - Rotational: 3D gyro principal angle (degrees). 30 deg rejects casual
+//     fidgeting while cleanly catching curls (110-155 deg), rows (30-45 deg),
+//     raises/flys (60-130 deg), and arm rainbows (175-250 deg).
+//   - Vertical: 6-axis world-vertical displacement (cm). 8 cm rejects fidgets
+//     (<4 cm) while catching fast upper-body presses/curls (10-35 cm), rows
+//     (20-35 cm), and squats (55-75 cm).
+constexpr float kRotMinAmpDeg = 30.0f;
+constexpr float kVertMinAmpCm = 8.0f;
+constexpr float kRotNormScale = 30.0f;   // 1.0 normalized unit for auto-selection
+constexpr float kVertNormScale = 15.0f;
+constexpr float kConfidenceRatio = 1.6f; // secondary counter min_amp multiple
 constexpr float kRepMinDurationS = 0.40f;
-// Second counter runs at this multiple of the threshold; disagreeing counts
-// mean the "reps" are not stable under the choice of threshold (§5.4).
-constexpr float kConfidenceRatio = 1.6f;
+constexpr uint32_t kEndOfSetPauseMs = 450;
 
 // Period bands (§5.3), in seconds.
 constexpr float kLowerBodyMinS = 1.2f;
 constexpr float kLowerBodyMaxS = 6.0f;
-constexpr float kUpperBodyMinS = 0.8f;
-constexpr float kUpperBodyMaxS = 5.0f;
-constexpr float kGenericMinS = 0.8f;
-constexpr float kGenericMaxS = 6.0f;
+constexpr float kUpperBodyMinS = 0.7f;
+constexpr float kUpperBodyMaxS = 6.0f;
+constexpr float kGenericMinS = 0.7f;
+constexpr float kGenericMaxS = 8.0f;  // accommodates slow 4-7 s mobility sweeps
 
-// Quality (§6). One rep sample buffer holds the longest accepted rep with
-// slack: 6.4 s at 25 Hz.
-constexpr uint32_t kWavePoints = 40;
-constexpr uint32_t kSegmentCapacity = 160;
+// Posture-aware Hold thresholds (§5.5 / `q3`).
+constexpr float kHoldStillLinG = 0.07f;
+constexpr float kHoldStillGyroDps = 20.0f;
+constexpr float kHoldBreakGyroDps = 35.0f;
+constexpr float kHoldMaxTiltDeg = 18.0f;
+constexpr float kHoldLockSec = 1.0f;
+
+// Quality (§6).
 constexpr uint32_t kQualityMinReps = 3;
-constexpr float kSatKnee = 0.5f;         // sat(u) hits 0 at 50% of baseline
-constexpr float kVariabilityCap = 0.35f; // variability that scores 0
+constexpr float kSatKnee = 0.5f;
+constexpr float kVariabilityCap = 0.40f;
+constexpr float kShapeCap = 0.25f;
 constexpr float kSmoothnessFloor = 0.02f;
-constexpr float kBaselineAlpha = 0.05f;  // raise-only EMA at window close
+constexpr float kBaselineAlpha = 0.05f;
 constexpr uint32_t kCalibrationReps = 3;
 constexpr uint32_t kQualityBufferMs = 20000;
 
-// A window is only published when it holds at least this share of the nominal
-// sample count; after a stall (Wi-Fi association, I2C retries) the summary
-// would be computed from a handful of samples.
 constexpr uint32_t kNominalSampleHz = 25;
 constexpr uint32_t kMinCoveragePercent = 50;
 
@@ -107,8 +101,6 @@ inline float clamp01(float v)
     return std::clamp(v, 0.0f, 1.0f);
 }
 
-// Maps "relative to the personal baseline" to 0..1: at the baseline it is 1,
-// at half the baseline it is 0.
 inline float sat(float u)
 {
     return std::clamp((u - kSatKnee) / (1.0f - kSatKnee), 0.0f, 1.0f);
@@ -119,8 +111,6 @@ inline char lowerAscii(char c)
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
 
-// Case-insensitive substring test. Exercise names arrive from the server as
-// free text, so matching is on tokens ("squat", "row") rather than exact names.
 bool icontains(const char *haystack, const char *needle)
 {
     if (haystack == nullptr || needle == nullptr) {
@@ -140,7 +130,22 @@ bool icontains(const char *haystack, const char *needle)
     return false;
 }
 
-// Sorts in place, so callers pass a scratch copy.
+bool iequals(const char *a, const char *b)
+{
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (lowerAscii(*a) != lowerAscii(*b)) {
+            return false;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+// Sorts in place; callers pass a scratch copy.
 float medianOf(float *v, uint32_t n)
 {
     if (n == 0) {
@@ -158,21 +163,27 @@ float medianOf(float *v, uint32_t n)
     return (n % 2u == 0u) ? 0.5f * (v[n / 2u - 1u] + v[n / 2u]) : v[n / 2u];
 }
 
-// 75th percentile by linear interpolation: the baseline should sit near a good
-// rep, not at the median, so half the reps do not score below 1.0 by design.
-float percentile75(float *v, uint32_t n)
+// Normalized MAD / median (1.4826 * MAD / median). Agrees with std/mean on
+// normal scatter while ignoring a lone Rep-1 stance-setup outlier when n >= 4.
+float robustCv(const float *vals, uint32_t n)
 {
-    if (n == 0) {
+    if (n < 2) {
         return 0.0f;
     }
-    medianOf(v, n);  // sorts
-    if (n == 1) {
-        return v[0];
+    float tmp[6]{};
+    const uint32_t count = std::min<uint32_t>(n, 6u);
+    for (uint32_t i = 0; i < count; ++i) {
+        tmp[i] = vals[i];
     }
-    const float index = 0.75f * static_cast<float>(n - 1);
-    const uint32_t lo = static_cast<uint32_t>(index);
-    const uint32_t hi = std::min(lo + 1u, n - 1u);
-    return v[lo] + (v[hi] - v[lo]) * (index - static_cast<float>(lo));
+    const float med = medianOf(tmp, count);
+    if (med <= 1e-4f) {
+        return 0.0f;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        tmp[i] = std::fabs(vals[i] - med);
+    }
+    const float mad = medianOf(tmp, count);
+    return 1.4826f * mad / med;
 }
 
 void resampleTo(const float *src, uint32_t n, float *dst, uint32_t points)
@@ -198,8 +209,39 @@ void resampleTo(const float *src, uint32_t n, float *dst, uint32_t points)
     }
 }
 
-// Pearson correlation of two equal-length waveforms. Returns 0 for a flat
-// signal, which scores as "no shape match" rather than as perfect agreement.
+void normalizeWave(const float *src, uint32_t n, float *dst, uint32_t points)
+{
+    resampleTo(src, n, dst, points);
+    float mean = 0.0f;
+    for (uint32_t k = 0; k < points; ++k) {
+        mean += dst[k];
+    }
+    mean /= static_cast<float>(points);
+    float half = 0.0f;
+    for (uint32_t k = 0; k < points; ++k) {
+        half = std::max(half, std::fabs(dst[k] - mean));
+    }
+    if (half < 1e-6f) {
+        half = 1.0f;
+    }
+    for (uint32_t k = 0; k < points; ++k) {
+        dst[k] = (dst[k] - mean) / half;
+    }
+}
+
+float curvatureOf(const float *wave, uint32_t points)
+{
+    if (points < 3) {
+        return 0.0f;
+    }
+    float c = 0.0f;
+    for (uint32_t k = 1; k + 1 < points; ++k) {
+        const float d = wave[k + 1] - 2.0f * wave[k] + wave[k - 1];
+        c += d * d;
+    }
+    return c / static_cast<float>(points - 2);
+}
+
 float correlation(const float *a, const float *b, uint32_t n)
 {
     float mean_a = 0.0f;
@@ -224,34 +266,12 @@ float correlation(const float *a, const float *b, uint32_t n)
     return den > 1e-9f ? num / den : 0.0f;
 }
 
-}  // namespace
-
-namespace {
-
-// Exact, case-insensitive match. Categories and tracking modes come from fixed
-// dashboard dropdowns, so a substring test would only add false matches.
-bool iequals(const char *a, const char *b)
-{
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    while (*a != '\0' && *b != '\0') {
-        if (lowerAscii(*a) != lowerAscii(*b)) {
-            return false;
-        }
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 enum class CategoryGate : uint8_t { Unknown, Counted, NotCounted };
 
-// The clinic's functional categories (Sample Exercises and Categories). The
-// category, not the free-text name, decides how a movement is measured.
-// Hinge uses the wide band because kettlebell swings run near 1 s per rep,
-// which the lower-body band (1.2 s minimum) would reject.
-CategoryGate gateForCategory(const char *category, RepGate& gate)
+// Clinic functional categories: Mobility joins Hinge and Core in Generic
+// (0.7-8.0 s) so arm rainbows, wall angels, thoracic rotations, and airplanes
+// track reps and angular ROM automatically via the rotational channel.
+CategoryGate gateForCategory(const char *category, RepGate &gate)
 {
     if (iequals(category, "squat_lunge")) {
         gate = RepGate::LowerBody;
@@ -261,30 +281,25 @@ CategoryGate gateForCategory(const char *category, RepGate& gate)
         gate = RepGate::UpperBody;
         return CategoryGate::Counted;
     }
-    if (iequals(category, "hinge") || iequals(category, "core")) {
+    if (iequals(category, "hinge") || iequals(category, "core") ||
+        iequals(category, "mobility")) {
         gate = RepGate::Generic;
         return CategoryGate::Counted;
     }
-    if (iequals(category, "carry") || iequals(category, "stretch") ||
-        iequals(category, "mobility")) {
+    if (iequals(category, "carry") || iequals(category, "stretch")) {
         gate = RepGate::Off;
         return CategoryGate::NotCounted;
     }
     return CategoryGate::Unknown;
 }
 
-// The pre-category rule, kept for assignments without a clinic category
-// (missing, or the older block-style values such as `strength`).
 RepGate legacyGateFor(const char *exercise, const char *category)
 {
-    // Endurance/cardio blocks are prescribed in minutes, not repetitions.
     if (icontains(category, "endurance") || icontains(category, "cardio") ||
         icontains(category, "warmup") || icontains(category, "cooldown") ||
-        icontains(category, "mobility") || icontains(category, "balance")) {
+        icontains(category, "balance")) {
         return RepGate::Off;
     }
-    // Leg presses are lower body even though they contain "press", so the
-    // lower-body tokens are tested first.
     if (icontains(exercise, "squat") || icontains(exercise, "lunge") ||
         icontains(exercise, "stand") || icontains(exercise, "step") ||
         icontains(exercise, "leg") || icontains(exercise, "chair") ||
@@ -314,17 +329,12 @@ RepGate repGateFor(const char *exercise, const char *category, const char *track
     const bool tracking_set = tracking != nullptr && tracking[0] != '\0';
     if (tracking_set) {
         if (iequals(tracking, "reps")) {
-            // The instructor asked for a count. A counted category keeps its
-            // band; anything else falls back to the name, and never to Off,
-            // because an explicit "reps" outranks a category veto.
             if (kind == CategoryGate::Counted) {
                 return category_gate;
             }
             const RepGate legacy = legacyGateFor(exercise, nullptr);
             return legacy == RepGate::Off ? RepGate::Generic : legacy;
         }
-        // hold, timed, none, and any mode this firmware does not know yet:
-        // never guess a rep count for them (ACTIVITY_SCORING §1, rule 2).
         return RepGate::Off;
     }
 
@@ -362,13 +372,43 @@ TimedMode timedModeFor(const char *exercise, const char *category, const char *t
     return TimedMode::None;
 }
 
+void ActivityAggregator::resetChannel(ChannelTracker &ch, bool keep_baseline)
+{
+    const QualityBaseline saved = ch.baseline;
+    ch = ChannelTracker{};
+    if (keep_baseline) {
+        ch.baseline = saved;
+    }
+}
+
 void ActivityAggregator::reset(uint32_t now_ms)
 {
-    g_z1_[0] = g_z1_[1] = g_z1_[2] = 0.0f;
-    g_z2_[0] = g_z2_[1] = g_z2_[2] = 0.0f;
+    gb_[0] = 0.0f;
+    gb_[1] = 0.0f;
+    gb_[2] = 1.0f;
+    g_mag_ = 1.0f;
+    last_sample_ms_ = 0;
+    primed_ = false;
+
     mov_hp_z1_ = mov_hp_z2_ = 0.0f;
     mov_lp_z1_ = mov_lp_z2_ = 0.0f;
-    primed_ = false;
+    vel_v_ = 0.0f;
+    vel_dc_ = 0.0f;
+    disp_v_ = 0.0f;
+
+    for (int k = 0; k < 3; ++k) {
+        theta_[k] = 0.0f;
+        theta_lp_[k] = 0.0f;
+        for (int j = 0; j < 3; ++j) {
+            cov_g_[k][j] = 0.0f;
+        }
+    }
+    gyro_lp_z1_ = gyro_lp_z2_ = 0.0f;
+    u_g_[0] = 0.57735f;
+    u_g_[1] = 0.57735f;
+    u_g_[2] = 0.57735f;
+    env_rot_ = 0.0f;
+    env_vert_ = 0.0f;
 
     window_start_ms_ = now_ms;
     window_samples_ = 0;
@@ -377,15 +417,18 @@ void ActivityAggregator::reset(uint32_t now_ms)
     max_gyro_dps_ = 0.0f;
     timed_samples_ = 0;
 
-    env_abs_ = 0.0f;
-    env_init_ = false;
-    primary_ = RepTracker{};
-    secondary_ = RepTracker{};
-    last_rep_amp_g_ = 0.0f;
-    last_rep_period_s_ = 0.0f;
+    hold_locked_ = false;
+    hold_still_s_ = 0.0f;
+    hold_still_samples_ = 0;
+    hold_win_samples_ = 0;
+    hold_tilt_sum_ = 0.0f;
+    hold_tilt_max_ = 0.0f;
+    hold_gyro_sum_ = 0.0f;
 
-    rep_fill_ = 0;
-    seg_len_ = 0;
+    resetChannel(rot_ch_, true);
+    resetChannel(vert_ch_, true);
+    last_rep_amp_ = 0.0f;
+    last_rep_period_s_ = 0.0f;
 
     pending_ = ActivityWindow{};
     have_pending_ = false;
@@ -396,63 +439,96 @@ void ActivityAggregator::setAssignment(const char *exercise, const char *categor
 {
     gate_ = repGateFor(exercise, category, tracking);
     timed_ = timedModeFor(exercise, category, tracking);
-    // Seconds measured under the old assignment belong to it, not this one.
     timed_samples_ = 0;
     total_reps_ = 0;
     total_timed_s_ = 0.0f;
+
     switch (gate_) {
     case RepGate::LowerBody:
         band_min_s_ = kLowerBodyMinS;
         band_max_s_ = kLowerBodyMaxS;
+        active_chan_ = MotionChannel::Vertical;
         break;
     case RepGate::UpperBody:
         band_min_s_ = kUpperBodyMinS;
         band_max_s_ = kUpperBodyMaxS;
+        active_chan_ = MotionChannel::Rotational;
         break;
     case RepGate::Generic:
         band_min_s_ = kGenericMinS;
         band_max_s_ = kGenericMaxS;
+        active_chan_ = MotionChannel::Rotational;
         break;
     case RepGate::Off:
     default:
         band_min_s_ = 0.0f;
         band_max_s_ = 0.0f;
+        active_chan_ = MotionChannel::Rotational;
         break;
     }
 
-    // Restart detection: a half-rep from the previous movement must not count
-    // towards the new one. Counts already in the open window are dropped with
-    // it, which is the honest reading of "this window belongs to the new set".
-    primary_ = RepTracker{};
-    secondary_ = RepTracker{};
-    last_rep_amp_g_ = 0.0f;
+    // Reset channel-selection envelopes & PCA so a new exercise learns fresh.
+    for (int k = 0; k < 3; ++k) {
+        theta_[k] = 0.0f;
+        theta_lp_[k] = 0.0f;
+        for (int j = 0; j < 3; ++j) {
+            cov_g_[k][j] = 0.0f;
+        }
+    }
+    vel_v_ = 0.0f;
+    vel_dc_ = 0.0f;
+    disp_v_ = 0.0f;
+    env_rot_ = 0.0f;
+    env_vert_ = 0.0f;
+
+    hold_locked_ = false;
+    hold_still_s_ = 0.0f;
+    hold_still_samples_ = 0;
+    hold_win_samples_ = 0;
+    hold_tilt_sum_ = 0.0f;
+    hold_tilt_max_ = 0.0f;
+    hold_gyro_sum_ = 0.0f;
+
+    resetChannel(rot_ch_, false);
+    resetChannel(vert_ch_, false);
+    last_rep_amp_ = 0.0f;
     last_rep_period_s_ = 0.0f;
 
-    // Quality is per exercise: the old baseline and the old calibration reps
-    // say nothing about this movement. The application restores a stored
-    // baseline with setBaseline() if this participant has done the exercise
-    // before.
-    rep_fill_ = 0;
-    seg_len_ = 0;
-    baseline_ = QualityBaseline{};
-    calibration_reps_ = 0;
-
-    // Drop any unconsumed pending window from the old exercise so stale reps
-    // or quality cannot be attributed to the new set; keep the open window's
-    // intensity/worn accumulators so the current 5 s window still closes on time.
     pending_ = ActivityWindow{};
     have_pending_ = false;
 }
 
 QualityBaseline ActivityAggregator::baseline() const
 {
-    return baseline_;
+    const ChannelTracker &ch = (active_chan_ == MotionChannel::Vertical) ? vert_ch_ : rot_ch_;
+    return ch.baseline;
 }
 
 void ActivityAggregator::setBaseline(const QualityBaseline &baseline)
 {
-    baseline_ = baseline;
-    calibration_reps_ = 0;
+    if (!baseline.valid || baseline.amp <= 0.0f) {
+        rot_ch_.baseline = QualityBaseline{};
+        rot_ch_.calib_count = 0;
+        vert_ch_.baseline = QualityBaseline{};
+        vert_ch_.calib_count = 0;
+        return;
+    }
+    if (baseline.channel == MotionChannel::Rotational) {
+        rot_ch_.baseline = baseline;
+        rot_ch_.calib_count = 0;
+        rot_ch_.outlier_checked = true;
+    } else if (baseline.channel == MotionChannel::Vertical) {
+        vert_ch_.baseline = baseline;
+        vert_ch_.calib_count = 0;
+        vert_ch_.outlier_checked = true;
+    } else {
+        // Legacy/unspecified channel: attach to the currently active channel.
+        ChannelTracker &ch = (active_chan_ == MotionChannel::Vertical) ? vert_ch_ : rot_ch_;
+        ch.baseline = baseline;
+        ch.baseline.channel = active_chan_;
+        ch.calib_count = 0;
+        ch.outlier_checked = true;
+    }
 }
 
 void ActivityAggregator::setHrContact(bool contact)
@@ -477,22 +553,75 @@ void ActivityAggregator::onSample(const ActivitySample &sample)
         sample.accel_m_s2[1] / kStandardGravity,
         sample.accel_m_s2[2] / kStandardGravity,
     };
+    const float g_dps[3] = {
+        sample.gyro_dps[0],
+        sample.gyro_dps[1],
+        sample.gyro_dps[2],
+    };
+    const float a_norm = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    const float gyro_mag = std::sqrt(g_dps[0] * g_dps[0] + g_dps[1] * g_dps[1] + g_dps[2] * g_dps[2]);
 
+    float dt = 0.04f;
     if (!primed_) {
-        // Start the gravity estimate at steady state for the first sample
-        // (z1 = x(1 - b0), z2 = x(b2 - a2), which holds because the section has
-        // unity DC gain). Running the section warm instead is not good enough:
-        // 200 samples leaves a ~2 % residual, which on a 1 g gravity vector is
-        // a 0.02 g offset — larger than the active floor, so a still band would
-        // read as moving for the whole first window.
-        for (int axis = 0; axis < 3; ++axis) {
-            g_z1_[axis] = a[axis] * (1.0f - kGravityLp.b0);
-            g_z2_[axis] = a[axis] * (kGravityLp.b2 - kGravityLp.a2);
+        if (a_norm > 0.05f) {
+            gb_[0] = a[0] / a_norm;
+            gb_[1] = a[1] / a_norm;
+            gb_[2] = a[2] / a_norm;
+            g_mag_ = (a_norm >= 0.90f && a_norm <= 1.10f) ? a_norm : 1.0f;
+        } else {
+            gb_[0] = 0.0f;
+            gb_[1] = 0.0f;
+            gb_[2] = 1.0f;
+            g_mag_ = 1.0f;
+        }
+        last_sample_ms_ = sample.timestamp_ms;
+    } else {
+        const int32_t dt_ms = static_cast<int32_t>(sample.timestamp_ms - last_sample_ms_);
+        if (dt_ms > 0) {
+            dt = std::clamp(static_cast<float>(dt_ms) / 1000.0f, 0.005f, 0.20f);
+        }
+        last_sample_ms_ = sample.timestamp_ms;
+
+        // 1. Propagate body-frame gravity vector by -omega x g_b.
+        const float wx = g_dps[0] * kDegToRad;
+        const float wy = g_dps[1] * kDegToRad;
+        const float wz = g_dps[2] * kDegToRad;
+        const float dgx = -(wy * gb_[2] - wz * gb_[1]);
+        const float dgy = -(wz * gb_[0] - wx * gb_[2]);
+        const float dgz = -(wx * gb_[1] - wy * gb_[0]);
+        gb_[0] += dgx * dt;
+        gb_[1] += dgy * dt;
+        gb_[2] += dgz * dt;
+        const float gn = std::sqrt(gb_[0] * gb_[0] + gb_[1] * gb_[1] + gb_[2] * gb_[2]);
+        if (gn > 1e-6f) {
+            gb_[0] /= gn;
+            gb_[1] /= gn;
+            gb_[2] /= gn;
+        }
+
+        // 2. Soft accelerometer correction (down-weighted during strong linear motion).
+        if (a_norm > 0.65f && a_norm < 1.45f) {
+            const float w_acc = std::max(0.15f, 1.0f - 2.0f * std::fabs(a_norm - g_mag_));
+            const float alpha = std::min(0.5f, kGravityKp * w_acc * dt);
+            gb_[0] += alpha * (a[0] / a_norm - gb_[0]);
+            gb_[1] += alpha * (a[1] / a_norm - gb_[1]);
+            gb_[2] += alpha * (a[2] / a_norm - gb_[2]);
+            const float gn2 = std::sqrt(gb_[0] * gb_[0] + gb_[1] * gb_[1] + gb_[2] * gb_[2]);
+            if (gn2 > 1e-6f) {
+                gb_[0] /= gn2;
+                gb_[1] /= gn2;
+                gb_[2] /= gn2;
+            }
+        }
+
+        // 3. Track resting 1g sensor scale offset so vertical integration never drifts.
+        if (gyro_mag < 20.0f && a_norm >= 0.90f && a_norm <= 1.10f) {
+            g_mag_ += 0.02f * (a_norm - g_mag_);
         }
     }
 
-    // Close on the boundary before accumulating, so a sample lands in exactly
-    // one window: the one it falls in, never the one it closes.
+    // Close on window boundary before accumulating so every sample lands in
+    // exactly one window.
     if (window_samples_ > 0 && sample.timestamp_ms - window_start_ms_ >= window_ms_) {
         (void)closeWindow(sample.timestamp_ms);
         window_start_ms_ = sample.timestamp_ms;
@@ -501,57 +630,47 @@ void ActivityAggregator::onSample(const ActivitySample &sample)
         active_samples_ = 0;
         max_gyro_dps_ = 0.0f;
         timed_samples_ = 0;
-        primary_.count = 0;
-        secondary_.count = 0;
+        hold_win_samples_ = 0;
+        hold_tilt_sum_ = 0.0f;
+        hold_tilt_max_ = 0.0f;
+        hold_gyro_sum_ = 0.0f;
+        rot_ch_.window_count = 0;
+        rot_ch_.sec_window_count = 0;
+        vert_ch_.window_count = 0;
+        vert_ch_.sec_window_count = 0;
     }
     if (window_samples_ == 0) {
         window_start_ms_ = sample.timestamp_ms;
     }
 
-    float gravity[3] = {};
-    float linear[3] = {};
-    float linear_sq = 0.0f;
-    for (int axis = 0; axis < 3; ++axis) {
-        gravity[axis] = step(kGravityLp, a[axis], g_z1_[axis], g_z2_[axis]);
-        linear[axis] = a[axis] - gravity[axis];
-        linear_sq += linear[axis] * linear[axis];
-    }
-
-    const float norm = std::sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-    const float enmo = std::max(0.0f, norm - 1.0f);
-    const float linear_mag = std::sqrt(linear_sq);
-
-    // Vertical translation, orientation-free: project the motion onto the
-    // gravity direction. This is what makes a squat work without knowing how
-    // the strap is rotated.
-    const float gnorm = std::sqrt(gravity[0] * gravity[0] + gravity[1] * gravity[1] +
-                                  gravity[2] * gravity[2]);
-    const float vertical =
-        gnorm > 0.05f
-            ? (linear[0] * gravity[0] + linear[1] * gravity[1] + linear[2] * gravity[2]) / gnorm
-            : 0.0f;
+    const float lin[3] = {
+        a[0] - g_mag_ * gb_[0],
+        a[1] - g_mag_ * gb_[1],
+        a[2] - g_mag_ * gb_[2],
+    };
+    const float lin_mag = std::sqrt(lin[0] * lin[0] + lin[1] * lin[1] + lin[2] * lin[2]);
+    // Standard GGIR ENMO: Euclidean Norm Minus One g (ACTIVITY_SCORING §4.1).
+    const float enmo = std::max(0.0f, a_norm - 1.0f);
+    const float a_vert_raw = (a[0] * gb_[0] + a[1] * gb_[1] + a[2] * gb_[2]) - g_mag_;
 
     if (!primed_) {
-        // A high-pass has zero output for a constant input, and the low-pass
-        // then sees zero: z1 = -b0 x, z2 = b2 x.
-        mov_hp_z1_ = -kMovHp.b0 * vertical;
-        mov_hp_z2_ = kMovHp.b2 * vertical;
+        mov_hp_z1_ = -kMovHp.b0 * a_vert_raw;
+        mov_hp_z2_ = kMovHp.b2 * a_vert_raw;
         mov_lp_z1_ = 0.0f;
         mov_lp_z2_ = 0.0f;
         primed_ = true;
     }
 
-    const float band = step(kMovHp, vertical, mov_hp_z1_, mov_hp_z2_);
-    const float m = step(kMovLp, band, mov_lp_z1_, mov_lp_z2_);
+    const float a_vert_hp = stepBiquad(kMovHp, a_vert_raw, mov_hp_z1_, mov_hp_z2_);
+    const float a_vert = stepBiquad(kMovLp, a_vert_hp, mov_lp_z1_, mov_lp_z2_);
 
-    // Quiet-floor tracking: only quiet samples move the estimate, so a set in
-    // progress cannot inflate the threshold it is then measured against.
+    // Quiet-floor tracking for active_fraction and Carry timed mode.
     if (enmo < kQuietEnmoG) {
         if (floor_samples_ < kFloorBootstrapSamples) {
             ++floor_samples_;
-            lin_floor_ += (linear_mag - lin_floor_) / static_cast<float>(floor_samples_);
+            lin_floor_ += (lin_mag - lin_floor_) / static_cast<float>(floor_samples_);
         } else {
-            lin_floor_ += kFloorAlpha * (linear_mag - lin_floor_);
+            lin_floor_ += kFloorAlpha * (lin_mag - lin_floor_);
         }
         floor_init_ = true;
     }
@@ -560,204 +679,498 @@ void ActivityAggregator::onSample(const ActivitySample &sample)
                     : kActiveFloorG;
 
     sum_enmo_ += enmo;
-    const bool moving = linear_mag > active_floor;
+    const bool moving = lin_mag > active_floor;
     if (moving) {
         ++active_samples_;
     }
-    // A hold is the absence of motion; a carry is its presence. The same
-    // adaptive floor decides both, so a shaky strap does not eat hold time.
-    if ((timed_ == TimedMode::Hold && !moving) || (timed_ == TimedMode::Timed && moving)) {
-        ++timed_samples_;
+    max_gyro_dps_ = std::max(max_gyro_dps_, gyro_mag);
+
+    // Hold / Timed accounting (`q3` posture-locked Hold).
+    if (timed_ == TimedMode::Timed) {
+        if (moving) {
+            ++timed_samples_;
+        }
+    } else if (timed_ == TimedMode::Hold) {
+        const float hold_lin_cap = std::max(active_floor, kHoldStillLinG);
+        const bool is_still = (lin_mag <= hold_lin_cap) && (gyro_mag <= kHoldStillGyroDps);
+        if (!hold_locked_) {
+            if (is_still) {
+                hold_still_s_ += dt;
+                ++hold_still_samples_;
+                if (hold_still_s_ >= kHoldLockSec) {
+                    hold_locked_ = true;
+                    hold_ref_[0] = gb_[0];
+                    hold_ref_[1] = gb_[1];
+                    hold_ref_[2] = gb_[2];
+                    // Credit the settle samples that fell inside this window.
+                    const uint32_t credit = std::min(hold_still_samples_, window_samples_ + 1u);
+                    timed_samples_ = std::min(window_samples_ + 1u, timed_samples_ + credit);
+                    hold_win_samples_ += credit;
+                }
+            } else {
+                hold_still_s_ = 0.0f;
+                hold_still_samples_ = 0;
+            }
+        } else {
+            const float dot = std::clamp(
+                gb_[0] * hold_ref_[0] + gb_[1] * hold_ref_[1] + gb_[2] * hold_ref_[2],
+                -1.0f, 1.0f);
+            const float tilt_deg = std::acos(dot) * kRadToDeg;
+            if (is_still && tilt_deg <= kHoldMaxTiltDeg) {
+                ++timed_samples_;
+                ++hold_win_samples_;
+                hold_tilt_sum_ += tilt_deg;
+                hold_tilt_max_ = std::max(hold_tilt_max_, tilt_deg);
+                hold_gyro_sum_ += gyro_mag;
+                // Gentle posture settle tracking (tau ~ 20 s).
+                hold_ref_[0] += 0.002f * (gb_[0] - hold_ref_[0]);
+                hold_ref_[1] += 0.002f * (gb_[1] - hold_ref_[1]);
+                hold_ref_[2] += 0.002f * (gb_[2] - hold_ref_[2]);
+                const float rn = std::sqrt(hold_ref_[0] * hold_ref_[0] +
+                                           hold_ref_[1] * hold_ref_[1] +
+                                           hold_ref_[2] * hold_ref_[2]);
+                if (rn > 1e-6f) {
+                    hold_ref_[0] /= rn;
+                    hold_ref_[1] /= rn;
+                    hold_ref_[2] /= rn;
+                }
+            } else if (tilt_deg > kHoldMaxTiltDeg || gyro_mag > kHoldBreakGyroDps) {
+                hold_locked_ = false;
+                hold_still_s_ = 0.0f;
+                hold_still_samples_ = 0;
+            }
+        }
     }
 
-    const float gx = sample.gyro_dps[0];
-    const float gy = sample.gyro_dps[1];
-    const float gz = sample.gyro_dps[2];
-    max_gyro_dps_ = std::max(max_gyro_dps_, std::sqrt(gx * gx + gy * gy + gz * gz));
+    // Channel R: 3D leaky-integrated gyro angle (deg) + online PCA.
+    const float leak_th = std::exp(-dt / 2.5f);
+    const float lp_a = 1.0f - std::exp(-dt * 2.0f * kPi * 2.5f);
+    for (int k = 0; k < 3; ++k) {
+        theta_[k] = theta_[k] * leak_th + g_dps[k] * dt;
+        theta_lp_[k] += lp_a * (theta_[k] - theta_lp_[k]);
+    }
+    const float cov_dec = std::exp(-dt / 5.0f);
+    for (int p = 0; p < 3; ++p) {
+        for (int q = 0; q < 3; ++q) {
+            cov_g_[p][q] = cov_g_[p][q] * cov_dec + theta_lp_[p] * theta_lp_[q];
+        }
+    }
+    const float trace = cov_g_[0][0] + cov_g_[1][1] + cov_g_[2][2];
+    if (trace > 1e-4f) {
+        // Re-seed from the largest diagonal axis if u_g_ is nearly orthogonal
+        // to the active rotation plane (e.g. switching from X-axis to Y-axis).
+        const float rayleigh =
+            u_g_[0] * (cov_g_[0][0] * u_g_[0] + cov_g_[0][1] * u_g_[1] + cov_g_[0][2] * u_g_[2]) +
+            u_g_[1] * (cov_g_[1][0] * u_g_[0] + cov_g_[1][1] * u_g_[1] + cov_g_[1][2] * u_g_[2]) +
+            u_g_[2] * (cov_g_[2][0] * u_g_[0] + cov_g_[2][1] * u_g_[1] + cov_g_[2][2] * u_g_[2]);
+        if (rayleigh < 0.10f * trace) {
+            int best_axis = 0;
+            if (cov_g_[1][1] > cov_g_[best_axis][best_axis]) best_axis = 1;
+            if (cov_g_[2][2] > cov_g_[best_axis][best_axis]) best_axis = 2;
+            u_g_[0] = best_axis == 0 ? 1.0f : 0.0f;
+            u_g_[1] = best_axis == 1 ? 1.0f : 0.0f;
+            u_g_[2] = best_axis == 2 ? 1.0f : 0.0f;
+        }
+        for (int iter = 0; iter < 3; ++iter) {
+            float nu[3] = {
+                cov_g_[0][0] * u_g_[0] + cov_g_[0][1] * u_g_[1] + cov_g_[0][2] * u_g_[2],
+                cov_g_[1][0] * u_g_[0] + cov_g_[1][1] * u_g_[1] + cov_g_[1][2] * u_g_[2],
+                cov_g_[2][0] * u_g_[0] + cov_g_[2][1] * u_g_[1] + cov_g_[2][2] * u_g_[2],
+            };
+            const float n = std::sqrt(nu[0] * nu[0] + nu[1] * nu[1] + nu[2] * nu[2]);
+            if (n > 1e-6f) {
+                nu[0] /= n;
+                nu[1] /= n;
+                nu[2] /= n;
+                const float dot_u = nu[0] * u_g_[0] + nu[1] * u_g_[1] + nu[2] * u_g_[2];
+                if (dot_u < 0.0f) {
+                    nu[0] = -nu[0];
+                    nu[1] = -nu[1];
+                    nu[2] = -nu[2];
+                }
+                u_g_[0] = nu[0];
+                u_g_[1] = nu[1];
+                u_g_[2] = nu[2];
+            }
+        }
+    }
+    const float rot_deg =
+        theta_lp_[0] * u_g_[0] + theta_lp_[1] * u_g_[1] + theta_lp_[2] * u_g_[2];
+    const float gyro_proj = g_dps[0] * u_g_[0] + g_dps[1] * u_g_[1] + g_dps[2] * u_g_[2];
+    const float gyro_1d = stepBiquad(kMovLp, gyro_proj, gyro_lp_z1_, gyro_lp_z2_);
 
-    // Rep detection. The envelope follows |m| whether or not we are counting,
-    // so switching assignment mid-set does not need a fresh warm-up.
-    const float abs_m = std::fabs(m);
-    if (!env_init_) {
-        env_abs_ = abs_m;
-        env_init_ = true;
-    } else {
-        env_abs_ += kRepEnvelopeAlpha * (abs_m - env_abs_);
+    // Channel T: world-vertical velocity (m/s) -> DC-blocked velocity -> displacement (cm).
+    vel_v_ = vel_v_ * std::exp(-dt / 0.85f) + a_vert * kStandardGravity * dt;
+    vel_dc_ += (1.0f - std::exp(-dt / 1.15f)) * (vel_v_ - vel_dc_);
+    const float vel_ac = vel_v_ - vel_dc_;
+    disp_v_ = disp_v_ * std::exp(-dt / 1.45f) + vel_ac * 100.0f * dt;
+
+    // Channel envelopes & auto-selection (LowerBody stays Vertical).
+    env_rot_ += 0.05f * (std::fabs(rot_deg) - env_rot_);
+    env_vert_ += 0.05f * (std::fabs(disp_v_) - env_vert_);
+    if (gate_ != RepGate::LowerBody && gate_ != RepGate::Off) {
+        const float n_rot = env_rot_ / kRotNormScale;
+        const float n_vert = env_vert_ / kVertNormScale;
+        const bool rot_locked = rot_ch_.baseline.valid;
+        const bool vert_locked = vert_ch_.baseline.valid;
+        if (active_chan_ == MotionChannel::Rotational &&
+            (!rot_locked || rot_ch_.window_count == 0) &&
+            n_vert > (rot_locked ? 2.5f : 1.25f) * n_rot && n_vert > 0.35f) {
+            active_chan_ = MotionChannel::Vertical;
+        } else if (active_chan_ == MotionChannel::Vertical &&
+                   (!vert_locked || vert_ch_.window_count == 0) &&
+                   n_rot > (vert_locked ? 2.5f : 1.25f) * n_vert && n_rot > 0.35f) {
+            active_chan_ = MotionChannel::Rotational;
+        }
     }
 
     if (gate_ != RepGate::Off) {
-        const float h = std::max(kRepThresholdRatio * env_abs_, kRepFloorG);
-        feedTracker(primary_, m, h, sample.timestamp_ms, true);
-        feedTracker(secondary_, m, h * kConfidenceRatio, sample.timestamp_ms, false);
+        feedChannel(rot_ch_, rot_deg, gyro_1d, kRotMinAmpDeg, sample.timestamp_ms,
+                    MotionChannel::Rotational);
+        feedSecondary(rot_ch_, rot_deg, kRotMinAmpDeg * kConfidenceRatio, sample.timestamp_ms);
+
+        feedChannel(vert_ch_, disp_v_, a_vert, kVertMinAmpCm, sample.timestamp_ms,
+                    MotionChannel::Vertical);
+        feedSecondary(vert_ch_, disp_v_, kVertMinAmpCm * kConfidenceRatio, sample.timestamp_ms);
+
+        // If no reps have been reported yet on the default channel, switch early
+        // when the alternate channel completes a valid rep (e.g. first shoulder press).
+        if (gate_ != RepGate::LowerBody && total_reps_ == 0) {
+            const float n_rot = env_rot_ / kRotNormScale;
+            const float n_vert = env_vert_ / kVertNormScale;
+            if (active_chan_ == MotionChannel::Rotational && rot_ch_.window_count == 0 &&
+                vert_ch_.window_count > 0 && n_vert >= 0.70f * n_rot) {
+                active_chan_ = MotionChannel::Vertical;
+            } else if (active_chan_ == MotionChannel::Vertical && vert_ch_.window_count == 0 &&
+                       rot_ch_.window_count > 0 && n_rot >= 0.70f * n_vert) {
+                active_chan_ = MotionChannel::Rotational;
+            }
+        }
     }
 
     ++window_samples_;
 }
 
-void ActivityAggregator::feedTracker(RepTracker &t, float m, float h, uint32_t now_ms,
-                                     bool primary)
+void ActivityAggregator::finishRep(ChannelTracker &ch, uint32_t end_t, bool to_outbound,
+                                   float pos, float rate, float min_amp, MotionChannel tag)
 {
-    switch (t.state) {
-    case RepState::Idle:
-        if (m < -h) {
-            t.state = RepState::Trough;
-            t.start_ms = now_ms;
-            t.min_g = m;
-            t.max_g = m;
-            if (primary) {
-                seg_len_ = 0;
-                pushSegment(m);
+    if (ch.seg_len >= 2) {
+        float mn = ch.seg_pos[0];
+        float mx = ch.seg_pos[0];
+        for (uint32_t i = 1; i < ch.seg_len; ++i) {
+            mn = std::min(mn, ch.seg_pos[i]);
+            mx = std::max(mx, ch.seg_pos[i]);
+        }
+        const float amp = mx - mn;
+        const float period_s = static_cast<float>(end_t - ch.start_t) / 1000.0f;
+
+        // Kinematic period guard on Vertical: rejects fast out-of-band oscillations
+        // (e.g. 1.5 Hz arm swings) whose step-onset transient creates a slow DC hump
+        // in integrated displacement while acceleration is oscillating much faster.
+        bool kinematic_ok = true;
+        if (tag == MotionChannel::Vertical && ch.seg_len >= 4) {
+            float mean_p = 0.0f;
+            float mean_r = 0.0f;
+            for (uint32_t i = 0; i < ch.seg_len; ++i) {
+                mean_p += ch.seg_pos[i];
+                mean_r += ch.seg_rate[i];
+            }
+            const float inv_n = 1.0f / static_cast<float>(ch.seg_len);
+            mean_p *= inv_n;
+            mean_r *= inv_n;
+            float var_p = 0.0f;
+            float var_r = 0.0f;
+            for (uint32_t i = 0; i < ch.seg_len; ++i) {
+                const float dp = ch.seg_pos[i] - mean_p;
+                const float dr = ch.seg_rate[i] - mean_r;
+                var_p += dp * dp;
+                var_r += dr * dr;
+            }
+            const float rms_p = std::sqrt(var_p * inv_n);
+            const float rms_r = std::sqrt(var_r * inv_n);
+            if (rms_r > 0.01f) {
+                const float t_kin =
+                    2.0f * kPi * std::sqrt(rms_p / (rms_r * kStandardGravity * 100.0f));
+                if (t_kin < 0.85f * band_min_s_) {
+                    kinematic_ok = false;
+                }
             }
         }
-        break;
-    case RepState::Trough:
-        // Stopping mid-rep in Trough would leave start_ms stale and drop the
-        // first rep of the next set; time out cleanly back to Idle.
-        if (static_cast<int32_t>(now_ms - t.start_ms) > 0 &&
-            static_cast<float>(now_ms - t.start_ms) / 1000.0f > band_max_s_) {
-            t.state = RepState::Idle;
-            if (primary) {
-                seg_len_ = 0;
+
+        if (kinematic_ok && amp >= min_amp && period_s >= kRepMinDurationS &&
+            period_s >= band_min_s_ && period_s <= band_max_s_) {
+            if (ch.window_count < 255) {
+                ++ch.window_count;
             }
-            break;
-        }
-        t.min_g = std::min(t.min_g, m);
-        t.max_g = std::max(t.max_g, m);
-        if (primary) {
-            pushSegment(m);
-        }
-        if (m > h) {
-            t.state = RepState::Peak;
-        }
-        break;
-    case RepState::Peak:
-        if (static_cast<int32_t>(now_ms - t.start_ms) > 0 &&
-            static_cast<float>(now_ms - t.start_ms) / 1000.0f > band_max_s_) {
-            t.state = RepState::Idle;
-            if (primary) {
-                seg_len_ = 0;
+            ch.run_amp = 0.7f * ch.run_amp + 0.3f * amp;
+
+            float wave_pos[kWavePoints];
+            float wave_rate[kWavePoints];
+            normalizeWave(ch.seg_pos, ch.seg_len, wave_pos, kWavePoints);
+            normalizeWave(ch.seg_rate, ch.seg_len, wave_rate, kWavePoints);
+            const float curv = curvatureOf(wave_rate, kWavePoints);
+
+            if (ch.rep_fill == kRepRingCapacity) {
+                for (uint32_t i = 0; i + 1 < kRepRingCapacity; ++i) {
+                    ch.reps[i] = ch.reps[i + 1];
+                }
+                ch.rep_fill = kRepRingCapacity - 1;
             }
-            break;
+            RepRecord &r = ch.reps[ch.rep_fill++];
+            r.amp = amp;
+            r.period_s = period_s;
+            r.curvature = curv;
+            r.completed_ms = end_t;
+            std::memcpy(r.wave, wave_pos, sizeof(r.wave));
+
+            if (tag == active_chan_) {
+                last_rep_amp_ = amp;
+                last_rep_period_s_ = period_s;
+            }
+
+            if (!ch.baseline.valid && ch.calib_count < kCalibrationReps) {
+                ch.calib_amp[ch.calib_count] = amp;
+                ch.calib_curv[ch.calib_count] = curv;
+                ++ch.calib_count;
+                if (ch.calib_count == kCalibrationReps) {
+                    float a_copy[3] = {ch.calib_amp[0], ch.calib_amp[1], ch.calib_amp[2]};
+                    float c_copy[3] = {ch.calib_curv[0], ch.calib_curv[1], ch.calib_curv[2]};
+                    ch.baseline.amp = medianOf(a_copy, kCalibrationReps);
+                    ch.baseline.curvature = medianOf(c_copy, kCalibrationReps);
+                    ch.baseline.channel = tag;
+                    ch.baseline.valid = true;
+                }
+            } else if (ch.baseline.valid && !ch.outlier_checked && ch.rep_fill >= 4) {
+                // One-time stance-setup outlier guard: if Rep 1 included bending
+                // into position (>1.6x the median of Reps 2-4), re-anchor A0 to
+                // Reps 2-4 so the rest of the set is judged fairly.
+                ch.outlier_checked = true;
+                float a234[3] = {ch.reps[1].amp, ch.reps[2].amp, ch.reps[3].amp};
+                const float med234 = medianOf(a234, 3);
+                if (ch.reps[0].amp > 1.6f * med234 && med234 >= min_amp) {
+                    ch.baseline.amp = med234;
+                }
+            }
         }
-        t.min_g = std::min(t.min_g, m);
-        t.max_g = std::max(t.max_g, m);
-        if (primary) {
-            pushSegment(m);
+    }
+
+    ch.base = ch.ret_val;
+    ch.base_t = end_t;
+    if (to_outbound) {
+        ch.state = TurnState::Outbound;
+        ch.start_t = end_t;
+        ch.mid_val = pos;
+        ch.seg_pos[0] = ch.ret_val;
+        ch.seg_pos[1] = pos;
+        ch.seg_rate[0] = rate;
+        ch.seg_rate[1] = rate;
+        ch.seg_len = 2;
+    } else {
+        ch.state = TurnState::Idle;
+        ch.seg_len = 0;
+    }
+}
+
+void ActivityAggregator::feedChannel(ChannelTracker &ch, float pos, float rate, float min_amp,
+                                     uint32_t now_ms, MotionChannel tag)
+{
+    if (!ch.inited) {
+        ch.base = pos;
+        ch.base_t = now_ms;
+        ch.run_amp = min_amp;
+        ch.inited = true;
+        return;
+    }
+
+    const float hyst = std::max(0.24f * ch.run_amp, 0.55f * min_amp);
+
+    if (ch.state == TurnState::Idle) {
+        if (pos - ch.base >= hyst) {
+            ch.state = TurnState::Outbound;
+            ch.pol = 1;
+            ch.start_t = ch.base_t;
+            ch.mid_val = pos;
+            ch.seg_pos[0] = ch.base;
+            ch.seg_pos[1] = pos;
+            ch.seg_rate[0] = rate;
+            ch.seg_rate[1] = rate;
+            ch.seg_len = 2;
+        } else if (ch.base - pos >= hyst) {
+            ch.state = TurnState::Outbound;
+            ch.pol = -1;
+            ch.start_t = ch.base_t;
+            ch.mid_val = pos;
+            ch.seg_pos[0] = ch.base;
+            ch.seg_pos[1] = pos;
+            ch.seg_rate[0] = rate;
+            ch.seg_rate[1] = rate;
+            ch.seg_len = 2;
+        } else {
+            // Gently relax baseline and running amplitude while idle so slow
+            // fidget drift doesn't trigger a rep and a smaller set starts fresh.
+            ch.base += 0.05f * (pos - ch.base);
+            ch.run_amp += 0.02f * (min_amp - ch.run_amp);
+            ch.base_t = now_ms;
         }
-        if (m < -h) {
-            const float period_s = static_cast<float>(now_ms - t.start_ms) / 1000.0f;
-            if (period_s >= kRepMinDurationS && period_s >= band_min_s_ &&
+        return;
+    }
+
+    if (static_cast<int32_t>(now_ms - ch.start_t) > 0 &&
+        static_cast<float>(now_ms - ch.start_t) / 1000.0f > band_max_s_ * 1.15f) {
+        ch.state = TurnState::Idle;
+        ch.base = pos;
+        ch.base_t = now_ms;
+        ch.seg_len = 0;
+        return;
+    }
+
+    if (ch.seg_len < kSegmentCapacity) {
+        ch.seg_pos[ch.seg_len] = pos;
+        ch.seg_rate[ch.seg_len] = rate;
+        ++ch.seg_len;
+    }
+
+    if (ch.state == TurnState::Outbound) {
+        const bool further = (ch.pol > 0) ? (pos > ch.mid_val) : (pos < ch.mid_val);
+        if (further) {
+            ch.mid_val = pos;
+        } else if (std::fabs(ch.mid_val - pos) >= hyst) {
+            ch.state = TurnState::Returning;
+            ch.ret_val = pos;
+            ch.ret_t = now_ms;
+            ch.stall_t = now_ms;
+        }
+    } else if (ch.state == TurnState::Returning) {
+        const bool moved_back = (ch.pol > 0) ? (pos < ch.ret_val) : (pos > ch.ret_val);
+        const bool reversed =
+            (ch.pol > 0) ? (pos - ch.ret_val >= hyst) : (ch.ret_val - pos >= hyst);
+        if (moved_back) {
+            ch.ret_val = pos;
+            ch.ret_t = now_ms;
+            ch.stall_t = now_ms;
+        } else if (reversed) {
+            finishRep(ch, ch.ret_t, true, pos, rate, min_amp, tag);
+        } else {
+            const float excursion = std::fabs(ch.mid_val - ch.base);
+            const float returned = std::fabs(ch.mid_val - ch.ret_val);
+            // Reset pause timer if actively climbing back out of the turnaround.
+            if (std::fabs(pos - ch.ret_val) > 0.12f * std::max(excursion, min_amp)) {
+                ch.stall_t = now_ms;
+            } else if (excursion >= 0.5f * min_amp && returned >= 0.65f * excursion &&
+                       static_cast<int32_t>(now_ms - ch.stall_t) >=
+                           static_cast<int32_t>(kEndOfSetPauseMs)) {
+                finishRep(ch, ch.ret_t, false, pos, rate, min_amp, tag);
+            }
+        }
+    }
+}
+
+void ActivityAggregator::feedSecondary(ChannelTracker &ch, float pos, float min_amp,
+                                       uint32_t now_ms)
+{
+    if (!ch.sec_inited) {
+        ch.sec_base = pos;
+        ch.sec_base_t = now_ms;
+        ch.sec_run_amp = min_amp;
+        ch.sec_inited = true;
+        return;
+    }
+
+    const float hyst = std::max(0.24f * ch.sec_run_amp, 0.55f * min_amp);
+
+    if (ch.sec_state == TurnState::Idle) {
+        if (pos - ch.sec_base >= hyst) {
+            ch.sec_state = TurnState::Outbound;
+            ch.sec_pol = 1;
+            ch.sec_start_t = ch.sec_base_t;
+            ch.sec_mid_val = pos;
+        } else if (ch.sec_base - pos >= hyst) {
+            ch.sec_state = TurnState::Outbound;
+            ch.sec_pol = -1;
+            ch.sec_start_t = ch.sec_base_t;
+            ch.sec_mid_val = pos;
+        } else {
+            ch.sec_base += 0.05f * (pos - ch.sec_base);
+            ch.sec_run_amp += 0.02f * (min_amp - ch.sec_run_amp);
+            ch.sec_base_t = now_ms;
+        }
+        return;
+    }
+
+    if (static_cast<int32_t>(now_ms - ch.sec_start_t) > 0 &&
+        static_cast<float>(now_ms - ch.sec_start_t) / 1000.0f > band_max_s_ * 1.15f) {
+        ch.sec_state = TurnState::Idle;
+        ch.sec_base = pos;
+        ch.sec_base_t = now_ms;
+        return;
+    }
+
+    if (ch.sec_state == TurnState::Outbound) {
+        const bool further = (ch.sec_pol > 0) ? (pos > ch.sec_mid_val) : (pos < ch.sec_mid_val);
+        if (further) {
+            ch.sec_mid_val = pos;
+        } else if (std::fabs(ch.sec_mid_val - pos) >= hyst) {
+            ch.sec_state = TurnState::Returning;
+            ch.sec_ret_val = pos;
+            ch.sec_ret_t = now_ms;
+            ch.sec_stall_t = now_ms;
+        }
+    } else if (ch.sec_state == TurnState::Returning) {
+        const bool moved_back = (ch.sec_pol > 0) ? (pos < ch.sec_ret_val) : (pos > ch.sec_ret_val);
+        const bool reversed =
+            (ch.sec_pol > 0) ? (pos - ch.sec_ret_val >= hyst) : (ch.sec_ret_val - pos >= hyst);
+        auto complete = [&](bool to_outbound) {
+            const float amp = std::fabs(ch.sec_mid_val - ch.sec_ret_val);
+            const float amp0 = std::fabs(ch.sec_mid_val - ch.sec_base);
+            const float peak_amp = std::max(amp, amp0);
+            const float period_s = static_cast<float>(ch.sec_ret_t - ch.sec_start_t) / 1000.0f;
+            if (peak_amp >= min_amp && period_s >= kRepMinDurationS && period_s >= band_min_s_ &&
                 period_s <= band_max_s_) {
-                if (t.count < 255) {
-                    ++t.count;
+                if (ch.sec_window_count < 255) {
+                    ++ch.sec_window_count;
                 }
-                if (primary) {
-                    finalizeRep(period_s, now_ms);
-                }
+                ch.sec_run_amp = 0.7f * ch.sec_run_amp + 0.3f * peak_amp;
             }
-            // The crossing that completes one rep is the trough of the next.
-            t.state = RepState::Trough;
-            t.start_ms = now_ms;
-            t.min_g = m;
-            t.max_g = m;
-            if (primary) {
-                seg_len_ = 0;
-                pushSegment(m);
+            ch.sec_base = ch.sec_ret_val;
+            ch.sec_base_t = ch.sec_ret_t;
+            if (to_outbound) {
+                ch.sec_state = TurnState::Outbound;
+                ch.sec_start_t = ch.sec_ret_t;
+                ch.sec_mid_val = pos;
+            } else {
+                ch.sec_state = TurnState::Idle;
+            }
+        };
+        if (moved_back) {
+            ch.sec_ret_val = pos;
+            ch.sec_ret_t = now_ms;
+            ch.sec_stall_t = now_ms;
+        } else if (reversed) {
+            complete(true);
+        } else {
+            const float excursion = std::fabs(ch.sec_mid_val - ch.sec_base);
+            const float returned = std::fabs(ch.sec_mid_val - ch.sec_ret_val);
+            if (std::fabs(pos - ch.sec_ret_val) > 0.12f * std::max(excursion, min_amp)) {
+                ch.sec_stall_t = now_ms;
+            } else if (excursion >= 0.5f * min_amp && returned >= 0.65f * excursion &&
+                       static_cast<int32_t>(now_ms - ch.sec_stall_t) >=
+                           static_cast<int32_t>(kEndOfSetPauseMs)) {
+                complete(false);
             }
         }
-        break;
     }
 }
 
-void ActivityAggregator::pushSegment(float m)
+void ActivityAggregator::computeRepQuality(ChannelTracker &ch, ActivityWindow &window,
+                                           uint32_t now_ms)
 {
-    if (seg_len_ < kSegmentCapacity) {
-        seg_buf_[seg_len_++] = m;
-    }
-}
-
-void ActivityAggregator::finalizeRep(float period_s, uint32_t now_ms)
-{
-    if (seg_len_ < 2) {
+    if (!ch.baseline.valid || ch.baseline.amp <= 1e-4f) {
         return;
     }
 
-    float mn = seg_buf_[0];
-    float mx = seg_buf_[0];
-    for (uint32_t i = 1; i < seg_len_; ++i) {
-        mn = std::min(mn, seg_buf_[i]);
-        mx = std::max(mx, seg_buf_[i]);
-    }
-    const float amp = mx - mn;
-
-    float wave[kWavePoints];
-    resampleTo(seg_buf_, seg_len_, wave, kWavePoints);
-    float mean = 0.0f;
-    for (uint32_t k = 0; k < kWavePoints; ++k) {
-        mean += wave[k];
-    }
-    mean /= static_cast<float>(kWavePoints);
-    float half = 0.0f;
-    for (uint32_t k = 0; k < kWavePoints; ++k) {
-        half = std::max(half, std::fabs(wave[k] - mean));
-    }
-    if (half < 1e-6f) {
-        half = 1.0f;  // a flat rep has no shape; correlation will score it 0
-    }
-    for (uint32_t k = 0; k < kWavePoints; ++k) {
-        wave[k] = (wave[k] - mean) / half;
-    }
-
-    float curvature = 0.0f;
-    for (uint32_t k = 1; k + 1 < kWavePoints; ++k) {
-        const float d = wave[k + 1] - 2.0f * wave[k] + wave[k - 1];
-        curvature += d * d;
-    }
-    curvature /= static_cast<float>(kWavePoints - 2);
-
-    // Oldest out. Six records is ~1 KB of pointers to move, once per rep.
-    if (rep_fill_ == 6) {
-        for (uint32_t i = 0; i + 1 < 6; ++i) {
-            reps_[i] = reps_[i + 1];
-        }
-        rep_fill_ = 5;
-    }
-    RepRecord &r = reps_[rep_fill_++];
-    r.amp_g = amp;
-    r.period_s = period_s;
-    r.curvature = curvature;
-    r.completed_ms = now_ms;
-    std::memcpy(r.wave, wave, sizeof(r.wave));
-
-    last_rep_amp_g_ = amp;
-    last_rep_period_s_ = period_s;
-
-    // Calibration: the first three accepted reps of a fresh exercise define
-    // the participant's own good rep, so quality can start at rep four.
-    if (!baseline_.valid && calibration_reps_ < kCalibrationReps) {
-        calibration_amp_[calibration_reps_] = amp;
-        calibration_curv_[calibration_reps_] = curvature;
-        ++calibration_reps_;
-        if (calibration_reps_ == kCalibrationReps) {
-            baseline_.amp_g = percentile75(calibration_amp_, kCalibrationReps);
-            baseline_.curvature = medianOf(calibration_curv_, kCalibrationReps);
-            baseline_.valid = true;
-        }
-    }
-}
-
-void ActivityAggregator::computeQuality(ActivityWindow &window, uint32_t now_ms)
-{
-    if (!baseline_.valid || baseline_.amp_g <= 1e-4f) {
-        return;
-    }
-
-    // Reps that still describe "now". A set that paused for 20 s is over.
-    // Guard against sensor_task preemption stamping completed_ms slightly after
-    // a lower-priority caller's `now_ms` (which would otherwise underflow).
     uint32_t n = 0;
-    for (uint32_t i = 0; i < rep_fill_; ++i) {
-        const int32_t age_ms = static_cast<int32_t>(now_ms - reps_[i].completed_ms);
+    for (uint32_t i = 0; i < ch.rep_fill; ++i) {
+        const int32_t age_ms = static_cast<int32_t>(now_ms - ch.reps[i].completed_ms);
         if (age_ms <= static_cast<int32_t>(kQualityBufferMs)) {
             ++n;
         }
@@ -765,86 +1178,84 @@ void ActivityAggregator::computeQuality(ActivityWindow &window, uint32_t now_ms)
     if (n < kQualityMinReps) {
         return;
     }
-    const uint32_t first = rep_fill_ - n;
+    const uint32_t first = ch.rep_fill - n;
 
-    // rom: the last three amplitudes, against the personal baseline.
-    float amps[3];
+    // ROM: median of last 3 rep amplitudes (deg or cm) vs personal baseline.
+    float amps3[3]{};
     uint32_t amp_count = 0;
-    const uint32_t amp_from = rep_fill_ - std::min<uint32_t>(3, n);
-    for (uint32_t i = amp_from; i < rep_fill_; ++i) {
-        amps[amp_count++] = reps_[i].amp_g;
+    const uint32_t amp_from = ch.rep_fill - std::min<uint32_t>(3, n);
+    for (uint32_t i = amp_from; i < ch.rep_fill; ++i) {
+        amps3[amp_count++] = ch.reps[i].amp;
     }
-    const float amp_med = medianOf(amps, amp_count);
+    const float amp_med = medianOf(amps3, amp_count);
 
-    // consistency: amplitude and tempo scatter plus shape agreement. The
-    // explicit CV terms exist because correlation is scale-invariant and cannot
-    // see either (measured: half amplitude still correlates at 1.000).
-    float sum_a = 0.0f;
-    float sum_a2 = 0.0f;
-    float sum_t = 0.0f;
-    float sum_t2 = 0.0f;
-    for (uint32_t i = first; i < rep_fill_; ++i) {
-        sum_a += reps_[i].amp_g;
-        sum_a2 += reps_[i].amp_g * reps_[i].amp_g;
-        sum_t += reps_[i].period_s;
-        sum_t2 += reps_[i].period_s * reps_[i].period_s;
+    // Consistency: robust MAD scatter of amplitude and period + median shape deviation.
+    float all_a[kRepRingCapacity]{};
+    float all_t[kRepRingCapacity]{};
+    for (uint32_t i = 0; i < n; ++i) {
+        all_a[i] = ch.reps[first + i].amp;
+        all_t[i] = ch.reps[first + i].period_s;
     }
-    const float fn = static_cast<float>(n);
-    const float mean_a = sum_a / fn;
-    const float mean_t = sum_t / fn;
-    const float var_a = std::max(0.0f, sum_a2 / fn - mean_a * mean_a);
-    const float var_t = std::max(0.0f, sum_t2 / fn - mean_t * mean_t);
-    const float cv_a = mean_a > 1e-4f ? std::sqrt(var_a) / mean_a : 0.0f;
-    const float cv_t = mean_t > 1e-4f ? std::sqrt(var_t) / mean_t : 0.0f;
+    const float cv_a = robustCv(all_a, n);
+    const float cv_t = robustCv(all_t, n);
 
-    float column[6];
-    float median_wave[kWavePoints];
+    float column[kRepRingCapacity]{};
+    float median_wave[kWavePoints]{};
     for (uint32_t k = 0; k < kWavePoints; ++k) {
-        uint32_t c = 0;
-        for (uint32_t i = first; i < rep_fill_; ++i) {
-            column[c++] = reps_[i].wave[k];
+        for (uint32_t i = 0; i < n; ++i) {
+            column[i] = ch.reps[first + i].wave[k];
         }
         median_wave[k] = medianOf(column, n);
     }
-    float shape_dev = 0.0f;
-    for (uint32_t i = first; i < rep_fill_; ++i) {
-        shape_dev += 1.0f - correlation(reps_[i].wave, median_wave, kWavePoints);
+    float shape_devs[kRepRingCapacity]{};
+    for (uint32_t i = 0; i < n; ++i) {
+        const float r = std::max(0.0f, correlation(ch.reps[first + i].wave, median_wave, kWavePoints));
+        shape_devs[i] = 1.0f - r;
     }
-    shape_dev /= fn;
+    const float shape_dev = medianOf(shape_devs, n);
 
-    // Consistency is the weakest of the three, not their average: averaging
-    // caps a fully inconsistent dimension at 0.67, which sits above the 0.6
-    // check threshold and hides it — the same dilution the server-side
-    // aggregate was changed to avoid.
     const float bad = std::max({std::min(1.0f, cv_a / kVariabilityCap),
                                 std::min(1.0f, cv_t / kVariabilityCap),
-                                std::min(1.0f, shape_dev / kVariabilityCap)});
+                                std::min(1.0f, shape_dev / kShapeCap)});
     window.quality.consistency = clamp01(1.0f - bad);
+    window.quality.rom = sat(amp_med / ch.baseline.amp);
 
-    window.quality.rom = sat(amp_med / baseline_.amp_g);
-
-    float curls[6];
-    uint32_t curl_count = 0;
-    for (uint32_t i = first; i < rep_fill_; ++i) {
-        curls[curl_count++] = reps_[i].curvature;
+    // Smoothness: median curvature of the last 3 rate waveforms vs baseline.
+    float curvs3[3]{};
+    uint32_t curv_count = 0;
+    for (uint32_t i = amp_from; i < ch.rep_fill; ++i) {
+        curvs3[curv_count++] = ch.reps[i].curvature;
     }
-    const float curvature_med = medianOf(curls, curl_count);
+    const float curv_med = medianOf(curvs3, curv_count);
     window.quality.smoothness =
-        sat((baseline_.curvature + kSmoothnessFloor) / (curvature_med + kSmoothnessFloor));
+        sat((ch.baseline.curvature + kSmoothnessFloor) / (curv_med + kSmoothnessFloor));
 
     window.has_quality = true;
-    updateBaseline(amp_med, curvature_med);
+    updateBaseline(ch.baseline, amp_med, curv_med);
 }
 
-void ActivityAggregator::updateBaseline(float amp_med_g, float curvature_med)
+void ActivityAggregator::computeHoldQuality(ActivityWindow &window) const
 {
-    // Improve-only: the baseline follows genuine progress and never ratchets
-    // down through a fatiguing set, which would quietly lower the bar.
-    if (amp_med_g > baseline_.amp_g) {
-        baseline_.amp_g += kBaselineAlpha * (amp_med_g - baseline_.amp_g);
+    if (hold_win_samples_ == 0 || window.timed_s < 2.5f) {
+        return;
     }
-    if (curvature_med > 0.0f && curvature_med < baseline_.curvature) {
-        baseline_.curvature += kBaselineAlpha * (curvature_med - baseline_.curvature);
+    const float fn = static_cast<float>(hold_win_samples_);
+    const float mean_tilt = hold_tilt_sum_ / fn;
+    const float mean_gyro = hold_gyro_sum_ / fn;
+
+    window.quality.consistency = clamp01(1.0f - mean_tilt / 15.0f);
+    window.quality.rom = clamp01(1.0f - hold_tilt_max_ / 22.0f);
+    window.quality.smoothness = clamp01(1.0f - mean_gyro / 20.0f);
+    window.has_quality = true;
+}
+
+void ActivityAggregator::updateBaseline(QualityBaseline &b, float amp_med, float curv_med)
+{
+    if (amp_med > b.amp) {
+        b.amp += kBaselineAlpha * (amp_med - b.amp);
+    }
+    if (curv_med > 0.0f && curv_med < b.curvature) {
+        b.curvature += kBaselineAlpha * (curv_med - b.curvature);
     }
 }
 
@@ -857,29 +1268,33 @@ bool ActivityAggregator::cut(uint32_t now_ms)
     active_samples_ = 0;
     max_gyro_dps_ = 0.0f;
     timed_samples_ = 0;
-    primary_.count = 0;
-    secondary_.count = 0;
+    hold_win_samples_ = 0;
+    hold_tilt_sum_ = 0.0f;
+    hold_tilt_max_ = 0.0f;
+    hold_gyro_sum_ = 0.0f;
+    rot_ch_.window_count = 0;
+    rot_ch_.sec_window_count = 0;
+    vert_ch_.window_count = 0;
+    vert_ch_.sec_window_count = 0;
     return published;
 }
 
 bool ActivityAggregator::closeWindow(uint32_t now_ms)
 {
-    // Reps completed in this window count towards the set total even when the
-    // window is too thin to publish (a stall during Wi-Fi association): the
-    // participant did them.
-    const uint32_t reps_total = static_cast<uint32_t>(total_reps_) + primary_.count;
+    ChannelTracker &ch = (active_chan_ == MotionChannel::Vertical) ? vert_ch_ : rot_ch_;
+
+    const uint32_t reps_total = static_cast<uint32_t>(total_reps_) + ch.window_count;
     total_reps_ = static_cast<uint16_t>(reps_total > 0xFFFFu ? 0xFFFFu : reps_total);
 
     const uint32_t expected =
         window_ms_ * kNominalSampleHz / 1000u * kMinCoveragePercent / 100u;
     if (window_samples_ < expected) {
-        return false;  // not enough coverage to describe the window
+        return false;
     }
 
     const float enmo = sum_enmo_ / static_cast<float>(window_samples_);
     const bool still = active_samples_ == 0 && max_gyro_dps_ < kStillGyroDps;
     if (still && quiet_enmo_ <= 0.0f) {
-        // First quiet window of the session measures this strap's noise floor.
         quiet_enmo_ = std::clamp(enmo, kQuietMinG, kQuietMaxG);
     }
 
@@ -889,21 +1304,10 @@ bool ActivityAggregator::closeWindow(uint32_t now_ms)
     pending_.active_fraction =
         static_cast<float>(active_samples_) / static_cast<float>(window_samples_);
     pending_.worn = decideWorn();
-    pending_.reps = primary_.count;
-    // Confidence is a ratio, not a difference. A small movement sits between
-    // the two thresholds: the primary still counts it, the stricter counter
-    // sees nothing, and a one-rep window would slip through a +/-1 tolerance
-    // while the same disagreement repeats in every window (measured: 8 of 12
-    // windows passed). Requiring the stricter counter to find at least half the
-    // reps flags that case immediately and still tolerates a single rep landing
-    // on a window boundary.
+    pending_.reps = ch.window_count;
     pending_.reps_consistent =
-        static_cast<int>(secondary_.count) * 2 >= static_cast<int>(primary_.count);
+        static_cast<int>(ch.sec_window_count) * 2 >= static_cast<int>(ch.window_count);
 
-    // Quality is all-or-nothing (ACTIVITY_SCORING §6.4): whenever any gate
-    // fails the object is omitted, never defaulted.
-    // Seconds, from the share of samples that matched and the real elapsed
-    // time, so a window cut early or stretched by a stall stays honest.
     pending_.has_timed = timed_ != TimedMode::None;
     pending_.timed_s = 0.0f;
     if (pending_.has_timed) {
@@ -911,11 +1315,8 @@ bool ActivityAggregator::closeWindow(uint32_t now_ms)
         pending_.timed_s = static_cast<float>(elapsed_ms) / 1000.0f *
                            static_cast<float>(timed_samples_) /
                            static_cast<float>(window_samples_);
-        // The frame says `dur` = one window, so never claim more than that,
-        // even when the frame task cut a little late.
         pending_.timed_s =
             std::min(pending_.timed_s, static_cast<float>(window_ms_) / 1000.0f);
-        // Off the body, a still band is not a plank.
         if (pending_.worn) {
             total_timed_s_ += pending_.timed_s;
         }
@@ -923,8 +1324,12 @@ bool ActivityAggregator::closeWindow(uint32_t now_ms)
 
     pending_.has_quality = false;
     pending_.quality = QualityScores{};
-    if (pending_.worn && pending_.reps_consistent && gate_ != RepGate::Off) {
-        computeQuality(pending_, now_ms);
+    if (pending_.worn) {
+        if (gate_ != RepGate::Off && pending_.reps_consistent) {
+            computeRepQuality(ch, pending_, now_ms);
+        } else if (timed_ == TimedMode::Hold) {
+            computeHoldQuality(pending_);
+        }
     }
 
     have_pending_ = true;
@@ -937,8 +1342,6 @@ bool ActivityAggregator::decideWorn() const
     if (!still) {
         return true;
     }
-    // Still and not rotating. Only a known HR contact says the band is on a
-    // body; unknown contact stays optimistically worn (see the header).
     return !hr_contact_known_ || hr_contact_;
 }
 

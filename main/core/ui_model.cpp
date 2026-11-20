@@ -541,6 +541,15 @@ void uiRequestAcknowledged(UiState &state, uint32_t now_ms)
     }
 }
 
+void uiRequestHandled(UiState &state, uint32_t now_ms, uint32_t ttl_ms)
+{
+    state.request_state = UiRequestState::Idle;
+    if (uiScreen(state) == UiScreen::Call) {
+        pop(state);
+    }
+    uiRaiseAlert(state, UiAlert::HelpHandled, now_ms, ttl_ms);
+}
+
 void uiRequestFailed(UiState &state, uint32_t now_ms)
 {
     if (state.request_state == UiRequestState::Sent) {

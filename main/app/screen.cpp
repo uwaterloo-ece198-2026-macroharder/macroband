@@ -486,6 +486,11 @@ void composeAlert(UiFrame &frame, const BandUiSnapshot &ui, const SensorData &da
     setHint(frame, ui_cfg::kHintAlert);
 
     switch (static_cast<UiAlert>(ui.alert)) {
+        case UiAlert::HelpHandled:
+            std::snprintf(frame.task, sizeof(frame.task), "# Help confirmed");
+            std::snprintf(frame.main, sizeof(frame.main), "Help on the way");
+            break;
+
         case UiAlert::Assignment:
             std::snprintf(frame.task, sizeof(frame.task), "# New assignment");
             if (status.hasAssignment()) {

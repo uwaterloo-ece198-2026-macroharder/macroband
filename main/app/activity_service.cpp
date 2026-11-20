@@ -20,13 +20,14 @@ constexpr const char *TAG = "ACTIVITY";
 // NVS layout: one blob per exercise, keyed by a hash of the name (NVS keys are
 // limited to 15 characters, exercise names are not).
 constexpr const char *kNamespace = "activity";
-constexpr uint32_t kBaselineMagic = 0x514C3100u;  // "QL1\0": schema tag
+constexpr uint32_t kBaselineMagic = 0x514C3300u;  // "QL3\0": q3 schema tag (deg or cm + channel)
 constexpr uint32_t kSaveIntervalMs = 60000;
 
 struct StoredBaseline {
     uint32_t magic = kBaselineMagic;
-    float amp_g = 0.0f;
+    float amp = 0.0f;
     float curvature = 0.0f;
+    uint8_t channel = static_cast<uint8_t>(MotionChannel::Auto);
 };
 
 ActivityAggregator g_agg;
@@ -85,16 +86,17 @@ void loadBaseline(const char *key)
         return;
     }
     QualityBaseline baseline;
-    baseline.amp_g = stored.amp_g;
+    baseline.amp = stored.amp;
     baseline.curvature = stored.curvature;
-    baseline.valid = stored.amp_g > 0.0f;
+    baseline.channel = static_cast<MotionChannel>(stored.channel);
+    baseline.valid = stored.amp > 0.0f;
 
     lock();
     g_agg.setBaseline(baseline);
     g_saved = stored;
     unlock();
-    ESP_LOGI(TAG, "baseline restored: A0=%.3f R0=%.4f", static_cast<double>(stored.amp_g),
-             static_cast<double>(stored.curvature));
+    ESP_LOGI(TAG, "baseline restored: A0=%.2f ch=%u R0=%.4f", static_cast<double>(stored.amp),
+             static_cast<unsigned>(stored.channel), static_cast<double>(stored.curvature));
 }
 
 // All shared state is touched under g_lock, including these NVS calls: they
@@ -112,7 +114,8 @@ void persistBaseline(const QualityBaseline &baseline)
         unlock();
         return;
     }
-    const StoredBaseline stored{kBaselineMagic, baseline.amp_g, baseline.curvature};
+    const StoredBaseline stored{kBaselineMagic, baseline.amp, baseline.curvature,
+                                static_cast<uint8_t>(baseline.channel)};
     const esp_err_t err = nvs_set_blob(handle, g_key, &stored, sizeof(stored));
     if (err == ESP_OK) {
         nvs_commit(handle);
@@ -124,8 +127,10 @@ void persistBaseline(const QualityBaseline &baseline)
     }
     unlock();
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "baseline saved: A0=%.3f R0=%.4f",
-                 static_cast<double>(baseline.amp_g), static_cast<double>(baseline.curvature));
+        ESP_LOGI(TAG, "baseline saved: A0=%.2f ch=%u R0=%.4f",
+                 static_cast<double>(baseline.amp),
+                 static_cast<unsigned>(baseline.channel),
+                 static_cast<double>(baseline.curvature));
     } else {
         ESP_LOGW(TAG, "baseline save failed: %s", esp_err_to_name(err));
     }
@@ -147,8 +152,9 @@ void maybeSaveBaseline(const QualityBaseline &baseline, uint32_t now_ms)
         unlock();
         return;
     }
-    if (std::fabs(baseline.amp_g - g_saved.amp_g) > 0.005f ||
-        std::fabs(baseline.curvature - g_saved.curvature) > 0.001f) {
+    if (std::fabs(baseline.amp - g_saved.amp) > 0.5f ||
+        std::fabs(baseline.curvature - g_saved.curvature) > 0.001f ||
+        static_cast<uint8_t>(baseline.channel) != g_saved.channel) {
         g_dirty = true;
     }
     const bool due = g_dirty && now_ms - g_last_save_ms >= kSaveIntervalMs;

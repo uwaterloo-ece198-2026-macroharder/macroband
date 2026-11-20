@@ -581,15 +581,26 @@ uint16_t HrTracker::estimate(float sps_hz)
     last_moving_ = moving;
     const bool in_onset = onset_rem_ > 0;
 
-    float best_score = -1.0f;
-    float best_bpm = 0.0f;
-    float best_sqi = 0.0f;
+    struct PeakCand {
+        float score = -1.0f;     // prior-weighted score
+        float unbiased = -1.0f;  // prior-free score
+        float bpm = 0.0f;
+        float sqi = 0.0f;        // local_e / tot_ppg
+        float local_e = 0.0f;
+        float harm_ratio = 0.0f; // p2 / p1
+    };
+
+    PeakCand best{};
+    PeakCand unbiased_best{};
+    PeakCand near_best{};
 
     for (size_t k = k_min; k <= k_max; ++k) {
         if (p_ppg_[k] < p_ppg_[k - 1] || p_ppg_[k] < p_ppg_[k + 1]) {
             continue;
         }
-        if (p_ppg_[k] < 0.03f * max_ppg) {
+        // Keep floor low enough (0.8% of max power -> ~11x amplitude ratio) so a
+        // huge low-frequency strap/respiration wave cannot hide a real pulse peak.
+        if (p_ppg_[k] < 0.008f * max_ppg) {
             continue;
         }
 
@@ -615,19 +626,45 @@ uint16_t HrTracker::estimate(float sps_hz)
         const float sqi_k = local_e / tot_ppg;
 
         // Harmonic / subharmonic comb scoring:
-        //   - If P(2f) > 0.75 * P(f), `f` is almost certainly a 0.5x subharmonic
-        //     of `2f` (e.g. 50 bpm when true HR is 100 bpm) -> penalize heavily.
-        //   - Otherwise, a moderate 2nd harmonic supports a real arterial pulse.
-        //   - If f > 105 bpm and P(f/2) > 0.65 * P(f), `f` may be the 2nd harmonic
-        //     of a slow resting pulse -> penalize unless already tracked near `f`.
+        //   - `p2_peak`: local maximum within +/-1 bin of 2f (ensures a slow
+        //     <60 bpm peak has a genuine 2nd-harmonic peak, not just the Hann
+        //     skirt of a nearby 90-100 bpm heartbeat).
+        //   - `p2_wide` (+/-2 bins around 2f) + `p4_wide` (at 4f): catches 0.5x
+        //     subharmonics even when HR drifts slightly, and spots when 2f has
+        //     its OWN 2nd harmonic at 4f (proving 2f is the real heartbeat).
+        //   - Above 95 bpm, only penalize cand_bpm as a 2nd harmonic of f/2 if
+        //     f/2 is much stronger (>2.2x) AND cand_bpm lacks its own 2nd harmonic.
         const float p1 = p_ppg_[k];
         const size_t k2 = static_cast<size_t>(2.0f * k_int + 0.5f);
-        float p2 = 0.0f;
-        if (k2 + 1 < kSpecBins) {
-            const size_t j0 = k2 > 0 ? k2 - 1 : 0;
-            for (size_t j = j0; j <= k2 + 1; ++j) {
-                if (p_ppg_[j] > p2) {
-                    p2 = p_ppg_[j];
+        float p2_peak = 0.0f;
+        float p2_wide = 0.0f;
+        size_t k2_best = k2;
+        if (k2 < kSpecBins) {
+            const size_t e0 = k2 >= 1 ? k2 - 1 : 1;
+            const size_t e1 = (k2 + 1 < kSpecBins - 1) ? (k2 + 1) : (kSpecBins - 2);
+            for (size_t j = e0; j <= e1; ++j) {
+                if (p_ppg_[j] >= p_ppg_[j - 1] && p_ppg_[j] >= p_ppg_[j + 1] &&
+                    p_ppg_[j] > p2_peak) {
+                    p2_peak = p_ppg_[j];
+                }
+            }
+            const size_t w0 = k2 >= 2 ? k2 - 2 : 0;
+            const size_t w1 = (k2 + 2 < kSpecBins) ? (k2 + 2) : (kSpecBins - 1);
+            for (size_t j = w0; j <= w1; ++j) {
+                if (p_ppg_[j] > p2_wide) {
+                    p2_wide = p_ppg_[j];
+                    k2_best = j;
+                }
+            }
+        }
+        float p4_wide = 0.0f;
+        const size_t k4 = 2 * k2_best;
+        if (k4 > 1 && k4 < kSpecBins - 1) {
+            const size_t f0 = k4 >= 2 ? k4 - 2 : 1;
+            const size_t f1 = (k4 + 2 < kSpecBins) ? (k4 + 2) : (kSpecBins - 1);
+            for (size_t j = f0; j <= f1; ++j) {
+                if (p_ppg_[j] > p4_wide) {
+                    p4_wide = p_ppg_[j];
                 }
             }
         }
@@ -643,20 +680,45 @@ uint16_t HrTracker::estimate(float sps_hz)
             }
         }
 
+        const float r2_peak = p2_peak / (p1 + 1e-18f);
+        const float r2_wide = p2_wide / (p1 + 1e-18f);
+        const bool double_is_arterial = (p2_wide > 0.18f * p1) &&
+                                        (p4_wide > 0.04f * p2_wide);
         float harm_factor = 1.0f;
-        if (p2 > 0.75f * p1) {
-            harm_factor = (p2 > p1) ? 0.20f : 0.45f;
+        if (cand_bpm < 68.0f) {
+            if (r2_wide > 0.80f) {
+                harm_factor = 0.12f;
+            } else if (double_is_arterial) {
+                // 2f has its own 2nd harmonic at 4f: 2f is the real pulse.
+                harm_factor = 0.15f;
+            } else if (r2_wide > 0.35f) {
+                harm_factor = 0.25f;
+            } else if (cand_bpm < 60.0f && r2_peak < 0.025f) {
+                // Smooth low-frequency drift/respiration without an arterial 2nd harmonic.
+                harm_factor = 0.30f;
+            } else {
+                harm_factor = 1.0f;
+            }
         } else {
-            harm_factor = 1.0f + 0.25f * (p2 / (0.75f * p1 + 1e-18f));
+            if (r2_peak > 0.80f) {
+                harm_factor = (r2_peak > 1.05f) ? 0.20f : 0.45f;
+            } else {
+                harm_factor = 1.0f + 0.25f * clampf(r2_peak / 0.60f, 0.0f, 1.0f);
+            }
         }
-        // Only treat `cand_bpm` as a 2nd harmonic of `cand_bpm / 2` when the
-        // lower peak is strictly stronger than `cand_bpm` (true slow resting HR
-        // has a larger fundamental than 2nd harmonic). This avoids penalizing a
-        // real ~100-120 bpm pulse in the presence of a smaller ~55 bpm drift.
-        if (cand_bpm > 105.0f && kh >= k_min && ph > 1.15f * p1) {
+        if (cand_bpm > 95.0f && kh >= k_min && ph > 2.2f * p1 && r2_peak < 0.08f) {
             if (tracked_bpm_ <= 0.0f || std::fabs(cand_bpm - tracked_bpm_) > 15.0f) {
                 harm_factor *= 0.35f;
             }
+        }
+
+        // Velocity-domain (f^2) low-frequency drift attenuation below 68 bpm:
+        // arm optical/respiration/muscle-tone drift follows a strong 1/f^2
+        // spectrum, while real arterial pulses above 68 bpm get full weight.
+        float freq_w = 1.0f;
+        if (cand_bpm < 68.0f) {
+            const float u = cand_bpm / 68.0f;
+            freq_w = clampf(u * u, 0.30f, 1.0f);
         }
 
         // IMU spectral motion masking: penalize peaks sitting on the dominant
@@ -684,48 +746,60 @@ uint16_t HrTracker::estimate(float sps_hz)
             }
         }
 
-        // Physiological prior around the currently tracked HR (widens while coasting).
+        // Physiological prior around the currently tracked HR (widens while
+        // coasting; uses a higher floor when locked low so a ~50 bpm drift lock
+        // cannot outscore a stronger 90-100 bpm real pulse).
         float prior = 1.0f;
         if (tracked_bpm_ > 0.0f) {
             const float sigma = clampf(12.0f + 2.0f * static_cast<float>(coast_sec_), 12.0f, 35.0f);
             const float d = (cand_bpm - tracked_bpm_) / sigma;
-            prior = 0.20f + 0.80f * std::exp(-0.5f * d * d);
+            const float prior_floor = (tracked_bpm_ < 65.0f) ? 0.55f : 0.32f;
+            prior = prior_floor + (1.0f - prior_floor) * std::exp(-0.5f * d * d);
         }
 
-        const float score = local_e * harm_factor * mot_factor * prior;
-        if (score > best_score) {
-            best_score = score;
-            best_bpm = cand_bpm;
-            best_sqi = sqi_k;
+        const float unbiased_score = local_e * freq_w * harm_factor * mot_factor;
+        const float score = unbiased_score * prior;
+
+        const PeakCand cand{score, unbiased_score, cand_bpm, sqi_k, local_e, r2_peak};
+        if (score > best.score) {
+            best = cand;
+        }
+        if (unbiased_score > unbiased_best.unbiased) {
+            unbiased_best = cand;
+        }
+        if (tracked_bpm_ > 0.0f && std::fabs(cand_bpm - tracked_bpm_) <= 14.0f &&
+            unbiased_score > near_best.unbiased) {
+            near_best = cand;
         }
     }
 
-    last_spec_bpm_ = best_bpm;
-    last_sqi_ = best_sqi;
+    last_spec_bpm_ = best.bpm;
+    last_sqi_ = best.sqi;
 
-    if (best_bpm <= 0.0f) {
+    if (best.bpm <= 0.0f) {
         coast();
         return bpm();
     }
 
     // Initial acquisition: require 2-3 consistent estimates before showing a
     // number. Very low candidates (< 58 bpm) sit in the strap-drift band, so
-    // require 3 consistent high-SQI readings before locking there.
+    // require 3 consistent high-SQI readings with arterial 2nd-harmonic shape.
     if (tracked_bpm_ <= 0.0f) {
-        const bool very_low = best_bpm < 58.0f;
-        const float min_acq_sqi = very_low ? 0.35f : ((moving || in_onset) ? 0.28f : 0.20f);
-        if (best_sqi >= min_acq_sqi) {
+        const bool very_low = best.bpm < 58.0f;
+        const bool arterial_ok = !very_low || best.harm_ratio >= 0.025f;
+        const float min_acq_sqi = very_low ? 0.38f : ((moving || in_onset) ? 0.28f : 0.20f);
+        if (arterial_ok && best.sqi >= min_acq_sqi) {
             if (acq_count_ < acq_hist_.size()) {
-                acq_hist_[acq_count_++] = best_bpm;
+                acq_hist_[acq_count_++] = best.bpm;
             } else {
                 acq_hist_[0] = acq_hist_[1];
                 acq_hist_[1] = acq_hist_[2];
-                acq_hist_[2] = best_bpm;
+                acq_hist_[2] = best.bpm;
             }
             if (acq_count_ >= 2) {
                 std::array<float, 3> s = acq_hist_;
                 std::sort(s.begin(), s.begin() + acq_count_);
-                const bool enough = acq_count_ >= 3 || (!very_low && best_sqi >= 0.45f);
+                const bool enough = acq_count_ >= 3 || (!very_low && best.sqi >= 0.45f);
                 if ((s[acq_count_ - 1] - s[0]) <= 12.0f && enough) {
                     tracked_bpm_ = s[acq_count_ / 2];
                     coast_sec_ = 0;
@@ -736,16 +810,63 @@ uint16_t HrTracker::estimate(float sps_hz)
         return bpm();
     }
 
-    // Active tracking: coast through noisy/onset windows instead of jumping.
-    const float min_sqi = in_onset ? 0.32f : (moving ? 0.20f : 0.15f);
-    if (best_sqi < min_sqi) {
-        coast();
-        return bpm();
+    // Escape a sticky low (~40-64 bpm) lock whenever an unbiased peak in the
+    // normal heart-rate band (>= 65 bpm) genuinely outscores whatever is near
+    // the current low lock. Without this, the prior around 50 bpm can keep
+    // resetting coast_sec_ indefinitely while a real 90-100 bpm pulse is present.
+    PeakCand chosen = best;
+    if (tracked_bpm_ < 65.0f && unbiased_best.bpm >= 65.0f &&
+        unbiased_best.bpm - tracked_bpm_ > 15.0f &&
+        unbiased_best.unbiased > 1.10f * near_best.unbiased) {
+        const float excl_denom = tot_ppg - near_best.local_e;
+        const float excl_sqi = (excl_denom > 1e-18f) ? (unbiased_best.local_e / excl_denom) : 0.0f;
+        if (unbiased_best.sqi >= 0.18f || (unbiased_best.sqi >= 0.10f && excl_sqi >= 0.40f)) {
+            chosen = unbiased_best;
+            last_spec_bpm_ = chosen.bpm;
+            last_sqi_ = chosen.sqi;
+        }
     }
 
-    const float diff = best_bpm - tracked_bpm_;
+    // If a large competing peak (e.g. a 45-52 bpm strap-drift/respiration burst
+    // or a 2x harmonic) won globally, check whether the real tracked pulse is
+    // still cleanly alive once the competing peak's energy is excluded. If so,
+    // keep tracking the local peak directly instead of dropping or freezing.
+    const float raw_diff = chosen.bpm - tracked_bpm_;
+    if (std::fabs(raw_diff) > 15.0f && near_best.bpm > 0.0f) {
+        const float raw_ratio = chosen.bpm / tracked_bpm_;
+        const bool susp_drop = (tracked_bpm_ >= 68.0f && chosen.bpm < 62.0f) ||
+                               (raw_ratio >= 0.35f && raw_ratio <= 0.62f);
+        const bool susp_double = (raw_ratio >= 1.75f && raw_ratio <= 2.25f) && tracked_bpm_ >= 65.0f;
+        if (susp_drop || susp_double) {
+            const float excl_denom = tot_ppg - chosen.local_e;
+            const float near_excl_sqi = (excl_denom > 1e-18f) ? (near_best.local_e / excl_denom) : 0.0f;
+            if (near_excl_sqi >= 0.28f) {
+                const float ndiff = near_best.bpm - tracked_bpm_;
+                float alpha = clampf(0.18f + 0.32f * near_excl_sqi, 0.18f, 0.45f);
+                if (in_onset || moving) {
+                    alpha *= 0.70f;
+                }
+                const float max_slew = 6.0f;
+                tracked_bpm_ = clampf(tracked_bpm_ + clampf(alpha * ndiff, -max_slew, max_slew),
+                                      kMinBpm, kMaxBpm);
+                coast_sec_ = 0;
+                reacq_count_ = 0;
+                last_spec_bpm_ = near_best.bpm;
+                last_sqi_ = near_excl_sqi;
+                return bpm();
+            }
+        }
+    }
+
+    // Active tracking: coast through noisy/onset windows instead of jumping.
+    const float min_sqi = in_onset ? 0.32f : (moving ? 0.20f : 0.15f);
+    const float diff = chosen.bpm - tracked_bpm_;
     if (std::fabs(diff) <= 15.0f) {
-        float alpha = clampf(0.22f + 0.48f * best_sqi, 0.22f, 0.65f);
+        if (chosen.sqi < min_sqi) {
+            coast();
+            return bpm();
+        }
+        float alpha = clampf(0.22f + 0.48f * chosen.sqi, 0.22f, 0.65f);
         if (in_onset) {
             alpha *= 0.60f;
         } else if (moving) {
@@ -757,14 +878,18 @@ uint16_t HrTracker::estimate(float sps_hz)
         coast_sec_ = 0;
         reacq_count_ = 0;
     } else {
-        // Large jump (> 15 bpm): guard heavily against 0.5x subharmonic DROPS
-        // (e.g. 100 -> 50 bpm). Upward jumps from a low lock (< 65 bpm) are
-        // allowed to re-acquire quickly so a bad ~50 bpm drift lock never traps
-        // the tracker when the real pulse appears.
-        const float ratio = best_bpm / tracked_bpm_;
-        const bool is_subharm_drop = (ratio >= 0.40f && ratio <= 0.60f);
+        // Large jump (> 15 bpm):
+        //   - Guard heavily against sudden drops into 40-61 bpm or 0.5x
+        //     subharmonics (a real HR drops gradually, not 100 -> 48 in 3 s).
+        //   - Allow rapid upward recovery (2 s) out of a low (< 65 bpm) lock so
+        //     a bad ~50 bpm drift lock never traps the tracker.
+        const float ratio = chosen.bpm / tracked_bpm_;
+        const bool is_low_drop = (tracked_bpm_ >= 68.0f && chosen.bpm < 62.0f);
+        const bool is_subharm_drop = (ratio >= 0.35f && ratio <= 0.62f);
         const bool is_harm_double = (ratio >= 1.75f && ratio <= 2.25f) && tracked_bpm_ >= 65.0f;
-        const bool guard_harm = is_subharm_drop || is_harm_double;
+        const bool is_upward_escape = (tracked_bpm_ < 65.0f && chosen.bpm >= 65.0f);
+        const bool guard_drop = is_low_drop || is_subharm_drop;
+        const bool guard_harm = guard_drop || is_harm_double;
 
         const size_t kt = static_cast<size_t>(tracked_bpm_ / bpm_per_bin + 0.5f);
         float prev_e = 0.0f;
@@ -776,19 +901,34 @@ uint16_t HrTracker::estimate(float sps_hz)
             }
         }
         const float prev_sqi = prev_e / tot_ppg;
+        const float prev_excl_denom = tot_ppg - chosen.local_e;
+        const float prev_excl_sqi = (prev_excl_denom > 1e-18f) ? (prev_e / prev_excl_denom) : 0.0f;
 
-        if (guard_harm && prev_sqi >= 0.15f) {
-            // Original fundamental is still clearly present: ignore octave flip.
+        if (guard_harm && (prev_sqi >= 0.15f || prev_excl_sqi >= 0.30f)) {
+            // Original fundamental is still clearly present: ignore drop/octave flip.
+            reacq_count_ = 0;
             coast();
         } else {
-            const float need_sqi = guard_harm ? 0.40f : 0.28f;
-            const uint8_t need_cnt = guard_harm ? 6 : 3;
-            if (best_sqi >= need_sqi) {
-                if (reacq_count_ == 0 || std::fabs(best_bpm - reacq_bpm_) <= 10.0f) {
-                    reacq_bpm_ = (reacq_count_ == 0) ? best_bpm : (0.5f * reacq_bpm_ + 0.5f * best_bpm);
+            const bool drop_shape_ok = !(guard_drop && chosen.bpm < 58.0f && chosen.harm_ratio < 0.025f);
+            const float need_sqi = guard_drop ? 0.45f
+                                   : (is_harm_double ? 0.40f
+                                      : (is_upward_escape ? 0.18f : 0.28f));
+            const uint8_t need_cnt = guard_drop ? 8
+                                     : (is_harm_double ? 6
+                                        : (is_upward_escape ? 2 : 3));
+            const float eff_sqi = is_upward_escape
+                                      ? std::max(chosen.sqi,
+                                                 (tot_ppg - near_best.local_e > 1e-18f)
+                                                     ? (chosen.local_e / (tot_ppg - near_best.local_e))
+                                                     : 0.0f)
+                                      : chosen.sqi;
+            if (drop_shape_ok && eff_sqi >= need_sqi) {
+                if (reacq_count_ == 0 || std::fabs(chosen.bpm - reacq_bpm_) <= 10.0f) {
+                    reacq_bpm_ = (reacq_count_ == 0) ? chosen.bpm
+                                                     : (0.5f * reacq_bpm_ + 0.5f * chosen.bpm);
                     ++reacq_count_;
                 } else {
-                    reacq_bpm_ = best_bpm;
+                    reacq_bpm_ = chosen.bpm;
                     reacq_count_ = 1;
                 }
                 if (reacq_count_ >= need_cnt) {
