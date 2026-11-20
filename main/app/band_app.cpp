@@ -282,6 +282,9 @@ void BandApp::dispatch(UiAction action)
             break;
         case UiAction::SaveRpe:
             protocolSetRpe(ui_.rpe_value);
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::Tick);
+            }
             ESP_LOGI(TAG, "rpe saved: %u", static_cast<unsigned>(ui_.rpe_value));
             break;
         case UiAction::DismissAlert:
@@ -331,6 +334,9 @@ void BandApp::handleProtocol(uint8_t notice)
             if (cue_ != nullptr) {
                 cue_->play(CueKind::OverZone);
             }
+            if (!above_zone_dismissed_) {
+                uiRaiseAlert(ui_, UiAlert::AboveZone, now);
+            }
             break;
         case ProtocolNotice::CueAssignment:
             uiRaiseAlert(ui_, UiAlert::Assignment, now);
@@ -339,8 +345,12 @@ void BandApp::handleProtocol(uint8_t notice)
             }
             break;
         case ProtocolNotice::CueEaseOff:
+            above_zone_ms_ = 0;
+            in_zone_ms_ = 0;
+            above_zone_dismissed_ = true;
             uiClearAlert(ui_, UiAlert::AboveZone);
             if (cue_ != nullptr) {
+                cue_->resetOverZone();
                 cue_->play(CueKind::EaseOff);
             }
             break;
@@ -359,6 +369,7 @@ void BandApp::handleProtocol(uint8_t notice)
 void BandApp::pollConditions(uint32_t now_ms)
 {
     const SensorData data = sensors_ != nullptr ? sensors_->snapshot() : SensorData{};
+    now_ms = nowMs();
     const UiStatus status = uiStatusSnapshot();
 
     // HR zone: the condition has to hold briefly before it takes over the
@@ -433,9 +444,11 @@ void BandApp::pollConditions(uint32_t now_ms)
         low_battery_raised_ = false;
     }
 
-    // Signal quality: weak contact has to persist briefly before it replaces the
-    // screen; a good reading clears it again.
-    const bool weak = SensorStore::hrFresh(data.hr, now_ms, kHrMaxAgeMs) &&
+    // Signal quality: only interrupt with the full-screen alert if weak contact
+    // persists for kSignalWeakHoldMs (15 s) with no locked BPM. Normal 5-7 s
+    // acquisition and brief low-PI bicep dips stay on the Home screen instead.
+    const bool weak = freshFor(data.hr.updated_ms, now_ms, kHrMaxAgeMs) &&
+                      data.hr.reading.bpm == 0 &&
                       data.hr.reading.contact == ContactState::Weak;
     if (weak) {
         if (weak_ms_ == 0) {
@@ -509,23 +522,24 @@ void BandApp::syncUiState()
 
     const UiScreen screen = uiScreen(ui_);
     const uint8_t slot = static_cast<uint8_t>(screen);
-    ui_state_->home_page = ui_.home_page;
-    ui_state_->screen = slot;
-    ui_state_->list_index = ui_.list_index[slot];
-    ui_state_->list_top = ui_.list_top[slot];
-    ui_state_->diag_page = ui_.diag_page;
-    ui_state_->led_pattern = ui_.led_pattern;
-    ui_state_->request_kind = static_cast<uint8_t>(ui_.request_kind);
-    ui_state_->request_state = static_cast<uint8_t>(ui_.request_state);
-    ui_state_->request_ms = ui_.request_ms;
-    ui_state_->rpe_draft = ui_.rpe_draft;
-    ui_state_->alert = static_cast<uint8_t>(ui_.alert);
-    ui_state_->asleep = ui_.asleep;
-    ui_state_->dimmed = ui_.dimmed;
-    ui_state_->locked = ui_.locked;
-    ui_state_->buzzer_on = ui_.buzzer_on;
-    ui_state_->brightness = ui_.brightness;
-    ui_state_->resting = ui_.resting;
+    BandUiSnapshot next{};
+    next.home_page = ui_.home_page;
+    next.screen = slot;
+    next.list_index = ui_.list_index[slot];
+    next.list_top = ui_.list_top[slot];
+    next.diag_page = ui_.diag_page;
+    next.led_pattern = ui_.led_pattern;
+    next.request_kind = static_cast<uint8_t>(ui_.request_kind);
+    next.request_state = static_cast<uint8_t>(ui_.request_state);
+    next.request_ms = ui_.request_ms;
+    next.rpe_draft = ui_.rpe_draft;
+    next.alert = static_cast<uint8_t>(ui_.alert);
+    next.asleep = ui_.asleep;
+    next.dimmed = ui_.dimmed;
+    next.locked = ui_.locked;
+    next.buzzer_on = ui_.buzzer_on;
+    next.brightness = ui_.brightness;
+    next.resting = ui_.resting;
 
     // The longest hold drives the one progress bar, so a chord shows a single
     // growing bar instead of two overlapping ones.
@@ -538,7 +552,8 @@ void BandApp::syncUiState()
             }
         }
     }
-    ui_state_->hold_percent = hold;
+    next.hold_percent = hold;
+    ui_state_->set(next);
 }
 
 }  // namespace band

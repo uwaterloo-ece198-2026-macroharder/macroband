@@ -365,10 +365,7 @@ UiAction longPress(UiState &state, uint8_t source, uint32_t now_ms)
                 pop(state);
                 return UiAction::None;
             }
-            if (state.request_state == UiRequestState::Confirm ||
-                state.request_state == UiRequestState::Sent) {
-                state.request_state = UiRequestState::Idle;
-            }
+            state.request_state = UiRequestState::Idle;
             state.home_page = 0;
             state.depth = 1;
             return UiAction::Cancel;
@@ -460,8 +457,10 @@ UiAction uiHandle(UiState &state, const UiInput &input)
             if (input.source == kUrgentMask) {
                 // O + V: urgent help, same states as a call with louder copy.
                 // It always starts a fresh send, even when a normal call is
-                // already waiting or the screen is locked, because the urgent
-                // request is a safety action.
+                // already waiting, an alert is showing, or the screen is
+                // locked, because the urgent request is a safety action.
+                state.alert = UiAlert::None;
+                state.alert_ttl_ms = 0;
                 openRequest(state, UiRequestKind::Urgent, UiRequestState::Confirm,
                             input.now_ms);
                 return sendRequest(state, input.now_ms);

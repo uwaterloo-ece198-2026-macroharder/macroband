@@ -11,6 +11,7 @@
 #include "app/ui_status.hpp"
 #include "cJSON.h"
 #include "config/band_config.hpp"
+#include "config/ui_config.hpp"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "irq/app_event.hpp"
@@ -35,6 +36,7 @@ struct UploadState {
     uint8_t rpe_pending = 0;       // 0 = nothing to attach
     bool request_pending = false;
     bool request_urgent = false;
+    uint32_t request_ready_ms = 0;  // held for kUndoWindowMs so `<` can undo
     uint32_t request_seq = kNoSeq;  // set once the carrying frame was notified
     // Bumped whenever a request is queued or cancelled. The frame task captures
     // it so a late notify cannot attribute an older frame to a newer request.
@@ -43,6 +45,39 @@ struct UploadState {
 
 portMUX_TYPE g_lock = portMUX_INITIALIZER_UNLOCKED;
 UploadState g_session{};
+
+// Ring of recently applied command IDs (only accessed from NimBLE host task).
+// Prevents duplicate delivery (e.g. relay poller racing /api/ingest commands)
+// from resetting mid-set reps or re-alerting the participant.
+constexpr size_t kRecentCmdCapacity = 16;
+int32_t g_recent_cmds[kRecentCmdCapacity]{};
+size_t g_recent_cmd_head = 0;
+size_t g_recent_cmd_count = 0;
+
+bool wasCommandApplied(int32_t cmd_id)
+{
+    if (cmd_id <= 0) {
+        return false;
+    }
+    for (size_t i = 0; i < g_recent_cmd_count; ++i) {
+        if (g_recent_cmds[i] == cmd_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void recordCommandApplied(int32_t cmd_id)
+{
+    if (cmd_id <= 0) {
+        return;
+    }
+    g_recent_cmds[g_recent_cmd_head] = cmd_id;
+    g_recent_cmd_head = (g_recent_cmd_head + 1) % kRecentCmdCapacity;
+    if (g_recent_cmd_count < kRecentCmdCapacity) {
+        ++g_recent_cmd_count;
+    }
+}
 
 // Only the single frame task touches these between build and notify.
 bool g_frame_has_rpe = false;
@@ -129,6 +164,13 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
         cJSON_Delete(root);
         return result;
     }
+    if (wasCommandApplied(result.cmd_id)) {
+        ESP_LOGI(TAG, "command id=%ld duplicate; re-acking without re-applying",
+                 static_cast<long>(result.cmd_id));
+        result.known = true;
+        cJSON_Delete(root);
+        return result;
+    }
 
     if (std::strcmp(cmd->valuestring, "set_zone") == 0) {
         const int32_t low = jsonInt(cJSON_GetObjectItemCaseSensitive(root, "low_bpm"));
@@ -208,6 +250,9 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
         ESP_LOGW(TAG, "unknown command \"%s\"", cmd->valuestring);
     }
 
+    if (result.known) {
+        recordCommandApplied(result.cmd_id);
+    }
     cJSON_Delete(root);
     return result;
 }
@@ -278,13 +323,16 @@ void protocolSetRpe(uint8_t value)
 
 void protocolQueueRequest(bool urgent)
 {
+    const uint32_t ready_ms = nowMs() + ui_cfg::kUndoWindowMs;
     portENTER_CRITICAL(&g_lock);
     g_session.request_pending = true;
     g_session.request_urgent = urgent;
+    g_session.request_ready_ms = ready_ms;
     g_session.request_seq = kNoSeq;
     ++g_session.request_generation;
     portEXIT_CRITICAL(&g_lock);
-    ESP_LOGI(TAG, "%s request queued", urgent ? "urgent" : "call");
+    ESP_LOGI(TAG, "%s request queued (undo window %lu ms)", urgent ? "urgent" : "call",
+             static_cast<unsigned long>(ui_cfg::kUndoWindowMs));
 }
 
 void protocolCancelRequest()
@@ -327,6 +375,12 @@ size_t protocolBuildFrame(char *out, size_t capacity, uint32_t seq, uint32_t now
     }
 
     const SensorData data = g_sensors->snapshot();
+    // Sample current monotonic time after the snapshot so sensor_task preemption
+    // cannot make updated_ms appear newer than `now_ms`.
+    const uint32_t sample_now_ms = nowMs();
+    if (static_cast<int32_t>(sample_now_ms - now_ms) > 0) {
+        now_ms = sample_now_ms;
+    }
     const UiStatus status = uiStatusSnapshot();
     const UploadState session = sessionSnapshot();
 
@@ -358,7 +412,11 @@ size_t protocolBuildFrame(char *out, size_t capacity, uint32_t seq, uint32_t now
     apos = appendf(activity, sizeof(activity), apos, "%s\"resting\":%s", apos > 0 ? "," : "",
                    session.resting ? "true" : "false");
 
-    const bool include_request = session.request_pending && session.request_seq == kNoSeq;
+    // Hold a queued request until the 5 s undo window closes so `<` genuinely
+    // retracts it before it reaches the server.
+    const bool include_request =
+        session.request_pending && session.request_seq == kNoSeq &&
+        static_cast<int32_t>(now_ms - session.request_ready_ms) >= 0;
     if (include_request) {
         apos = appendf(activity, sizeof(activity), apos, "%s\"request\":\"%s\"",
                        apos > 0 ? "," : "", session.request_urgent ? "urgent" : "call");

@@ -212,16 +212,23 @@ bool activityServiceSnapshot(ActivitySnapshot &out, uint32_t now_ms)
     lock();
     ActivityWindow window;
     (void)g_agg.cut(now_ms);
-    // Drain to the newest: if the caller was slow, the older windows are gone
-    // either way, and a stale one is worse than none.
+    // Drain to the newest freshly closed window. Only return true when a new
+    // window actually closed: re-emitting the previous g_latest on low coverage
+    // or a stalled IMU would double-count reps and timed_s on the server.
+    bool got_new = false;
     while (g_agg.takeWindow(window)) {
         g_latest.window = window;
         g_latest.valid = true;
+        got_new = true;
     }
     g_latest.gate = g_gate;
-    out = g_latest;
+    if (got_new) {
+        out = g_latest;
+    } else {
+        out = ActivitySnapshot{};
+    }
     unlock();
-    return out.valid;
+    return got_new;
 }
 
 void activityServiceTotals(ActivityTotals &out)

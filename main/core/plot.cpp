@@ -30,9 +30,9 @@ size_t normalizePlot(const uint32_t *history, size_t count, uint8_t *out, size_t
         }
         return count;
     }
-    const uint32_t span = hi - lo;
+    const uint64_t span = hi - lo;
     for (size_t i = 0; i < count; ++i) {
-        out[i] = static_cast<uint8_t>(((history[i] - lo) * 255u) / span);
+        out[i] = static_cast<uint8_t>((static_cast<uint64_t>(history[i] - lo) * 255u) / span);
     }
     return count;
 }

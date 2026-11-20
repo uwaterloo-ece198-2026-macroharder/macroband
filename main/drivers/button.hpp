@@ -5,6 +5,7 @@
 
 #include "config/band_config.hpp"
 #include "esp_err.h"
+#include "freertos/FreeRTOS.h"
 #include "irq/app_event.hpp"
 #include "irq/irq.hpp"
 
@@ -41,14 +42,26 @@ private:
         bool long_sent = false;
     };
 
+    struct PendingEvents {
+        std::array<AppEvent, 8> items{};
+        size_t count = 0;
+        void push(AppEventType type, uint8_t source, uint32_t now_ms)
+        {
+            if (count < items.size()) {
+                items[count++] = AppEvent{type, source, now_ms};
+            }
+        }
+    };
+
     static IrqResult irqHandler(void *ctx, const IrqEvent &ev);
     esp_err_t registerIrq(IrqBus &irq);
-    void update(size_t index, uint32_t now_ms, bool have_raw, bool raw);
+    void update(size_t index, uint32_t now_ms, bool have_raw, bool raw, PendingEvents &out);
     void onStableDown(size_t index, uint32_t now_ms);
-    void updateChord(uint32_t now_ms);
-    void emit(AppEventType type, uint8_t source, uint32_t now_ms);
+    void updateChord(uint32_t now_ms, PendingEvents &out);
+    void flushEvents(const PendingEvents &out);
     uint8_t heldMask() const;
 
+    mutable portMUX_TYPE mux_ = portMUX_INITIALIZER_UNLOCKED;
     std::array<ButtonState, 3> buttons_{};
     AppEventBus *events_ = nullptr;
     bool use_irq_ = false;

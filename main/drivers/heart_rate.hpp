@@ -30,7 +30,7 @@ public:
     uint16_t maxBpm() const { return max_bpm_; }
 
 private:
-    static constexpr size_t kCapacity = 1000;  // up to 10 s at 100 Hz
+    static constexpr size_t kCapacity = 300;  // 10 s up to 30 Hz (PPG runs at 25 Hz)
 
     esp_health_hr_handle_t handle_ = nullptr;
     std::array<float, kCapacity> samples_{};

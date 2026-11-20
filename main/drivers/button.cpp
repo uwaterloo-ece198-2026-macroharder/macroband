@@ -101,49 +101,67 @@ IrqResult ButtonManager::irqHandler(void *ctx, const IrqEvent &ev)
 void ButtonManager::onEdge(const IrqEvent &ev)
 {
     const size_t index = static_cast<size_t>(ev.id) - static_cast<size_t>(IrqId::Button0);
-    if (index < buttons_.size()) {
-        const uint32_t now = nowMs();
-        update(index, now, true, ev.level != 0);
-        // A debounced transition can land exactly on an edge; run the chord and
-        // long-press resolution here too so nothing waits for the next tick.
-        updateChord(now);
+    if (index >= buttons_.size()) {
+        return;
     }
+    PendingEvents pending{};
+    const uint32_t now = nowMs();
+    portENTER_CRITICAL(&mux_);
+    update(index, now, true, ev.level != 0, pending);
+    // A debounced transition can land exactly on an edge; run the chord and
+    // long-press resolution here too so nothing waits for the next tick.
+    updateChord(now, pending);
+    portEXIT_CRITICAL(&mux_);
+    flushEvents(pending);
 }
 
 void ButtonManager::tick()
 {
+    PendingEvents pending{};
     const uint32_t now = nowMs();
+    bool levels[3]{};
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+        if (buttons_[i].pin != GPIO_NUM_NC) {
+            levels[i] = gpio_get_level(buttons_[i].pin) != 0;
+        }
+    }
+
+    portENTER_CRITICAL(&mux_);
     for (size_t i = 0; i < buttons_.size(); ++i) {
         if (use_irq_) {
             // The edge ISR owns raw sampling; only advance the debounce and
             // long-press timers here.
-            update(i, now, false, false);
+            update(i, now, false, false, pending);
             // A suppressed hold that was released before the dispatcher ran
             // never produces a stable transition, so clear it from the pin.
             const uint8_t bit = static_cast<uint8_t>(1u << i);
             if ((suppress_mask_ & bit) != 0 && !buttons_[i].stable &&
-                buttons_[i].pin != GPIO_NUM_NC &&
-                gpio_get_level(buttons_[i].pin) == 0) {
+                buttons_[i].pin != GPIO_NUM_NC && !levels[i]) {
                 suppress_mask_ = static_cast<uint8_t>(suppress_mask_ & ~bit);
             }
         } else {
-            update(i, now, true, gpio_get_level(buttons_[i].pin) != 0);
+            update(i, now, true, levels[i], pending);
         }
     }
-    updateChord(now);
+    updateChord(now, pending);
+    portEXIT_CRITICAL(&mux_);
+    flushEvents(pending);
 }
 
 void ButtonManager::suppressUntilRelease()
 {
-    suppress_mask_ = 0;
+    uint8_t mask = 0;
     for (size_t i = 0; i < buttons_.size(); ++i) {
         if (buttons_[i].pin != GPIO_NUM_NC && gpio_get_level(buttons_[i].pin) != 0) {
-            suppress_mask_ |= static_cast<uint8_t>(1u << i);
+            mask |= static_cast<uint8_t>(1u << i);
         }
     }
-    if (suppress_mask_ != 0) {
+    portENTER_CRITICAL(&mux_);
+    suppress_mask_ = mask;
+    portEXIT_CRITICAL(&mux_);
+    if (mask != 0) {
         ESP_LOGI(TAG, "boot hold consumed, swallowing mask 0x%02x until release",
-                 static_cast<unsigned>(suppress_mask_));
+                 static_cast<unsigned>(mask));
     }
 }
 
@@ -152,12 +170,20 @@ uint16_t ButtonManager::holdPermille(size_t index) const
     if (index >= buttons_.size()) {
         return 0;
     }
-    const ButtonState &state = buttons_[index];
+    portENTER_CRITICAL(&mux_);
+    const ButtonState state = buttons_[index];
+    const uint8_t suppressed = suppress_mask_;
+    portEXIT_CRITICAL(&mux_);
+
     if (state.pin == GPIO_NUM_NC || !state.stable ||
-        (suppress_mask_ & static_cast<uint8_t>(1u << index)) != 0) {
+        (suppressed & static_cast<uint8_t>(1u << index)) != 0) {
         return 0;
     }
-    const uint32_t held_ms = nowMs() - state.pressed_ms;
+    const uint32_t now = nowMs();
+    if (static_cast<int32_t>(now - state.pressed_ms) <= 0) {
+        return 0;
+    }
+    const uint32_t held_ms = now - state.pressed_ms;
     if (held_ms >= kButtonLongPressMs) {
         return 1000;
     }
@@ -175,7 +201,8 @@ uint8_t ButtonManager::heldMask() const
     return mask;
 }
 
-void ButtonManager::update(size_t index, uint32_t now_ms, bool have_raw, bool raw)
+void ButtonManager::update(size_t index, uint32_t now_ms, bool have_raw, bool raw,
+                           PendingEvents &out)
 {
     ButtonState &state = buttons_[index];
     if (state.pin == GPIO_NUM_NC) {
@@ -188,24 +215,25 @@ void ButtonManager::update(size_t index, uint32_t now_ms, bool have_raw, bool ra
     }
 
     if (state.raw != state.stable && (now_ms - state.raw_change_ms) >= kButtonDebounceMs) {
-        state.stable = state.raw;
         const uint8_t bit = static_cast<uint8_t>(1u << index);
         if (state.raw) {
             state.pressed_ms = now_ms;
             state.long_sent = false;
+            state.stable = true;
             if ((suppress_mask_ & bit) != 0) {
                 // Already handled before the app/IRQ tasks existed.
                 state.long_sent = true;
                 return;
             }
             onStableDown(index, now_ms);
-            emit(AppEventType::ButtonDown, static_cast<uint8_t>(index), now_ms);
+            out.push(AppEventType::ButtonDown, static_cast<uint8_t>(index), now_ms);
         } else {
+            state.stable = false;
             if ((suppress_mask_ & bit) != 0) {
                 suppress_mask_ = static_cast<uint8_t>(suppress_mask_ & ~bit);
                 return;
             }
-            emit(AppEventType::ButtonUp, static_cast<uint8_t>(index), now_ms);
+            out.push(AppEventType::ButtonUp, static_cast<uint8_t>(index), now_ms);
         }
     }
 }
@@ -235,7 +263,7 @@ void ButtonManager::onStableDown(size_t index, uint32_t now_ms)
     chord_armed_ = true;
 }
 
-void ButtonManager::updateChord(uint32_t now_ms)
+void ButtonManager::updateChord(uint32_t now_ms, PendingEvents &out)
 {
     if (chord_armed_) {
         if ((heldMask() & chord_mask_) == 0) {
@@ -252,7 +280,7 @@ void ButtonManager::updateChord(uint32_t now_ms)
                         buttons_[i].long_sent = true;
                     }
                 }
-                emit(AppEventType::Combo, mask, now_ms);
+                out.push(AppEventType::Combo, mask, now_ms);
             }
         }
     }
@@ -262,20 +290,22 @@ void ButtonManager::updateChord(uint32_t now_ms)
         if (state.stable && !state.long_sent &&
             (now_ms - state.pressed_ms) >= kButtonLongPressMs) {
             state.long_sent = true;
-            emit(AppEventType::ButtonLong, static_cast<uint8_t>(i), now_ms);
+            out.push(AppEventType::ButtonLong, static_cast<uint8_t>(i), now_ms);
         }
     }
 }
 
-void ButtonManager::emit(AppEventType type, uint8_t source, uint32_t now_ms)
+void ButtonManager::flushEvents(const PendingEvents &out)
 {
     if (events_ == nullptr) {
         return;
     }
-    AppEvent ev{type, source, now_ms};
-    if (!events_->post(ev)) {
-        ESP_LOGW(TAG, "app event queue full, dropped button type %u source 0x%02x",
-                 static_cast<unsigned>(type), static_cast<unsigned>(source));
+    for (size_t i = 0; i < out.count; ++i) {
+        if (!events_->post(out.items[i])) {
+            ESP_LOGW(TAG, "app event queue full, dropped button type %u source 0x%02x",
+                     static_cast<unsigned>(out.items[i].type),
+                     static_cast<unsigned>(out.items[i].source));
+        }
     }
 }
 

@@ -704,7 +704,7 @@ void DisplayUi::applyFrame(const UiFrame &frame)
             }
         } else if (!lv_obj_has_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN)) {
             lv_obj_add_flag(bar_hold_, LV_OBJ_FLAG_HIDDEN);
-            showHints(true);
+            showHints(hints_present);
         }
     }
 

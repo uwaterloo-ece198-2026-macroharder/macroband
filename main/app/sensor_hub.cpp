@@ -134,6 +134,8 @@ void SensorHub::readImu(uint32_t now)
     ImuSample sample;
     esp_err_t err = imu_.read(sample);
     if (err == ESP_OK) {
+        last_imu_sample_ = sample;
+        last_imu_sample_ms_ = now;
         store_->setImu(sample, now);
         // The activity window is a measurement pipeline of its own: it consumes
         // the raw sample, not a snapshot of the store (ACTIVITY_SCORING §9).
@@ -161,54 +163,76 @@ void SensorHub::readPpg(uint32_t now)
         } else {
             ppg_sample_total_ += static_cast<uint32_t>(got);
         }
+        ppg_sec_samples_ += static_cast<uint32_t>(got);
+
+        HrImuInput imu_in{};
+        if (imu_ready_ && last_imu_sample_.valid &&
+            freshFor(last_imu_sample_ms_, now, 200)) {
+            imu_in.accel_x = last_imu_sample_.accel_x;
+            imu_in.accel_y = last_imu_sample_.accel_y;
+            imu_in.accel_z = last_imu_sample_.accel_z;
+            imu_in.gyro_x = last_imu_sample_.gyro_x;
+            imu_in.gyro_y = last_imu_sample_.gyro_y;
+            imu_in.gyro_z = last_imu_sample_.gyro_z;
+            imu_in.valid = true;
+        }
+
         uint32_t max_ir = 0;
         for (size_t i = 0; i < got; ++i) {
             if (ir[i] > max_ir) {
                 max_ir = ir[i];
             }
             if (ir[i] > kPpgFingerThreshold) {
+                contact_lost_samples_ = 0;
                 const PpgStep step = ppg_signal_.update(ir[i]);
                 if (step.jump) {
-                    // The level stepped (band put on, bumped, strap shifted).
-                    // The HR algorithm counts a step as beats, so start its
-                    // window over rather than let the step in.
+                    // esp_health has no step absorption, so restart its window
+                    // for clean ALG_BPM diagnostics. HrTracker absorbs the step
+                    // inline without blanking BPM.
                     hr_.reset();
-                    bpm_smoother_.reset();
-                    pulse_trace_.reset();
                 }
-                // IR, not red: on the arm the IR pulse is usually the stronger
-                // channel. Red only worked on a fingertip, where either
-                // channel has plenty of signal.
                 hr_.addSample(ir[i]);
-                // Every sample goes to the plot: a beat's upstroke is only a
-                // few samples long.
-                const TraceStep trace = pulse_trace_.update(step.ac, ir[i]);
+
+                // Motion-cleaned, bandpass-filtered PPG drives both the primary
+                // HR tracker and the live OLED waveform trace.
+                const float clean = hr_tracker_.pushSample(ir[i], imu_in);
+                // PulseTrace negates its input (raw IR dips on systole); passing
+                // -clean * ir restores its expected sign and count scale.
+                const float trace_ac = -clean * static_cast<float>(ir[i]);
+                const TraceStep trace = pulse_trace_.update(trace_ac, ir[i]);
                 store_->pushIrHistory(plotLevel(trace.value), trace.beat);
             } else {
-                // Contact broke for this sample. Skipping it but keeping the
-                // buffer would join the waveform on either side of the gap as
-                // if no time had passed, which the HR algorithm reads as a
-                // wrong beat interval. Start the window over instead.
+                // Contact broke for this sample. Wait ~200 ms (5 samples) before
+                // resetting HrTracker so a lone 1-sample glitch never wipes an
+                // active lock, while genuine strap removal clears promptly.
                 hr_.reset();
                 ppg_signal_.reset();
-                bpm_smoother_.reset();
                 pulse_trace_.reset();
+                if (contact_lost_samples_ < 255) {
+                    ++contact_lost_samples_;
+                }
+                if (contact_lost_samples_ >= 5) {
+                    hr_tracker_.reset();
+                }
                 // Flat trace while contact is broken, instead of freezing.
                 store_->pushIrHistory(plotLevel(0.0f), false);
             }
         }
-        // Contact is judged on the newest sample: a gap earlier in this batch
-        // has already restarted the window above.
+        // Contact is judged on the newest sample.
         const bool finger_present = ir[got - 1] > kPpgFingerThreshold;
 
         store_->setPpg({red[got - 1], ir[got - 1]}, now);
 
         if (finger_present) {
-            // Smoothed result (core/ppg_signal): one wild window cannot
-            // reach the screen or the server.
-            const uint16_t bpm = bpm_smoother_.value();
+            const uint16_t bpm = hr_tracker_.bpm();
             const uint16_t permille = ppg_signal_.perfusionPermille();
-            const ContactState contact = contactFor(max_ir, permille);
+            ContactState contact = contactFor(max_ir, permille);
+            // On the bicep, PI routinely hovers around 0.0%-0.1%; once
+            // HrTracker holds a valid locked HR and IR sees tissue, keep
+            // contact Good so the UI/frame does not flicker to "Signal weak".
+            if (contact == ContactState::Weak && bpm > 0) {
+                contact = ContactState::Good;
+            }
             store_->setHr({bpm, permille, contact}, now);
             if (contact != last_contact_) {
                 last_contact_ = contact;
@@ -228,9 +252,15 @@ void SensorHub::readPpg(uint32_t now)
         // FIFO overflow: the stream has a discontinuity.
         hr_.reset();
         ppg_signal_.reset();
-        bpm_smoother_.reset();
+        hr_tracker_.reset();
         pulse_trace_.reset();
+        contact_lost_samples_ = 0;
+        ppg_sec_gap_ = true;
         store_->clearHr(now);
+        if (last_contact_ != ContactState::None) {
+            last_contact_ = ContactState::None;
+            activityServiceSetHrContact(false);
+        }
     } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "MAX30102 read: %s", esp_err_to_name(err));
     }
@@ -243,11 +273,11 @@ void SensorHub::logTelemetry(uint32_t now)
 {
     const SensorData snap = store_->snapshot();
 
-    // Fields for checking BPM against a watch or a counted pulse: ALG_BPM is
-    // the algorithm's latest raw result (before smoothing), BEAT_BPM the beat
-    // detector's last beat-to-beat interval, SPS the PPG sample rate measured
-    // since the first sample. The algorithm assumes kPpgSampleRateHz, so a
-    // real rate above it makes every BPM read low by the same ratio.
+    // Fields for checking BPM against a watch or a counted pulse: BPM is
+    // HrTracker's motion-cleaned tracked value, SPEC its raw spectral peak,
+    // SQI its peak energy share, ALG_BPM esp_health's raw output for
+    // comparison, BEAT_BPM the trace detector's last interval, SPS the
+    // measured PPG sample rate.
     const uint32_t interval = pulse_trace_.lastIntervalSamples();
     const unsigned beat_bpm =
         interval != 0 ? static_cast<unsigned>((60u * kPpgSampleRateHz + interval / 2) / interval)
@@ -260,7 +290,7 @@ void SensorHub::logTelemetry(uint32_t now)
 
     ESP_LOGI("OXIMETER",
              "RAW_IR:%6lu RAW_RED:%6lu BPM:%3u CONTACT:%s PI:%u.%u%% ALG_BPM:%3d BEAT_BPM:%3u "
-             "SPS:%lu.%02lu",
+             "SPS:%lu.%02lu SPEC:%3u SQI:%3u%% MOT:%u",
              static_cast<unsigned long>(snap.ppg.reading.ir),
              static_cast<unsigned long>(snap.ppg.reading.red),
              static_cast<unsigned>(snap.hr.reading.bpm),
@@ -270,7 +300,10 @@ void SensorHub::logTelemetry(uint32_t now)
              snap.hr.reading.perfusion_permille / 10,
              snap.hr.reading.perfusion_permille % 10, hr_.bpm(), beat_bpm,
              static_cast<unsigned long>(sps_x100 / 100),
-             static_cast<unsigned long>(sps_x100 % 100));
+             static_cast<unsigned long>(sps_x100 % 100),
+             static_cast<unsigned>(hr_tracker_.lastSpectralBpm()),
+             static_cast<unsigned>(hr_tracker_.sqiPercent()),
+             hr_tracker_.moving() ? 1u : 0u);
 
     const ImuSample &s = snap.imu.sample;
     if (s.valid) {
@@ -327,8 +360,20 @@ void SensorHub::run()
         now = nowMs();
 
         if (now - last_hr_process_ms_ >= 1000) {
+            const uint32_t dt_ms = now - last_hr_process_ms_;
+            if (last_hr_process_ms_ != 0 && !ppg_sec_gap_ && dt_ms >= 500 && dt_ms <= 2000) {
+                const float inst_sps = static_cast<float>(ppg_sec_samples_) * 1000.0f /
+                                       static_cast<float>(dt_ms);
+                if (inst_sps >= 20.0f && inst_sps <= 30.0f) {
+                    measured_sps_ = 0.85f * measured_sps_ + 0.15f * inst_sps;
+                }
+            }
+            ppg_sec_samples_ = 0;
+            ppg_sec_gap_ = false;
             last_hr_process_ms_ = now;
-            bpm_smoother_.push(hr_.process());
+
+            hr_tracker_.estimate(measured_sps_);
+            (void)hr_.process();
         }
 
         if (now - last_log_ms_ >= 1000) {

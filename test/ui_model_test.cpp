@@ -779,6 +779,25 @@ void testDimThenSleep()
     expect(!state.dimmed, "waking also restores full contrast");
 }
 
+void testUrgentClearsAlertAndCancelClearsFailedRequest()
+{
+    UiState state;
+    band::uiRaiseAlert(state, band::UiAlert::AboveZone, 1'000);
+    expect(state.alert == band::UiAlert::AboveZone, "alert is active before urgent chord");
+    expect(band::uiHandle(state, combo(0b101, 2'000)) == UiAction::UrgentRequest,
+           "O+V sends urgent request");
+    expect(state.alert == band::UiAlert::None, "urgent chord clears alert so Call screen shows");
+    expect(band::uiScreen(state) == band::UiScreen::Call, "Call screen is visible");
+
+    // Time out into Failed, then long < must clear request_state completely.
+    (void)band::uiTick(state, 2'000 + band::ui_cfg::kRequestTimeoutMs, kSleepMs);
+    expect(state.request_state == band::UiRequestState::Failed, "request timed out");
+    expect(band::uiHandle(state, longPress(kNext, 20'000)) == UiAction::Cancel,
+           "long < cancels from Failed call");
+    expect(state.request_state == band::UiRequestState::Idle, "cancel clears Failed request_state");
+    expect(!band::uiRequestActive(state), "no active request after cancel");
+}
+
 }  // namespace
 
 int main()
@@ -815,6 +834,7 @@ int main()
     testConfirmCanSleep();
     testAlertPriority();
     testDimThenSleep();
+    testUrgentClearsAlertAndCancelClearsFailedRequest();
 
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);

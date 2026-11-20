@@ -53,7 +53,8 @@ private:
     StatusLeds *leds_ = nullptr;
     Buzzer *buzzer_ = nullptr;
     bool buzzer_enabled_ = true;
-    bool pattern_audible_ = true;  // this pattern ignores the mute (safety cue)
+    bool pattern_audible_ = true;
+    bool pattern_is_safety_ = false;  // safety cues ignore participant mute
     const Step *pattern_ = nullptr;
     size_t pattern_len_ = 0;
     size_t pattern_index_ = 0;
