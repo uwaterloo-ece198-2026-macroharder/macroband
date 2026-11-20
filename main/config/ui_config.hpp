@@ -25,6 +25,7 @@ inline constexpr uint32_t kSleepTimeoutMs = 30000;
 inline constexpr uint32_t kUndoWindowMs = 5000;
 inline constexpr uint32_t kAckDwellMs = 3000;
 inline constexpr uint32_t kRequestTimeoutMs = 15000;
+inline constexpr uint32_t kHelpHandledTtlMs = 6000;
 
 // Alerts. Above-zone and link-lost conditions have to hold for a moment before
 // the full-screen alert replaces the current screen, so a single noisy sample

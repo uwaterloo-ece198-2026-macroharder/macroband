@@ -737,8 +737,10 @@ void testAlertPriority()
     expect(state.alert == band::UiAlert::AboveZone, "above-zone alert is raised");
     band::uiRaiseAlert(state, band::UiAlert::Assignment, 1'100);
     expect(state.alert == band::UiAlert::Assignment, "assignment outranks above-zone");
+    band::uiRaiseAlert(state, band::UiAlert::HelpHandled, 1'150, band::ui_cfg::kHelpHandledTtlMs);
+    expect(state.alert == band::UiAlert::HelpHandled, "help-handled outranks assignment");
     band::uiRaiseAlert(state, band::UiAlert::LinkLost, 1'200);
-    expect(state.alert == band::UiAlert::Assignment, "a lower alert cannot replace it");
+    expect(state.alert == band::UiAlert::HelpHandled, "a lower alert cannot replace it");
 
     // O dismisses the alert instead of opening the Menu.
     expect(activate(state, 1'300) == UiAction::DismissAlert, "O dismisses the alert");
@@ -756,6 +758,19 @@ void testAlertPriority()
     band::uiRaiseAlert(state, band::UiAlert::SignalWeak, 4'000);
     band::uiClearAlert(state, band::UiAlert::SignalWeak);
     expect(state.alert == band::UiAlert::None, "the app can clear a condition alert");
+
+    // Staff marking a call handled clears any active Call screen/timer and
+    // raises the HelpHandled confirmation alert without a later SendFailed.
+    band::uiHandle(state, longPress(kOk, 5'000));
+    expect(band::uiScreen(state) == band::UiScreen::Call, "call screen is open");
+    expect(state.request_state == band::UiRequestState::Sent, "request is sent");
+    band::uiRequestHandled(state, 5'500, band::ui_cfg::kHelpHandledTtlMs);
+    expect(state.request_state == band::UiRequestState::Idle, "request state cleared on handled");
+    expect(band::uiScreen(state) == band::UiScreen::Home, "Call screen popped on handled");
+    expect(state.alert == band::UiAlert::HelpHandled, "HelpHandled alert is showing");
+    expect(!(band::uiTick(state, 5'500 + band::ui_cfg::kRequestTimeoutMs, kSleepMs) &
+             band::kUiTickRequestFailed),
+           "no false SendFailed timeout after HelpHandled");
 }
 
 void testDimThenSleep()

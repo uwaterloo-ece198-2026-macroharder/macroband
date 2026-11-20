@@ -596,6 +596,74 @@ void testTrackerWeakBicepAndRecoveryFrom50BpmTrap()
     expect(trap_est >= 95 && trap_est <= 101, "recovers from bad 50 bpm startup lock to 98 bpm");
 }
 
+void testTrackerNoDropOnHugeLowDriftAndEscapes50BpmTrap()
+{
+    band::HrImuInput still{};
+    still.accel_z = 9.81f;
+    still.valid = true;
+
+    // 1. Locked at 96 bpm, then hit with a 6x larger amplitude (36x power)
+    //    46 bpm non-harmonic smooth strap-drift wave for 12 s while true HR
+    //    climbs 96 -> 106 bpm: must NOT drop to 40-50 bpm and must track rise.
+    band::HrTracker drop_tr;
+    float ph = 0.0f;
+    uint16_t min_seen = 999;
+    uint16_t final_est = 0;
+    for (size_t n = 0; n < 26 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        const float bpm_true = t < 10.0f ? 96.0f
+                                         : (96.0f + (t - 10.0f) > 106.0f ? 106.0f : 96.0f + (t - 10.0f));
+        ph += (bpm_true / 60.0f) / kRateHz;
+        const float drift = (t >= 10.0f && t <= 22.0f)
+                                ? 720.0f * std::sin(2.0f * kPi * (46.0f / 60.0f) * t)
+                                : 0.0f;
+        const float ir_f = 95000.0f - 120.0f * arterialShape(ph) + drift + 12.0f * detNoise(n);
+        drop_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            const uint16_t est = drop_tr.estimate(kRateHz);
+            if ((n + 1) / 25 >= 8 && est > 0 && est < min_seen) {
+                min_seen = est;
+            }
+            final_est = est;
+        }
+    }
+    std::printf("  tracker 96->106 bpm + 6x 46 bpm drift -> min %u, final %u\n",
+                static_cast<unsigned>(min_seen), static_cast<unsigned>(final_est));
+    expect(min_seen >= 90, "never drops to 40-50 bpm during huge 46 bpm drift burst");
+    expect(final_est >= 101 && final_est <= 110, "keeps tracking HR rise through 46 bpm drift");
+
+    // 2. Genuinely locked onto a 52 bpm arterial signal first, then real HR is
+    //    94 bpm while a persistent 50 bpm drift wave of 2x amplitude (4x power!)
+    //    remains (non-harmonic: 50 vs 94). Must escape 50 bpm instead of trapping.
+    band::HrTracker escape_tr;
+    float ph52 = 0.0f;
+    float ph94 = 0.0f;
+    uint16_t locked_low = 0;
+    uint16_t escaped = 0;
+    for (size_t n = 0; n < 28 * 25; ++n) {
+        const float t = static_cast<float>(n) / kRateHz;
+        ph52 += (52.0f / 60.0f) / kRateHz;
+        ph94 += (94.0f / 60.0f) / kRateHz;
+        const float ir_f = t < 12.0f
+                               ? 95000.0f - 180.0f * arterialShape(ph52) + 12.0f * detNoise(n)
+                               : 95000.0f - 140.0f * arterialShape(ph94) +
+                                     280.0f * std::sin(2.0f * kPi * (50.0f / 60.0f) * t) +
+                                     12.0f * detNoise(n);
+        escape_tr.pushSample(static_cast<uint32_t>(ir_f), still);
+        if ((n + 1) % 25 == 0) {
+            const uint16_t est = escape_tr.estimate(kRateHz);
+            if ((n + 1) / 25 == 12) {
+                locked_low = est;
+            }
+            escaped = est;
+        }
+    }
+    std::printf("  tracker escape 52 -> 94 bpm (+ 2x 50 bpm drift) -> low %u, final %u\n",
+                static_cast<unsigned>(locked_low), static_cast<unsigned>(escaped));
+    expect(locked_low >= 49 && locked_low <= 55, "first genuinely locks at 52 bpm");
+    expect(escaped >= 91 && escaped <= 97, "escapes 50 bpm trap to real 94 bpm despite 2x persistent 50 bpm drift");
+}
+
 }  // namespace
 
 int main()
@@ -626,6 +694,7 @@ int main()
     testTrackerCoastsThenClearsOnDeadSignal();
     testTrackerIgnoresInanimateSurfaceNoise();
     testTrackerWeakBicepAndRecoveryFrom50BpmTrap();
+    testTrackerNoDropOnHugeLowDriftAndEscapes50BpmTrap();
     if (failures == 0) {
         std::printf("ppg_signal_test: all passed\n");
     }

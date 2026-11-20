@@ -243,6 +243,7 @@ void BandApp::latchAlertDismissed(UiAlert alert)
         case UiAlert::SignalWeak: signal_weak_dismissed_ = true; break;
         case UiAlert::LowBattery:
         case UiAlert::Assignment:
+        case UiAlert::HelpHandled:
         case UiAlert::None:
             break;
     }
@@ -353,6 +354,14 @@ void BandApp::handleProtocol(uint8_t notice)
                 cue_->resetOverZone();
                 cue_->play(CueKind::EaseOff);
             }
+            break;
+        case ProtocolNotice::CueHelpAck:
+            protocolCancelRequest();
+            uiRequestHandled(ui_, now, ui_cfg::kHelpHandledTtlMs);
+            if (cue_ != nullptr) {
+                cue_->play(CueKind::HelpHandled);
+            }
+            ESP_LOGI(TAG, "help request handled by staff");
             break;
         case ProtocolNotice::RequestAcked:
             uiRequestAcknowledged(ui_, now);

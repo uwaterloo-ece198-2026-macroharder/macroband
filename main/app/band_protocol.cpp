@@ -23,8 +23,9 @@ constexpr const char *TAG = "PROTO";
 constexpr uint32_t kNoSeq = 0xFFFFFFFFu;
 // Tag for intensity/quality (ACTIVITY_SCORING §1): bump when a definition
 // changes, never reuse a value for different math.
-// q2: the rep gate comes from the clinic category and `tracking`, not the name.
-constexpr const char *kActivityAlg = "q2";
+// q3: 6-axis complementary gravity + dual-channel rotational (deg) / vertical
+// displacement (cm) rep & quality tracking + posture-locked Hold quality.
+constexpr const char *kActivityAlg = "q3";
 
 AppEventBus *g_events = nullptr;
 TimeBase *g_time = nullptr;
@@ -240,6 +241,9 @@ ProtocolCommandResult protocolHandleCommand(const char *json, size_t len)
                 result.known = true;
             } else if (std::strcmp(kind->valuestring, "ease_off") == 0) {
                 postNotice(ProtocolNotice::CueEaseOff);
+                result.known = true;
+            } else if (std::strcmp(kind->valuestring, "help_ack") == 0) {
+                postNotice(ProtocolNotice::CueHelpAck);
                 result.known = true;
             }
         }

@@ -35,11 +35,19 @@ constexpr CueEngine::Step kLowBattery[] = {
     {900, 0b00, false},
 };
 
-// One clear high beep when the server acks the frame carrying a request. This
-// is delivery confirmation; there is no separate instructor-ack message yet.
+// One clear high beep when the server acks the frame carrying a request.
 constexpr CueEngine::Step kCallAck[] = {
     {180, 0b11, true},
     {300, 0b00, false},
+};
+
+// Reassuring double-beep when an instructor or volunteer marks a help request
+// as handled ("Help on the way").
+constexpr CueEngine::Step kHelpHandled[] = {
+    {120, 0b11, true},
+    {90, 0b00, false},
+    {180, 0b11, true},
+    {250, 0b00, false},
 };
 
 // One long low beep when a request could not be delivered.
@@ -109,6 +117,9 @@ void CueEngine::play(CueKind kind)
         case CueKind::CallAck:
             playPattern(kCallAck, sizeof(kCallAck) / sizeof(kCallAck[0]));
             break;
+        case CueKind::HelpHandled:
+            playPattern(kHelpHandled, sizeof(kHelpHandled) / sizeof(kHelpHandled[0]));
+            break;
         case CueKind::SendFailed:
             playPattern(kSendFailed, sizeof(kSendFailed) / sizeof(kSendFailed[0]));
             break;
@@ -139,7 +150,7 @@ void CueEngine::setBuzzerEnabled(bool enabled)
 bool CueEngine::isSafetyCue(CueKind kind)
 {
     return kind == CueKind::OverZone || kind == CueKind::LowBattery ||
-           kind == CueKind::SendFailed;
+           kind == CueKind::SendFailed || kind == CueKind::HelpHandled;
 }
 
 void CueEngine::playPattern(const Step *steps, size_t count)

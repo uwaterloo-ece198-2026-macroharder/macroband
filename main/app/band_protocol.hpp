@@ -17,6 +17,7 @@ enum class ProtocolNotice : uint8_t {
     CueOverZone,      // server asked for the over-zone cue
     CueAssignment,    // server asked for the new-assignment cue
     CueEaseOff,       // server cleared the over-zone state
+    CueHelpAck,       // instructor/volunteer marked a help request as handled
     RequestAcked,     // a frame carrying a call/urgent request was acked
 };
 

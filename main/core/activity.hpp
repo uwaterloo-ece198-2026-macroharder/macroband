@@ -4,23 +4,29 @@
 
 namespace band {
 
-// Per-window accelerometer metrics for the `activity` frame fields
-// (docs/ACTIVITY_SCORING.md). No ESP-IDF or FreeRTOS headers: `main/core`
-// builds on the host, so the whole window contract is testable without a board
-// (see test/activity_test.cpp).
+// Per-window 6-axis IMU activity metrics for the `activity` frame fields
+// (docs/ACTIVITY_SCORING.md, algorithm `q3`). Pure C++: no ESP-IDF, no
+// FreeRTOS, no heap, so the full pipeline is host-tested in
+// test/activity_test.cpp against both synthetic and real band recordings.
 //
-// Slices implemented so far:
-//   1. ENMO intensity, active fraction, worn/not-worn (§4).
-//   2. Rep detection: amplitude-adaptive hysteresis, period gate, confidence (§5).
-//   3. Quality: rom / consistency / smoothness against a personal baseline (§6, §7).
-//
-// The baseline lives in RAM. Persisting it per (participant, exercise) is the
-// application's job: save baseline() when a set ends, restore it with
-// setBaseline() after setAssignment().
-//
-// The filter coefficients assume the sensor task's ~25 Hz cadence
-// (kSensorLoopTickMs = 40). A materially different poll rate means redesigning
-// them, not just porting the numbers.
+// Pipeline (`q3`):
+//   1. 6-axis accel + gyro complementary gravity tracker (magnetometer-free,
+//      with online 1g scale-bias tracking) separates true world-vertical linear
+//      acceleration from arm tilt with zero 0.08 Hz rotation lag.
+//   2. Dual orientation-free motion channels run in parallel:
+//        - Rotational: 3D leaky-integrated gyro angle projected onto its
+//          online dominant axis (degrees) + filtered angular rate (deg/s).
+//        - Vertical: high-passed world-vertical velocity -> displacement (cm)
+//          + bandpass vertical acceleration (g) for jerk/smoothness.
+//      Lower-body exercises use Vertical; upper-body / generic / mobility
+//      exercises auto-select whichever channel carries the stronger movement
+//      so curls, front raises, arm rainbows, rows, and shoulder presses all
+//      work regardless of strap rotation or forearm vs. bicep placement.
+//   3. Excursion-and-return turnaround rep detector with end-of-set pause
+//      completion counts the final rep immediately and rejects casual fidgets.
+//   4. Speed-independent ROM (degrees or cm), robust MAD consistency (resists
+//      Rep-1 stance-setup outliers), rate-domain smoothness, and posture-locked
+//      Hold timing + stability quality for planks, wall sits, and stretches.
 
 // One IMU sample, in the units the BNO055 reports: acceleration in m/s^2
 // (~1 mg resolution) and angular rate in deg/s.
@@ -31,14 +37,12 @@ struct ActivitySample {
     bool valid = false;
 };
 
-// Which repetition band an assignment falls into. The gate exists because
-// periodicity alone cannot tell a squat from an arm swing: a 1.5 Hz wave is a
-// perfectly clean "rep" to a detector that does not know what was asked for.
+// Which repetition band an assignment falls into.
 enum class RepGate : uint8_t {
     Off = 0,       // no assignment, or a non-repetition block: never count
-    LowerBody = 1, // squat, sit-to-stand, step: 1.2-6.0 s
-    UpperBody = 2, // row, curl, press: 0.8-5.0 s
-    Generic = 3,   // assigned but unrecognised: 0.8-6.0 s
+    LowerBody = 1, // squat, sit-to-stand, step: 1.2-6.0 s (vertical channel)
+    UpperBody = 2, // push, pull (curl, row, press, fly): 0.7-6.0 s (auto)
+    Generic = 3,   // hinge, core, mobility, or unrecognised: 0.7-8.0 s (auto)
 };
 
 // Picks the band from the assignment (ACTIVITY_SCORING §5.3). In order:
@@ -46,15 +50,15 @@ enum class RepGate : uint8_t {
 //   2. `tracking` set: "reps" counts (on the category's band, else the name's);
 //      "hold", "timed", "none" or any unknown mode never counts.
 //   3. A clinic category decides: squat_lunge -> LowerBody, push/pull ->
-//      UpperBody, hinge/core -> Generic, carry/stretch/mobility -> Off.
+//      UpperBody, hinge/core/mobility -> Generic, carry/stretch -> Off.
 //   4. No clinic category (missing, or older values like `strength`): the
 //      pre-category rule guesses from words in the exercise name.
 // Any argument may be null.
 RepGate repGateFor(const char *exercise, const char *category, const char *tracking = nullptr);
 
 // Time-based measurement for exercises that are not counted in reps
-// (ACTIVITY_SCORING §5.5). Hold counts the worn seconds the arm stays still
-// (plank, wall sit, stretch); Timed counts the seconds it is moving (carry).
+// (ACTIVITY_SCORING §5.5). Hold counts worn seconds holding a locked posture
+// (plank, wall sit, stretch); Timed counts seconds spent moving (carry).
 enum class TimedMode : uint8_t {
     None = 0,
     Hold = 1,
@@ -66,6 +70,14 @@ enum class TimedMode : uint8_t {
 // everything else -> None. Any argument may be null.
 TimedMode timedModeFor(const char *exercise, const char *category, const char *tracking = nullptr);
 
+// Which physical channel measured a rep baseline (so degrees and cm are never
+// compared against each other).
+enum class MotionChannel : uint8_t {
+    Auto = 0,
+    Rotational = 1,  // degrees (3D gyro principal angle)
+    Vertical = 2,    // centimeters (6-axis world-vertical displacement)
+};
+
 // Movement quality for the assigned exercise (ACTIVITY_SCORING §6). All three
 // are 0..1, higher is better, and all three are always produced together — the
 // protocol carries the object or nothing, never a partial score.
@@ -75,194 +87,221 @@ struct QualityScores {
     float smoothness = 0.0f;
 };
 
-// The participant's own good reps for this exercise (§7). `valid == false` means
-// not captured yet, so no quality can be reported.
+// The participant's own good reps for this exercise (§7). `amp` is in degrees
+// when `channel == Rotational` and centimeters when `channel == Vertical`.
 struct QualityBaseline {
-    float amp_g = 0.0f;          // A0: 75th percentile rep amplitude, peak-to-peak
-    float curvature = 0.0f;      // R0: median normalized curvature
+    float amp = 0.0f;
+    float curvature = 0.0f;
+    MotionChannel channel = MotionChannel::Auto;
     bool valid = false;
 };
 
 // A closed window. `worn == false` is the only field that suppresses the others:
-// when the band is off, the caller omits intensity, reps and quality entirely
-// (ACTIVITY_SCORING §4.3), which is what keeps a band on a table from raising a
-// false "idle" alarm.
+// when the band is off, the caller omits intensity, reps and quality entirely.
 struct ActivityWindow {
     bool worn = true;
     float enmo_g = 0.0f;           // mean ENMO over the window
     float intensity = 0.0f;        // 0..1, (ENMO - quiet) / span
     float active_fraction = 0.0f;  // share of samples with |lin| above the floor
     uint8_t reps = 0;              // completed reps that passed the period gate
-    // The two counters agreed closely enough to trust the count for quality
-    // (ACTIVITY_SCORING §5.4, §6.4 gate 4).
-    bool reps_consistent = true;
-    // False whenever quality could not be computed honestly (§6.4), which is
-    // most of the first set: the object is omitted rather than defaulted.
+    bool reps_consistent = true;   // primary & stricter counters agreed
     bool has_quality = false;
     QualityScores quality;
-    // Seconds of the window spent holding still (Hold) or moving (Timed).
-    // Only meaningful when has_timed; the caller omits it when not worn.
     bool has_timed = false;
     float timed_s = 0.0f;
 };
 
 class ActivityAggregator {
 public:
-    // 5 s matches kFrameWindowMs; firmware passes it in so there is one source
-    // of truth and this header stays free of the ESP-IDF config.
     static constexpr uint32_t kDefaultWindowMs = 5000;
 
     explicit ActivityAggregator(uint32_t window_ms = kDefaultWindowMs) : window_ms_(window_ms) {}
 
-    // Drop all window and filter state (boot, exercise change, strap re-fit).
-    // The learned noise floor, the quiet ENMO baseline and the HR-contact state
-    // survive, since all three describe the participant and the strap rather
-    // than the current sample burst; the floor re-adapts on its own if the
-    // strap was moved.
+    // Drop all window and filter state (boot, strap re-fit). The learned noise
+    // floor, quiet ENMO baseline, HR-contact state, and set totals survive.
     void reset(uint32_t now_ms);
 
-    // The current assignment. Any argument may be null. Reps are gated by the
-    // category and tracking mode (see repGateFor); changing the assignment
-    // mid-window restarts rep detection so a half-rep from the old movement
-    // cannot be counted.
+    // Set the active assignment. Changing assignment restarts rep/hold tracking
+    // and clears per-exercise quality/baseline state.
     void setAssignment(const char *exercise, const char *category,
                        const char *tracking = nullptr);
     RepGate repGate() const { return gate_; }
     TimedMode timedMode() const { return timed_; }
+    MotionChannel activeChannel() const { return active_chan_; }
 
     // Running totals since the last setAssignment(), for the band's Home reps
-    // page. They count every closed window, including one the frame builder
-    // never took (no relay connected) or one dropped for low coverage, so the
-    // participant sees what they did, not what reached the server. reset()
-    // leaves them alone: a strap re-fit is still the same set.
+    // page.
     uint16_t totalReps() const { return total_reps_; }
     float totalTimedS() const { return total_timed_s_; }
 
-    // Feed one sample. `valid == false` is ignored, which is how a failed I2C
-    // read becomes a gap rather than a spike at zero.
+    // Feed one ~25 Hz IMU sample. `valid == false` is ignored.
     void onSample(const ActivitySample& sample);
 
-    // HR contact at the time the window closes. Only consulted when the window
-    // is otherwise still: a still band with contact is a resting participant, a
-    // still band without it is a band on a table. Left unknown (the default)
-    // the aggregator assumes worn, so a caller that forgets to report contact
-    // errs towards a harmless false "idle" and never towards a silent omission.
+    // HR contact at the time the window closes (used only when the band is
+    // completely still to tell a resting participant from a band on a table).
     void setHrContact(bool contact);
 
-    // Close the open window right now. The frame builder cuts on its own 5 s
-    // tick, so one frame carries exactly one window: without this, a tick that
-    // lands a few milliseconds before the sample boundary would hand the same
-    // window to two frames and the server would count its reps twice.
-    // Returns false when the window had too little coverage to describe.
+    // Close the open window on demand (called by the frame builder on its 5 s
+    // tick). Returns false when coverage is too thin to publish.
     bool cut(uint32_t now_ms);
 
-    // Copy the most recently closed window, if one has not been taken yet.
-    // Returns false when nothing new closed; `out` is untouched then.
+    // Copy the most recently closed window if not yet taken.
     bool takeWindow(ActivityWindow& out);
 
-    // Quiet-baseline ENMO: the noise floor measured while the band was still,
-    // used as the intensity deadband. Callers may seed it from a session
-    // calibration; otherwise the first still window teaches it.
+    // Quiet-baseline ENMO deadband for intensity scaling.
     float quietEnmo() const { return quiet_enmo_; }
     void setQuietEnmo(float enmo_g);
 
-    // Last accepted rep, for logging.
-    float lastRepAmplitudeG() const { return last_rep_amp_g_; }
+    // Last accepted rep (amp in degrees or cm depending on activeChannel()).
+    float lastRepAmplitude() const { return last_rep_amp_; }
     float lastRepPeriodS() const { return last_rep_period_s_; }
 
-    // Personal baseline for the current exercise. Restore a stored one after
-    // setAssignment(); read it back at the end of a set to persist it. Passing
-    // an invalid baseline clears it.
+    // Personal baseline for the current exercise.
     QualityBaseline baseline() const;
     void setBaseline(const QualityBaseline& baseline);
 
 private:
-    enum class RepState : uint8_t { Idle, Trough, Peak };
+    enum class TurnState : uint8_t { Idle, Outbound, Returning };
 
-    struct RepTracker {
-        RepState state = RepState::Idle;
-        uint32_t start_ms = 0;
-        float min_g = 0.0f;
-        float max_g = 0.0f;
-        uint8_t count = 0;
+    static constexpr uint32_t kWavePoints = 40;
+    static constexpr uint32_t kSegmentCapacity = 160;
+    static constexpr uint32_t kRepRingCapacity = 6;
+
+    struct RepRecord {
+        float amp = 0.0f;         // deg (Rotational) or cm (Vertical)
+        float period_s = 0.0f;
+        float curvature = 0.0f;   // rate-channel normalized curvature
+        uint32_t completed_ms = 0;
+        float wave[kWavePoints] = {};
     };
 
-    // Per accepted rep, in arrival order. The ring is small (six) because a
-    // quality score over more than ~20 s of reps describes the set, not now.
-    struct RepRecord {
-        float amp_g = 0.0f;
-        float period_s = 0.0f;
-        float curvature = 0.0f;
-        uint32_t completed_ms = 0;
-        float wave[40] = {};
+    struct ChannelTracker {
+        // Primary turnaround detector (captures segment for quality).
+        TurnState state = TurnState::Idle;
+        int8_t pol = 0;
+        float base = 0.0f;
+        uint32_t base_t = 0;
+        uint32_t start_t = 0;
+        float mid_val = 0.0f;
+        float ret_val = 0.0f;
+        uint32_t ret_t = 0;
+        uint32_t stall_t = 0;
+        float run_amp = 0.0f;
+        bool inited = false;
+        uint8_t window_count = 0;
+
+        // Stricter secondary counter (1.6x min_amp) for confidence gate.
+        TurnState sec_state = TurnState::Idle;
+        int8_t sec_pol = 0;
+        float sec_base = 0.0f;
+        uint32_t sec_base_t = 0;
+        uint32_t sec_start_t = 0;
+        float sec_mid_val = 0.0f;
+        float sec_ret_val = 0.0f;
+        uint32_t sec_ret_t = 0;
+        uint32_t sec_stall_t = 0;
+        float sec_run_amp = 0.0f;
+        bool sec_inited = false;
+        uint8_t sec_window_count = 0;
+
+        // Active rep segment (position + rate) and rolling rep history.
+        float seg_pos[kSegmentCapacity] = {};
+        float seg_rate[kSegmentCapacity] = {};
+        uint32_t seg_len = 0;
+        RepRecord reps[kRepRingCapacity] = {};
+        uint32_t rep_fill = 0;
+
+        // Per-channel baseline & calibration.
+        QualityBaseline baseline{};
+        uint8_t calib_count = 0;
+        float calib_amp[3] = {};
+        float calib_curv[3] = {};
+        bool outlier_checked = false;
     };
 
     bool closeWindow(uint32_t now_ms);
     bool decideWorn() const;
-    void feedTracker(RepTracker& tracker, float m, float h, uint32_t now_ms, bool primary);
-    void pushSegment(float m);
-    void finalizeRep(float period_s, uint32_t now_ms);
-    void computeQuality(ActivityWindow& window, uint32_t now_ms);
-    void updateBaseline(float amp_med_g, float curvature_med);
+    void resetChannel(ChannelTracker& ch, bool keep_baseline);
+    void feedChannel(ChannelTracker& ch, float pos, float rate, float min_amp,
+                     uint32_t now_ms, MotionChannel tag);
+    void feedSecondary(ChannelTracker& ch, float pos, float min_amp, uint32_t now_ms);
+    void finishRep(ChannelTracker& ch, uint32_t end_t, bool to_outbound,
+                   float pos, float rate, float min_amp, MotionChannel tag);
+    void computeRepQuality(ChannelTracker& ch, ActivityWindow& window, uint32_t now_ms);
+    void computeHoldQuality(ActivityWindow& window) const;
+    void updateBaseline(QualityBaseline& b, float amp_med, float curv_med);
 
     uint32_t window_ms_ = kDefaultWindowMs;
 
-    // Gravity low-pass state, one transposed-direct-form-II pair per axis. The
-    // coefficients are compile-time constants in activity.cpp (0.08 Hz, fs 25).
-    float g_z1_[3] = {};
-    float g_z2_[3] = {};
-    // Movement band-pass state (0.15-2.5 Hz) on the vertical channel.
+    // 6-axis accel + gyro complementary gravity state.
+    float gb_[3] = {0.0f, 0.0f, 1.0f};
+    float g_mag_ = 1.0f;
+    uint32_t last_sample_ms_ = 0;
+    bool primed_ = false;
+
+    // Vertical acceleration bandpass (0.15-2.5 Hz) and velocity/displacement.
     float mov_hp_z1_ = 0.0f;
     float mov_hp_z2_ = 0.0f;
     float mov_lp_z1_ = 0.0f;
     float mov_lp_z2_ = 0.0f;
-    bool primed_ = false;
+    float vel_v_ = 0.0f;
+    float vel_dc_ = 0.0f;
+    float disp_v_ = 0.0f;
 
+    // 3D gyro leaky integration + online PCA for orientation-free angle (deg).
+    float theta_[3] = {};
+    float theta_lp_[3] = {};
+    float gyro_lp_z1_ = 0.0f;
+    float gyro_lp_z2_ = 0.0f;
+    float cov_g_[3][3] = {};
+    float u_g_[3] = {0.57735f, 0.57735f, 0.57735f};
+
+    // Envelopes for automatic Rotational vs Vertical channel selection.
+    float env_rot_ = 0.0f;
+    float env_vert_ = 0.0f;
+    MotionChannel active_chan_ = MotionChannel::Rotational;
+
+    // Open-window volume & worn accumulators.
     uint32_t window_start_ms_ = 0;
     uint32_t window_samples_ = 0;
     float sum_enmo_ = 0.0f;
     uint32_t active_samples_ = 0;
     float max_gyro_dps_ = 0.0f;
 
-    // Measured noise floor of the gravity-removed channel, tracked from quiet
-    // samples only (see onSample).
+    // Adaptive quiet-floor for active_fraction / carry.
     float lin_floor_ = 0.0f;
     uint32_t floor_samples_ = 0;
     bool floor_init_ = false;
-
-    float quiet_enmo_ = 0.0f;  // 0 until a still window (or a seed) sets it
+    float quiet_enmo_ = 0.0f;
     bool hr_contact_ = false;
     bool hr_contact_known_ = false;
 
-    // Rep detection (ACTIVITY_SCORING §5).
+    // Assignment & period gate.
     RepGate gate_ = RepGate::Off;
     float band_min_s_ = 0.0f;
     float band_max_s_ = 0.0f;
-    float env_abs_ = 0.0f;  // envelope of |m|, drives the hysteresis threshold
-    bool env_init_ = false;
-    RepTracker primary_{};
-    RepTracker secondary_{};
-    float last_rep_amp_g_ = 0.0f;
-    float last_rep_period_s_ = 0.0f;
-
-    // Hold/timed seconds (§5.5): samples in the open window that matched the
-    // mode, turned into seconds at close.
     TimedMode timed_ = TimedMode::None;
     uint32_t timed_samples_ = 0;
 
-    // Totals for the current assignment (see totalReps()).
+    // Posture-locked Hold state & window stability accumulators.
+    bool hold_locked_ = false;
+    float hold_ref_[3] = {0.0f, 0.0f, 1.0f};
+    float hold_still_s_ = 0.0f;
+    uint32_t hold_still_samples_ = 0;
+    uint32_t hold_win_samples_ = 0;
+    float hold_tilt_sum_ = 0.0f;
+    float hold_tilt_max_ = 0.0f;
+    float hold_gyro_sum_ = 0.0f;
+
+    // Dual rep channels (Rotational in deg, Vertical in cm).
+    ChannelTracker rot_ch_{};
+    ChannelTracker vert_ch_{};
+    float last_rep_amp_ = 0.0f;
+    float last_rep_period_s_ = 0.0f;
+
+    // Running totals since last setAssignment().
     uint16_t total_reps_ = 0;
     float total_timed_s_ = 0.0f;
-
-    // Quality (§6, §7).
-    RepRecord reps_[6];
-    uint32_t rep_fill_ = 0;
-    float seg_buf_[160] = {};
-    uint32_t seg_len_ = 0;
-    QualityBaseline baseline_{};
-    uint8_t calibration_reps_ = 0;
-    float calibration_amp_[3] = {};
-    float calibration_curv_[3] = {};
 
     ActivityWindow pending_{};
     bool have_pending_ = false;

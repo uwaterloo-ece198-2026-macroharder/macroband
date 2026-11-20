@@ -15,6 +15,7 @@ enum class CueKind : uint8_t {
     EaseOff,
     LowBattery,
     CallAck,      // server acked the frame carrying a request (delivery)
+    HelpHandled,  // staff confirmed they are coming to help
     SendFailed,   // request or upload could not be delivered
     Tick,         // hold threshold reached; buzzer only, no LEDs
 };

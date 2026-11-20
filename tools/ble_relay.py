@@ -47,12 +47,26 @@ USER_AGENT = "macroband-relay/0.1"
 class ChunkReader:
     """Reassembles one length-prefixed message from BLE notifications."""
 
-    def __init__(self, limit: int = 4096) -> None:
+    def __init__(self, limit: int = 4096, timeout_s: float = 2.0) -> None:
         self.limit = limit
+        self.timeout_s = timeout_s
         self.expected: int | None = None
         self.buffer = bytearray()
+        self.started_at: float | None = None
 
-    def feed(self, data: bytes) -> bytes | None:
+    def feed(self, data: bytes, now: float | None = None) -> bytes | None:
+        ts = time.monotonic() if now is None else now
+        if (
+            self.expected is not None
+            and self.started_at is not None
+            and (ts - self.started_at) > self.timeout_s
+        ):
+            print(
+                f"  partial BLE message timed out "
+                f"({len(self.buffer)}/{self.expected} bytes); resetting"
+            )
+            self.reset()
+
         if self.expected is None:
             if len(data) < 2:
                 return None
@@ -62,6 +76,7 @@ class ChunkReader:
                 return None
             self.expected = announced
             self.buffer = bytearray(data[2:])
+            self.started_at = ts
         else:
             self.buffer.extend(data)
 
@@ -74,6 +89,7 @@ class ChunkReader:
     def reset(self) -> None:
         self.expected = None
         self.buffer = bytearray()
+        self.started_at = None
 
 
 async def find_device(name: str, timeout: float):
@@ -234,6 +250,16 @@ class Relay:
             return
         await self.post_command_ack(message)
 
+    async def drain_commands_once(self) -> None:
+        if not self.commands_url or not self.client.is_connected:
+            return
+        async with self.upload_lock:
+            response = await self.get_commands()
+            if not response:
+                return
+            for command in response.get("commands", []) or []:
+                await self.write_command(command)
+
     async def poll_commands(self) -> None:
         if not self.commands_url:
             return
@@ -245,16 +271,11 @@ class Relay:
             # within the last 8 s, avoiding duplicate delivery races.
             if time.monotonic() - self.last_ingest_ts < 8.0:
                 continue
-            async with self.upload_lock:
-                try:
-                    response = await self.get_commands()
-                except Exception as exc:  # noqa: BLE001 - run() handles the reconnect
-                    print(f"  command poll failed: {exc}")
-                    return
-                if not response:
-                    continue
-                for command in response.get("commands", []) or []:
-                    await self.write_command(command)
+            try:
+                await self.drain_commands_once()
+            except Exception as exc:  # noqa: BLE001 - run() handles the reconnect
+                print(f"  command poll failed: {exc}")
+                return
 
     # -------------------------------------------------------------------- run
 
@@ -280,6 +301,9 @@ class Relay:
         await self.client.start_notify(FRAMES, self.on_frame)
         await self.client.start_notify(COMMAND_ACK, self.on_command_ack)
         await self.sync_time()
+        # Deliver any queued zone/exercise/block commands right away instead of
+        # waiting 10 s for the first periodic poll or next frame upload.
+        await self.drain_commands_once()
 
         poller = asyncio.create_task(self.poll_commands()) if self.commands_url else None
         try:
