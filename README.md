@@ -34,6 +34,12 @@ transport are still to come.
 
 ## Hardware
 
+| Front | Back |
+| :---: | :---: |
+| ![MacroBand assembled enclosure — front](hardware/enclosure/enclosure-front.jpg) | ![MacroBand assembled enclosure — back](hardware/enclosure/enclosure-back.jpg) |
+
+*Assembled 3D-printed prototype housing **Board1**: front cutouts for the 128×64 OLED, three tactile buttons, dual status LEDs, and piezo buzzer grille; wrist-facing cutouts for the MAX30102 PPG sensor and BNO055 IMU.*
+
 | Part | Role |
 | --- | --- |
 | ESP32-C3 Super Mini | MCU, native USB |
@@ -44,9 +50,9 @@ transport are still to come.
 | 2× LEDs | GPIO 2 / 3, active-high |
 | Passive piezo | GPIO 4, LEDC 2.7 kHz |
 
-Full pin map and board caveats: [`docs/BAND_PIN_DEFINITIONS.md`](docs/BAND_PIN_DEFINITIONS.md).
-PCB sources, board variants, and fabrication notes: [`hardware/README.md`](hardware/README.md).
-3D-printable case, lid, and cap (STL): [`hardware/enclosure/`](hardware/enclosure/).
+- Pin map and board caveats: [`docs/BAND_PIN_DEFINITIONS.md`](docs/BAND_PIN_DEFINITIONS.md)
+- PCB sources, board variants, enclosure notes, and fabrication guide: [`hardware/README.md`](hardware/README.md)
+- 3D-printable enclosure STLs, renders, and photos: [`hardware/enclosure/`](hardware/enclosure/)
 
 ---
 
@@ -222,4 +228,4 @@ See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Nov. 11, 2026
+Last update: Nov. 20, 2026

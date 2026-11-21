@@ -63,7 +63,7 @@ Before printing:
 - Run your slicer's mesh check. The lid is a closed mesh; the base and the cap
   export with open boundary edges. Repair them in the slicer if it reports
   non-manifold walls or holes.
-- The STLs and renders live in Git LFS (see [`.gitattributes`](.gitattributes)).
+- The STLs, renders, and photos live in Git LFS (see [`.gitattributes`](.gitattributes)).
   Run `git lfs install` once per clone, otherwise the files check out as pointer
   text and will not open in a slicer or image viewer.
 
@@ -77,6 +77,17 @@ cutout. Whether it seats depends on your printer's dimensional accuracy, and
 caps often need light sanding on the tabs before they go in. Take off a little
 material at a time rather than forcing the fit, and dry-fit a single cap before
 printing the full set.
+
+### Assembled prototype
+
+Printed and assembled enclosure housing **Board1**:
+
+| Front (display, buttons, LEDs & buzzer) | Back (MAX30102 PPG & BNO055 IMU) |
+| :---: | :---: |
+| ![Assembled enclosure front](enclosure/enclosure-front.jpg) | ![Assembled enclosure back](enclosure/enclosure-back.jpg) |
+
+- **Front**: cutouts for the 128×64 SSD1306 OLED, three tactile button caps (`SW1`/`SW3`/`SW2`), two status LED windows (`LED1`/`LED2`), and a 7-hole passive piezo buzzer grille, with top and bottom strap slots.
+- **Back (wrist-facing)**: centered skin-contact opening for the GY-MAX30102 optical PPG sensor and a recessed cutout for the BNO055 9-axis IMU breakout.
 
 ## Key hardware
 
@@ -124,7 +135,7 @@ The enclosure parts are ready-to-print STLs, not fabrication outputs; see
 
 | Date | Item | Change |
 | --- | --- | --- |
-| 2026-11-20 | Enclosure | Added case, lid, and cap STLs under `enclosure/`. |
+| 2026-11-20 | Enclosure | Added case, lid, and cap STLs and assembled prototype photos under `enclosure/`. |
 | 2026-11-01 | Board1 | Current design. |
 | — | Board1_noled | Previous design; retained for reference. |
 
