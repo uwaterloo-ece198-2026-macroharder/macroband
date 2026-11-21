@@ -46,6 +46,7 @@ transport are still to come.
 
 Full pin map and board caveats: [`docs/BAND_PIN_DEFINITIONS.md`](docs/BAND_PIN_DEFINITIONS.md).
 PCB sources, board variants, and fabrication notes: [`hardware/README.md`](hardware/README.md).
+3D-printable case, lid, and cap (STL): [`hardware/enclosure/`](hardware/enclosure/).
 
 ---
 

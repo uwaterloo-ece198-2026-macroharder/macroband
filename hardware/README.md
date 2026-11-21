@@ -1,7 +1,7 @@
 # MacroBand Hardware
 
-PCB design sources for the MacroBand band. The firmware that runs on this
-board lives in the repository root under `main/`.
+PCB design sources and 3D-printable enclosure models for the MacroBand band.
+The firmware that runs on this board lives in the repository root under `main/`.
 
 ## Boards
 
@@ -31,6 +31,52 @@ Board1 top and bottom views:
 | Top | Bottom |
 | --- | --- |
 | ![Board1 top](board1-top-2026-11-01.png) | ![Board1 bottom](board1-bottom-2026-11-01.png) |
+
+## Enclosure (3D-printed)
+
+The printable shell for Board1 lives in [`enclosure/`](enclosure/). It is three
+STL parts:
+
+| Part | File | Size, X × Y × Z (mm) | Role |
+| --- | --- | --- | --- |
+| Case / base | `enclosure/MacroHarder-Base.STL` | 60.0 × 65.0 × 15.0 | Main body; carries Board1 and closes with the lid |
+| Lid | `enclosure/MacroHarder-Lid-Ultra.STL` | 60.0 × 65.0 × 6.0 | covers the case |
+| Cap | `enclosure/MacroHarder-Cap-Ultra.STL` | 5.5 × 9.5 × 6.0 | small cap for push buttons |
+
+Rendered views, one per part:
+
+| Base | Lid | Cap |
+| --- | --- | --- |
+| ![Base render](enclosure/MacroHarder-Base.STL.png) | ![Lid render](enclosure/MacroHarder-Lid-Ultra.STL.png) | ![Cap render](enclosure/MacroHarder-Cap-Ultra.STL.png) |
+
+Each render sits beside its STL as `<part>.STL.png`. The base is the open-top
+tray with two openings in its floor; the lid carries the display window, the
+button cutouts, and the buzzer grille; the cap is a single button cap with
+retention tabs on two sides.
+
+All three are modelled in print orientation: Z is up and the lowest face sits on
+Z = 0, so import them at 100% and slice without rotating. Sizes are millimetres;
+STL carries no unit metadata, so do not apply an inch scale on import.
+
+Before printing:
+
+- Run your slicer's mesh check. The lid is a closed mesh; the base and the cap
+  export with open boundary edges. Repair them in the slicer if it reports
+  non-manifold walls or holes.
+- The STLs and renders live in Git LFS (see [`.gitattributes`](.gitattributes)).
+  Run `git lfs install` once per clone, otherwise the files check out as pointer
+  text and will not open in a slicer or image viewer.
+
+Filament and layer height are not documented yet; record them here once a
+printed set has been test-fitted to Board1.
+
+### Fit and tolerance
+
+The cap is the tight joint: its retention tabs have to pass the lid's button
+cutout. Whether it seats depends on your printer's dimensional accuracy, and
+caps often need light sanding on the tabs before they go in. Take off a little
+material at a time rather than forcing the fit, and dry-fit a single cap before
+printing the full set.
 
 ## Key hardware
 
@@ -71,10 +117,14 @@ This folder contains design sources, not manufacturing outputs. Before ordering:
 3. Export Gerbers, drill files, BOM, and pick-and-place from EasyEDA Pro.
 4. Archive the exported outputs with the matching design revision.
 
+The enclosure parts are ready-to-print STLs, not fabrication outputs; see
+[Enclosure](#enclosure-3d-printed) for orientation and mesh notes.
+
 ## Revision history
 
-| Date | Board | Change |
+| Date | Item | Change |
 | --- | --- | --- |
+| 2026-11-20 | Enclosure | Added case, lid, and cap STLs under `enclosure/`. |
 | 2026-11-01 | Board1 | Current design. |
 | — | Board1_noled | Previous design; retained for reference. |
 

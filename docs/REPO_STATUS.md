@@ -86,7 +86,12 @@ MacroBand/
 │   ├── README.md                  # board variants + fabrication notes
 │   ├── MacroBand_PCB_2026-11-01.epro
 │   ├── board1-top-2026-11-01.png      # Board1 top view
-│   └── board1-bottom-2026-11-01.png   # Board1 bottom view
+│   ├── board1-bottom-2026-11-01.png   # Board1 bottom view
+│   └── enclosure/                 # 3D-printable shell (STL + renders, Git LFS)
+│       ├── MacroHarder-Base.STL
+│       ├── MacroHarder-Lid-Ultra.STL
+│       ├── MacroHarder-Cap-Ultra.STL
+│       └── *.STL.png              # rendered view per part
 ├── main/
 │   ├── CMakeLists.txt
 │   ├── app_main.cpp               # boot order and task creation
