@@ -228,4 +228,16 @@ See `docs/REPO_STATUS.md` for the full picture.
 
 ---
 
-Last update: Nov. 20, 2026
+## License
+
+MacroBand is released under the **GNU General Public License v3.0** (GPL-3.0).
+The full text is in [`LICENSE`](LICENSE).
+
+In short: you may use, study, modify, and redistribute this firmware, including
+commercially, as long as derivative works carry the same license and ship their
+source. It comes with no warranty, which fits a prototype that is not a medical
+device.
+
+---
+
+Last update: Dec. 2, 2026
